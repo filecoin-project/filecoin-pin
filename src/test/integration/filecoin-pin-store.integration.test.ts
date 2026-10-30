@@ -254,9 +254,9 @@ describe('FilecoinPinStore', () => {
       // Wait for background processing to potentially fail
       await new Promise((resolve) => setTimeout(resolve, 2000))
 
-      // Pin should be created and may process to completion (which is successful behavior for missing content)
+      // Missing content never completes: the pin is still fetching or has failed
       expect(pinResult).toBeDefined()
-      expect(['queued', 'pinning', 'pinned'].includes(pinResult.status)).toBe(true)
+      expect(['queued', 'pinning', 'failed'].includes(pinResult.status)).toBe(true)
 
       // The pin may or may not fail depending on timing, but we should handle it gracefully
       const retrieved = await pinStore.get(testUser, pinResult.id)

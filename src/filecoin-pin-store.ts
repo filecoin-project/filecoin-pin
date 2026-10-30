@@ -275,15 +275,12 @@ export class FilecoinPinStore extends EventEmitter {
 
         this.logger.info({ pinId, cid: cid.toString() }, 'Content fully pinned')
       } catch (error) {
-        this.logger.warn(
-          {
-            pinId,
-            cid: cid.toString(),
-            error: error instanceof Error ? error.message : String(error),
-          },
-          'Failed to pin content - some blocks may be missing'
-        )
-        // Don't throw - we'll finalize the CAR with whatever blocks we got
+        // An incomplete DAG must not be uploaded or reported as pinned
+        await blockstore.cleanup()
+        await unlink(pinStatus.filecoin.carFilePath).catch((cleanupError) => {
+          this.logger.warn({ pinId, error: cleanupError }, 'Failed to clean up CAR file')
+        })
+        throw new Error(`Failed to fetch DAG: ${error instanceof Error ? error.message : String(error)}`)
       }
 
       // Finalize the CAR file
