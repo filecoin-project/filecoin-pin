@@ -26,6 +26,7 @@ export const addCommand = new Command('add')
     '--private',
     'Upload to private data sets (read=restricted): providers serve their pieces only on the authenticated path, to readers the owner authorized. Implies --encrypt. A data set is private from creation and never changes, so private uploads go only to private data sets of your group key.'
   )
+  .option('--public', 'Upload this one publicly even though login --private-uploads is on (the opposite of --private)')
   .option(
     '--group <path>',
     'With --encrypt or --private: write under this group (a/b/c: up to 8 names of 1-32 lowercase a-z, 0-9, ".", "_" or "-") of the group key, so Grants for that group (or one above it) can read it. A session key needs a Grant that covers it (login --group). Group names are public in the envelope.'
