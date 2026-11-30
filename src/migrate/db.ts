@@ -700,6 +700,16 @@ export class MigrationDB {
       .run(this.scope, subPieceCid, providerId, role, now, error, now)
   }
 
+  /** Providers holding unfinished uploads (parked, add_unconfirmed, collected), with their role. */
+  unresolvedUploadProviders(): Array<{ providerId: string; role: UploadRole }> {
+    return this.#db
+      .prepare(
+        `SELECT DISTINCT provider_id AS providerId, role FROM uploads
+         WHERE scope = ? AND status IN ('parked', 'add_unconfirmed', 'collected') ORDER BY role, provider_id`
+      )
+      .all(this.scope) as Array<{ providerId: string; role: UploadRole }>
+  }
+
   /** Status of one (sub-piece, provider) upload row, or null when none exists. */
   uploadStatus(subPieceCid: string, providerId: string): UploadStatus | null {
     const row = this.#db
