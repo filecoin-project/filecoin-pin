@@ -43,6 +43,7 @@ State lives in `migrate.db` under the filecoin-pin data directory (`--db` overri
 - Packed pieces on disk are re-verified and re-enter the upload queue.
 - A commit whose outcome is unknown (the process died mid-transaction) is never blindly retried. Resume checks the transaction receipt first: if the `PiecesAdded` event is on chain, the piece is marked committed; if not, it re-queues. A blind retry could add the same piece to your [data set](glossary.md#data-set) twice, so rows that cannot be resolved either way stay flagged and the run exits non-zero.
 - Nothing staged is deleted until the piece it belongs to is committed for every copy that still needs the local bytes.
+- Unfinished uploads are finished on the provider that holds them. If a resumed run would pick a different provider (for example, one failed the SDK's health check), it stops before downloading and names the `--provider-id` flags to re-run with.
 
 Two runs against the same `migrate.db` at the same time are not supported.
 
