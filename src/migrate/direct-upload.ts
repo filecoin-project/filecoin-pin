@@ -240,6 +240,7 @@ export async function runDirectUpload(
   const { synapse } = opts
   const { contexts } = await deps.setup(opts)
   if (contexts.length === 0) throw new Error('no primary storage context')
+  assertSelectionMatchesState(db, contexts)
 
   log.message(
     `direct upload to ${contexts.length} provider(s): ` +
@@ -249,6 +250,7 @@ export async function runDirectUpload(
   const observedCommitMs: number[] = []
   const flushCounts = new Map<string, number>()
   let commitFailures = 0
+  let gcRejections = 0
   const runTimer = new Timer()
   let storedBytes = 0
 
@@ -280,6 +282,7 @@ export async function runDirectUpload(
       }
       observedCommitMs.push(commitTimer.stop())
       commitFailures = 0
+      gcRejections = 0
       if (observedCommitMs.length > MARGIN_SAMPLE) observedCommitMs.shift()
       batch.forEach((b, i) => {
         db.markUploadCommitted(b.subPieceCid, ctx.providerId, {
@@ -322,6 +325,14 @@ export async function runDirectUpload(
           )
         }
         return false
+      }
+      if (++gcRejections >= MAX_GC_REJECTIONS) {
+        db.revertUploadsToParked(cids, ctx.providerId)
+        throw new Error(
+          `stopping after ${gcRejections} consecutive "piece not found" rejections with no successful commit ` +
+            `(last on provider ${ctx.providerId}: ${message}); this is usually not garbage collection but a ` +
+            `provider or service mismatch: check the provider, then re-run the same command to resume`
+        )
       }
       // Curio rejected the batch because a parked piece is gone. The batch is
       // atomic and pre-chain, so nothing landed. Lower the window from the
@@ -541,6 +552,7 @@ export async function runDirectUpload(
             `error: store of ${sub.subPieceCid} on provider ${ctx.providerId} failed: ${(err as Error).message}`
           )
         }
+        await maybeFlush(false)
       }
       await drain()
     }
@@ -587,6 +599,34 @@ export async function runDirectUpload(
  */
 export const UNCONFIRMED_REQUEUE_AFTER_MS = 60 * 60_000
 
+/**
+ * Consecutive GC-style rejections (no successful commit in between) before the
+ * run stops. Real GC re-parks the survivors and the next flush commits them,
+ * which resets the count; Curio's "not found or does not belong to service"
+ * error also covers a wrong-service rejection, and that one never clears, so
+ * without a stop every piece would re-upload forever.
+ */
+export const MAX_GC_REJECTIONS = 5
+
+/**
+ * Unfinished uploads (parked, add_unconfirmed, collected) are reconciled and
+ * finished only on the provider that holds them. A fresh SDK selection can
+ * pick a different provider on resume (one failed a ping, lost endorsement),
+ * which would leave those rows unresolved and re-store from CARs that may be
+ * gone, so refuse it. Committed history does not pin anything.
+ */
+export function assertSelectionMatchesState(db: MigrationDB, contexts: readonly UploadContextLike[]): void {
+  const selected = new Map(contexts.map((c, i) => [c.providerId, i === 0 ? 'primary' : 'secondary']))
+  const saved = db.unresolvedUploadProviders() // primaries first
+  if (saved.every(({ providerId, role }) => selected.get(providerId) === role)) return
+  const ids = [...new Set(saved.map((p) => p.providerId))]
+  throw new Error(
+    `unfinished uploads from an earlier run are on ${saved.map((p) => `${p.role} ${p.providerId}`).join(', ')}, ` +
+      `but this run selected ${contexts.map((c, i) => `${i === 0 ? 'primary' : 'secondary'} ${c.providerId}`).join(', ')}; ` +
+      `re-run with ${ids.map((id) => `--provider-id ${id}`).join(' ')} to finish them on the same providers`
+  )
+}
+
 /** Thrown when the provider's commitment over the uploaded bytes disagrees with ours. */
 export class CommPMismatchError extends Error {
   constructor(subPieceCid: string, providerId: string, got: string) {
@@ -629,10 +669,10 @@ async function reconcileUnconfirmed(
     if (u.txHash != null && (await deps.txLanded(synapse, u.txHash))) {
       // The commit landed; only local confirmation was missed. Resolve it
       // from the canonical witness (the PiecesAdded event) rather than
-      // trusting any side channel. The row's own data set takes precedence
-      // when known; a first-commit crash on a new data set has none, and
-      // then the event's own setId is the recovery path.
-      const event = await deps.fetchAddPiecesEvent(synapse, u.txHash, u.dataSetId ?? known)
+      // trusting any side channel. The tx hash already pins the receipt, so
+      // filter only by the row's own data set: a first-commit crash on a new
+      // data set has none, and then the event's own setId is the recovery path.
+      const event = await deps.fetchAddPiecesEvent(synapse, u.txHash, u.dataSetId)
       const pieceIndex = event == null ? -1 : event.pieceCids.indexOf(u.subPieceCid)
       if (event != null && pieceIndex >= 0) {
         const dataSetId = String(event.dataSetId)
