@@ -32,7 +32,7 @@ const REGISTRY = '0x00000000000000000000000000000000000000dd'
 const FUTURE = 1790380800n
 const KEY = `0x${'11'.repeat(32)}` as const
 const AUTHORIZE_LINK_PREFIX = 'https://console.test/console/setup?authorize='
-const FUNDING_LINK = 'https://console.test/console?deposit=2&operator=fwss&network=calibration'
+const FUNDING_LINK = 'https://console.test/console?deposit=2&operator=fwss&approval=unlimited&network=calibration'
 
 const FULL_GRANT: WatchAuthorizationResult = {
   status: 'granted',
@@ -201,7 +201,36 @@ describe('runLogin', () => {
 
     const text = output()
     expect(text).toContain('storage service not approved yet')
+    expect(text).toContain('One step fixes both')
     expect(text).toContain(FUNDING_LINK)
+  })
+
+  it('prints the approval link without a deposit when only the approval is missing', async () => {
+    vi.mocked(watchAuthorization).mockResolvedValue(FULL_GRANT)
+    vi.mocked(checkAccountReadiness).mockResolvedValue({
+      serviceApproved: false,
+      depositUsdfc: 3_000_000_000_000_000_000n,
+    })
+
+    await runLogin({})
+
+    const text = output()
+    expect(text).toContain(
+      'Approve the storage service in the console:\nhttps://console.test/console?operator=fwss&approval=unlimited&network=calibration\n'
+    )
+    expect(text).not.toContain('One step fixes both')
+    expect(text).not.toContain('deposit=')
+  })
+
+  it('prints the funding link without the combined copy when only the deposit is missing', async () => {
+    vi.mocked(watchAuthorization).mockResolvedValue(FULL_GRANT)
+    vi.mocked(checkAccountReadiness).mockResolvedValue({ serviceApproved: true, depositUsdfc: 0n })
+
+    await runLogin({})
+
+    const text = output()
+    expect(text).toContain(`Deposit USDFC (amount pre-filled):\n${FUNDING_LINK}`)
+    expect(text).not.toContain('One step fixes both')
   })
 
   it('prints the approved scorecard and no funding link when the account is funded', async () => {
@@ -475,6 +504,38 @@ describe('runLogin', () => {
       expect(output()).toContain('filecoin-pin login --grant <grant>')
       expect(output()).toContain('filecoin-pin login --grant -')
       expect(prompts).toEqual([])
+    })
+
+    it('a plain rerun after a timeout resumes the encrypt request and still asks for the Grant', async () => {
+      savedKey()
+      vi.mocked(watchAuthorization).mockResolvedValueOnce(TIMED_OUT).mockResolvedValueOnce(GRANT_AUTHORIZED)
+
+      expect(await runLogin({ scopes: ENCRYPT }, silentStdin(false))).toBe(2)
+      vi.mocked(log.line).mockClear()
+      // What the timeout message says to run: no --scopes.
+      const code = await runLogin({}, silentStdin(false))
+
+      expect(code).toBe(2)
+      expect(output()).toContain('(as first requested — override with --scopes)')
+      expect(output()).toContain('Encrypted uploads need the group key Grant')
+      expect(readSessionFile(sessionPath())?.scopes).toBe(ENCRYPT)
+    })
+
+    it.each([
+      'createDataSet, addPieces, encrypt',
+      'createDataSet,addPieces,encrypt,',
+      ',addPieces,,ENCRYPT,createdataset',
+    ])('resumes anything --scopes accepts: %s', async (given) => {
+      savedKey()
+      vi.mocked(watchAuthorization).mockResolvedValueOnce(TIMED_OUT).mockResolvedValueOnce(GRANT_AUTHORIZED)
+
+      expect(await runLogin({ scopes: given }, silentStdin(false))).toBe(2)
+      expect(readSessionFile(sessionPath())?.scopes).toBe(ENCRYPT)
+      vi.mocked(log.line).mockClear()
+      const code = await runLogin({}, silentStdin(false))
+
+      expect(code).toBe(2)
+      expect(output()).toContain('Encrypted uploads need the group key Grant')
     })
 
     it('without a terminal, never blocks: prints the link and the resume command, and exits 2', async () => {

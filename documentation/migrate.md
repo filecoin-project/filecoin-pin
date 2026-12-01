@@ -4,7 +4,7 @@
 
 A migrate piece is an aggregate: one multi-root [CAR](glossary.md#car) file whose blocks are the concatenated blocks of many source CIDs, each downloaded as its own [member CAR](glossary.md#member-car). The piece is what gets a [Piece CID](glossary.md#piece-cid), gets uploaded, and gets committed; the member CARs exist only on local disk while the piece is being assembled. In `migrate.db` the members are the `pieces` table (one row per source CID) and the aggregates are the `sub_pieces` table (one row per uploaded piece).
 
-This page explains the pipeline and the guarantees behind it. For flags and defaults, run `filecoin-pin migrate --help`.
+This page explains the pipeline and the guarantees behind it. For flags and defaults, run `filecoin-pin migrate --help`. The CLI defaults to mainnet; pass `--network calibration` to try it on the testnet first.
 
 ## Why not just run `add` in a loop
 
@@ -20,7 +20,7 @@ download + verify --> pack --> upload --> commit --> evict
         +-------------- disk budget freed <------------+
 ```
 
-1. **Download and verify.** Each CID is fetched from a trustless gateway as a CAR, once. In a single pass the bytes are written to a member file on disk while every block is hash-checked against its CID, the DAG is walked to confirm every reachable link is present, and the [CommP](glossary.md#commp) is computed. A truncated or corrupt gateway response fails that CID loudly instead of migrating incomplete data. The bytes that were verified are the bytes on disk, and later the bytes uploaded. Verification supports sha2-256 and sha2-512 multihashes (plus identity CIDs); a DAG hashed with anything else, such as blake2b, fails that CID with a `no hasher` error.
+1. **Download and verify.** Each CID is fetched from a trustless gateway as a CAR, once. There is no default gateway: `--gateway` names the trustless gateway that serves your content (repeatable, tried in order). In a single pass the bytes are written to a member file on disk while every block is hash-checked against its CID, the DAG is walked to confirm every reachable link is present, and the [CommP](glossary.md#commp) is computed. A truncated or corrupt gateway response fails that CID loudly instead of migrating incomplete data. The bytes that were verified are the bytes on disk, and later the bytes uploaded. Verification supports sha2-256 and sha2-512 multihashes (plus identity CIDs); a DAG hashed with anything else, such as blake2b, fails that CID with a `no hasher` error.
 2. **Pack.** When enough verified members accumulate to fill a piece (default target 1000 MiB), they are bin-packed and assembled into one multi-root CAR, streamed disk-to-disk. The assembled piece's CommP is computed during assembly. Member files are deleted only after the piece and its member list are recorded atomically. A CID too large to share a piece ships alone; a CID over the 1016 MiB cap cannot migrate on this path and is reported, not dropped silently.
 3. **Upload.** Each packed piece is stored on the primary provider over HTTP. Secondary copies pull provider-to-provider from the primary, so your bandwidth is spent once per piece regardless of `--copies`. A stored-but-uncommitted piece is "parked": [Curio](glossary.md#curio) garbage-collects parked pieces after a window (roughly 2 hours, provider-configurable, not discoverable), which is why commit timing matters.
 4. **Commit and evict.** Parked pieces are flushed through one `addPieces` transaction when the batch reaches 40, when the oldest parked piece nears the assumed GC window (the margin adapts to observed confirmation times), or when the source drains. Once a piece is committed on chain, its staged file is deleted, which frees disk budget and unblocks the download stage.
@@ -43,6 +43,7 @@ State lives in `migrate.db` under the filecoin-pin data directory (`--db` overri
 - Packed pieces on disk are re-verified and re-enter the upload queue.
 - A commit whose outcome is unknown (the process died mid-transaction) is never blindly retried. Resume checks the transaction receipt first: if the `PiecesAdded` event is on chain, the piece is marked committed; if not, it re-queues. A blind retry could add the same piece to your [data set](glossary.md#data-set) twice, so rows that cannot be resolved either way stay flagged and the run exits non-zero.
 - Nothing staged is deleted until the piece it belongs to is committed for every copy that still needs the local bytes.
+- Unfinished uploads are finished on the provider that holds them. If a resumed run would pick a different provider (for example, one failed the SDK's health check), it stops before downloading and names the `--provider-id` flags to re-run with.
 
 Two runs against the same `migrate.db` at the same time are not supported.
 
