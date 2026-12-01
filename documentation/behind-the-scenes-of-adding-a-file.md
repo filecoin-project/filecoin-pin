@@ -17,7 +17,7 @@ graph TD
     %% Non-blockchain nodes
     Start([User: Select File or Directory to Add])
     CreateCAR[FP: Create CAR<br/><br/>✓ IPFS Root CID known]
-    UploadCAR[FP: Upload CAR to SP<br/><br/>✓ SP /piece/$pieceCid retrieval]
+    UploadCAR[FP: Upload CAR to SP<br/><br/>✓ SP /public/$pieceCid retrieval]
     IndexCAR{{SP: Index CAR CIDs<br/><br/>✓ SP /ipfs/$cid retrieval}}
     AdvertiseCAR{{SP: Advertise CAR CIDs to IPNI}}
     AwaitIPNIIndexing[FP: Await IPNI Indexing<br/><br/>✓ IPNI provider records<br/>✓ IPFS Mainnet retrieval possible]
@@ -103,7 +103,7 @@ Piece metadata, including custom `--metadata` entries, is emitted in the `PieceA
 
 SP parks the Piece and queues it up for processing, while the client gets an HTTP response with the [Piece CID](glossary.md#piece-cid).  The server calculates the Piece CID for the data and confirms that it matches the Piece CID calculated and provided by the Filecoin Pin client to provide assurance that we are providing the exact bytes we expect.
 
-Since the SP has the data for the Piece, it can be retrieved with https://sp.domain/piece/$pieceCid retrieval.
+The public Piece is now available at `https://sp.domain/public/<piece-cid>`.
 
 *Expected duration:*
 
