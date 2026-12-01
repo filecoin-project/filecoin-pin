@@ -307,6 +307,7 @@ export async function runDirectUpload(
           if (recovered != null) Object.assign(ctx, await deps.contextForDataSet(opts, recovered))
           if (cids.every((cid) => db.uploadStatus(cid, ctx.providerId) === 'committed')) {
             commitFailures = 0
+            gcRejections = 0
             return true
           }
         } catch (checkErr) {
