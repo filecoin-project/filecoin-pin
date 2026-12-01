@@ -211,6 +211,14 @@ export class MigrationDB {
   }
 
   /** CIDs not yet downloaded and verified. Failed CIDs re-enter the queue. */
+  /** CIDs that exceed the per-piece upload cap, from this and earlier runs. */
+  oversizedCids(): string[] {
+    return this.#db
+      .prepare(`SELECT cid FROM pieces WHERE scope = ? AND status = 'oversized' ORDER BY cid`)
+      .all(this.scope)
+      .map((row) => (row as { cid: string }).cid)
+  }
+
   pendingCids(): string[] {
     const rows = this.#db
       .prepare(`SELECT cid FROM pieces WHERE scope = ? AND status IN ('pending', 'failed') ORDER BY cid`)
@@ -698,6 +706,24 @@ export class MigrationDB {
          WHERE uploads.status NOT IN ('committed', 'add_unconfirmed')`
       )
       .run(this.scope, subPieceCid, providerId, role, now, error, now)
+  }
+
+  /** Providers holding unfinished uploads (parked, add_unconfirmed, collected), with their role. */
+  unresolvedUploadProviders(): Array<{ providerId: string; role: UploadRole }> {
+    return this.#db
+      .prepare(
+        `SELECT DISTINCT provider_id AS providerId, role FROM uploads
+         WHERE scope = ? AND status IN ('parked', 'add_unconfirmed', 'collected') ORDER BY role, provider_id`
+      )
+      .all(this.scope) as Array<{ providerId: string; role: UploadRole }>
+  }
+
+  /** Status of one (sub-piece, provider) upload row, or null when none exists. */
+  uploadStatus(subPieceCid: string, providerId: string): UploadStatus | null {
+    const row = this.#db
+      .prepare(`SELECT status FROM uploads WHERE scope = ? AND sub_piece_cid = ? AND provider_id = ?`)
+      .get(this.scope, subPieceCid, providerId) as { status: UploadStatus } | undefined
+    return row?.status ?? null
   }
 
   uploadsByStatus(providerId: string, status: UploadStatus): UploadRow[] {
