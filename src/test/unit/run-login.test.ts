@@ -32,7 +32,7 @@ const REGISTRY = '0x00000000000000000000000000000000000000dd'
 const FUTURE = 1790380800n
 const KEY = `0x${'11'.repeat(32)}` as const
 const AUTHORIZE_LINK_PREFIX = 'https://console.test/console/setup?authorize='
-const FUNDING_LINK = 'https://console.test/console?deposit=2&operator=fwss&network=calibration'
+const FUNDING_LINK = 'https://console.test/console?deposit=2&operator=fwss&approval=unlimited&network=calibration'
 
 const FULL_GRANT: WatchAuthorizationResult = {
   status: 'granted',
@@ -216,7 +216,7 @@ describe('runLogin', () => {
 
     const text = output()
     expect(text).toContain(
-      'Approve the storage service in the console:\nhttps://console.test/console?operator=fwss&network=calibration\n'
+      'Approve the storage service in the console:\nhttps://console.test/console?operator=fwss&approval=unlimited&network=calibration\n'
     )
     expect(text).not.toContain('One step fixes both')
     expect(text).not.toContain('deposit=')

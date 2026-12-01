@@ -118,7 +118,7 @@ export function buildConsoleUrl(consoleUrl: string): string {
  */
 export function buildFundingUrl(consoleUrl: string, depositUsdfc: number, chainId: number): string {
   return withUtm(
-    `${trimSlash(consoleUrl)}/console?deposit=${depositUsdfc}&operator=fwss${networkParam(chainId)}`,
+    `${trimSlash(consoleUrl)}/console?deposit=${depositUsdfc}&operator=fwss&approval=unlimited${networkParam(chainId)}`,
     'fund'
   )
 }
@@ -129,5 +129,5 @@ export function buildFundingUrl(consoleUrl: string, depositUsdfc: number, chainI
  * the add-service dialog for the storage service with nothing to deposit.
  */
 export function buildApproveUrl(consoleUrl: string, chainId: number): string {
-  return withUtm(`${trimSlash(consoleUrl)}/console?operator=fwss${networkParam(chainId)}`, 'fund')
+  return withUtm(`${trimSlash(consoleUrl)}/console?operator=fwss&approval=unlimited${networkParam(chainId)}`, 'fund')
 }

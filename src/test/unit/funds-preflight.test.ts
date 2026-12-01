@@ -77,7 +77,7 @@ describe('assertUploadFunds', () => {
     const text = output()
     expect(text).toContain('✗ available funds 0.12 USDFC')
     expect(text).toContain('~3.40 USDFC')
-    expect(text).toContain('https://console.test/console?deposit=4&operator=fwss&network=mainnet')
+    expect(text).toContain('https://console.test/console?deposit=4&operator=fwss&approval=unlimited&network=mainnet')
     expect(text).toContain('filecoin-pin add ./photos')
   })
 
@@ -103,7 +103,7 @@ describe('assertUploadFunds', () => {
     expect(text).toContain('not approved')
     expect(text).toContain('✓ available funds')
     expect(text).toContain('Approve the storage service in the console:')
-    expect(text).toContain('https://console.test/console?operator=fwss&network=mainnet\n')
+    expect(text).toContain('https://console.test/console?operator=fwss&approval=unlimited&network=mainnet\n')
     expect(text).not.toContain('deposit=')
   })
 
@@ -116,7 +116,7 @@ describe('assertUploadFunds', () => {
     )
     const text = output()
     expect(text).toContain('Top up (amount pre-filled, one transaction):')
-    expect(text).toContain('https://console.test/console?deposit=3&operator=fwss&network=mainnet')
+    expect(text).toContain('https://console.test/console?deposit=3&operator=fwss&approval=unlimited&network=mainnet')
     expect(text).not.toContain('Approve the storage service')
   })
 })
