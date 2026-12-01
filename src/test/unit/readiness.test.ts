@@ -15,6 +15,7 @@ describe('serviceApproval', () => {
 describe('formatReadinessLines', () => {
   it('fails a limited approval without calling it missing', () => {
     const lines = formatReadinessLines({ serviceApproval: 'limited', depositUsdfc: 1n }, true)
-    expect(lines[1]).toContain('✗ storage service approved with limits (uploads need unlimited)')
+    expect(lines[1]).toContain('✗')
+    expect(lines[1]).toContain('storage service approved with limits (uploads need unlimited)')
   })
 })
