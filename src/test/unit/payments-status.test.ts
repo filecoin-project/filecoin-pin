@@ -13,7 +13,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../../core/synapse/index.js', () => ({
   initializeSynapse: vi.fn(async () => ({
-    chain: { name: 'mainnet' },
+    chain: { name: 'mainnet', id: 314 },
     payments: { accountSummary: mocks.accountSummary },
   })),
   getClientAddress: vi.fn(() => '0x1234'),
@@ -206,17 +206,30 @@ describe('showPaymentStatus', () => {
     expect(lines.some((line) => line.includes('HEALTHY'))).toBe(true)
   })
 
-  it('reports WARNING and points to the console when the storage service is not approved', async () => {
+  it('reports WARNING with the approval link when the storage service is not approved', async () => {
     mocks.accountSummary.mockResolvedValue(summary(parseEther('36.7')))
-    mocks.checkAllowances.mockResolvedValue({ needsUpdate: true })
+    mocks.checkAllowances.mockResolvedValue({ needsUpdate: true, currentAllowances: { isApproved: false } })
 
     await showPaymentStatus({})
 
     const lines = loggedLines()
     expect(lines.some((line) => line.includes('Storage service') && line.includes('not approved yet'))).toBe(true)
-    expect(lines.some((line) => line.includes('Approve it in the console:  filecoin-pin dashboard'))).toBe(true)
+    expect(lines.some((line) => line.includes('operator=fwss&approval=unlimited&network=mainnet'))).toBe(true)
     expect(lines.some((line) => line.includes('WARNING'))).toBe(true)
     expect(lines.some((line) => line.includes('HEALTHY'))).toBe(false)
+  })
+
+  it('reports an approval with limits as WARNING, not as missing', async () => {
+    mocks.accountSummary.mockResolvedValue(summary(parseEther('36.7')))
+    mocks.checkAllowances.mockResolvedValue({ needsUpdate: true, currentAllowances: { isApproved: true } })
+
+    await showPaymentStatus({})
+
+    const lines = loggedLines()
+    expect(lines.some((line) => line.includes('approved with limits (uploads need unlimited)'))).toBe(true)
+    expect(lines.some((line) => line.includes('not approved yet'))).toBe(false)
+    expect(lines.some((line) => line.includes('operator=fwss&approval=unlimited&network=mainnet'))).toBe(true)
+    expect(lines.some((line) => line.includes('WARNING'))).toBe(true)
   })
 
   it('names the storage service approval read when it fails', async () => {

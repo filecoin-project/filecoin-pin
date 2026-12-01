@@ -15,8 +15,10 @@ import {
   getUsdfcAcquisitionHelpMessage,
   validateGasRequirement,
 } from '../core/payments/index.js'
+import { buildApproveUrl, resolveConsoleUrl } from '../core/session/console-url.js'
 import { getClientAddress, initializeSynapse } from '../core/synapse/index.js'
 import { formatFIL, formatUSDFC } from '../core/utils/format.js'
+import { SERVICE_APPROVAL_COPY, serviceApproval } from '../login/readiness.js'
 import { type CLIAuthOptions, getCLILogger, parseCLIAuth } from '../utils/cli-auth.js'
 import { cancel, createSpinner, formatFileSize, intro, outro } from '../utils/cli-helpers.js'
 import { log } from '../utils/cli-logger.js'
@@ -98,8 +100,8 @@ export async function showPaymentStatus(options: StatusOptions): Promise<void> {
       totalFixedLockup,
     } = accountSummary
 
-    const serviceApproved = !allowances.needsUpdate
-    const accountStatus = deriveAccountStatus(runwayInEpochs, debt, serviceApproved)
+    const approval = serviceApproval(allowances)
+    const accountStatus = deriveAccountStatus(runwayInEpochs, debt, approval === 'approved')
     const statusColor = ACCOUNT_STATUS_COLORS[accountStatus]
     const fundedUntilStr = formatFundedUntil(runwayInEpochs, lockupRatePerEpoch)
     const burnRatePerMonth = lockupRatePerEpoch * TIME_CONSTANTS.EPOCHS_PER_DAY * TIME_CONSTANTS.DAYS_PER_MONTH
@@ -133,8 +135,12 @@ export async function showPaymentStatus(options: StatusOptions): Promise<void> {
     log.line('')
 
     log.line(pc.bold('Account'))
-    log.indent(`${'Storage service'.padEnd(LBL)} ${serviceApproved ? 'approved' : pc.yellow('not approved yet')}`)
-    if (!serviceApproved) log.indent(pc.yellow('⚠ Approve it in the console:  filecoin-pin dashboard'))
+    const approvalCopy = SERVICE_APPROVAL_COPY[approval]
+    log.indent(`${'Storage service'.padEnd(LBL)} ${approval === 'approved' ? approvalCopy : pc.yellow(approvalCopy)}`)
+    if (approval !== 'approved') {
+      log.indent(pc.yellow(`⚠ ${approval === 'limited' ? 'Lift the limits' : 'Approve it'} in the console:`))
+      log.line(buildApproveUrl(resolveConsoleUrl(), synapse.chain.id))
+    }
     log.indent(`${'Total deposited'.padEnd(LBL)} ${formatUSDFC(funds)} USDFC`)
     log.indent(`${'Available to withdraw'.padEnd(LBL)} ${formatUSDFC(availableFunds)} USDFC`)
     log.indent(`${'Burn rate'.padEnd(LBL)} ${formatUSDFC(burnRatePerMonth)} USDFC / month`)
