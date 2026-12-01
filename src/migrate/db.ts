@@ -200,7 +200,7 @@ export class MigrationDB {
       );
       -- Object-store items (gs://bucket/name) and the root CID each imported
       -- to; the manifest a restore walks. crc32c is the listing's content hash.
-      -- group_key_id is the --encrypt group key (foc/ks), NULL for plain.
+      -- group_key_id is the --encrypt group key (foc/gkid), NULL for plain.
       CREATE TABLE IF NOT EXISTS sources (
         scope            TEXT NOT NULL,
         url              TEXT NOT NULL,

@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
-import { keyspaceKeys as deriveGroupKey, type WriteTarget, writeTarget } from '@filoz/keysmith'
+import { deriveGroupKey, type WriteTarget, writeTarget } from '@filoz/keysmith'
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { decryptToDirectory } from '../../common/encryption.js'
 import { ownerKeyResolver } from '../../common/group-key.js'
@@ -167,7 +167,7 @@ describe('stageGcsObject with --encrypt', () => {
   let dir: string
   let target: WriteTarget
   beforeAll(async () => {
-    const { kk, descriptor } = await deriveGroupKey(OWNER, { owner: OWNER.address, keyspace: GROUP_KEY })
+    const { groupKey: kk, descriptor } = await deriveGroupKey(OWNER, { owner: OWNER.address, groupKeyId: GROUP_KEY })
     target = writeTarget(descriptor, kk)
   })
   beforeEach(async () => {
@@ -196,9 +196,9 @@ describe('stageGcsObject with --encrypt', () => {
   })
 
   it("restores an object encrypted under its source's group key with the owner wallet", async () => {
-    const { kk, descriptor } = await deriveGroupKey(OWNER, {
+    const { groupKey: kk, descriptor } = await deriveGroupKey(OWNER, {
       owner: OWNER.address,
-      keyspace: sourceGroupKeyId('gs://bk/scans'),
+      groupKeyId: sourceGroupKeyId('gs://bk/scans'),
     })
     const bytes = randomBytes(1024 * 1024 + 3)
     const member = await stageGcsObject(
@@ -211,6 +211,32 @@ describe('stageGcsObject with --encrypt', () => {
     const out = join(dir, 'out')
     await decryptToDirectory(member.memberCarPath, out, ownerKeyResolver(OWNER))
     expect((await readFile(join(out, 'a.tiff'))).equals(bytes)).toBe(true)
+  })
+
+  it('writes a keysmith format 2 envelope that names its group key and group', async () => {
+    const { groupKey, descriptor } = await deriveGroupKey(OWNER, { owner: OWNER.address, groupKeyId: GROUP_KEY })
+    const bytes = randomBytes(1024 * 1024 + 3)
+    const member = await stageGcsObject(
+      'gs://bk/a.bin',
+      dir,
+      {},
+      fakeBucket({ 'a.bin': bytes }),
+      writeTarget(descriptor, groupKey, 'scans/2024')
+    )
+    let labels: unknown
+    const out = join(dir, 'out')
+    await decryptToDirectory(member.memberCarPath, out, (info) => {
+      labels = info.appMetadata
+      return ownerKeyResolver(OWNER)(info)
+    })
+    expect(labels).toEqual({
+      'foc/v': 2,
+      'foc/own': OWNER.address.toLowerCase(),
+      'foc/gkid': GROUP_KEY,
+      'foc/group': 'scans/2024',
+      'foc/salt': expect.stringMatching(/^0x[0-9a-f]{32}$/),
+    })
+    expect((await readFile(join(out, 'a.bin'))).equals(bytes)).toBe(true)
   })
 
   it('never writes plaintext to the staging directory', async () => {

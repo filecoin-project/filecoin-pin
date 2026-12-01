@@ -1,4 +1,4 @@
-import { keyspaceKeys as deriveGroupKey } from '@filoz/keysmith'
+import { deriveGroupKey } from '@filoz/keysmith'
 import type { Synapse } from '@filoz/synapse-sdk'
 import pino from 'pino'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -6,7 +6,7 @@ import { OWNER_WALLET_REQUIRED, ownerGroupKey } from '../../common/group-key.js'
 import type { DataSetSummary } from '../../core/data-set/index.js'
 import type { SynapseSetupConfig } from '../../core/synapse/index.js'
 import { assertEncryptedDataSets, migrateGroupKey, sourceGroupKeyId } from '../../migrate/migrate.js'
-import { GROUP_KEY, makeGrant, OWNER, SESSION_KEY } from '../fixtures/group-key-grants.js'
+import { GROUP_KEY, groupKeyCommitment, makeGrant, OWNER, SESSION_KEY } from '../fixtures/group-key-grants.js'
 
 const { mockListDataSets } = vi.hoisted(() => ({ mockListDataSets: vi.fn() }))
 vi.mock('../../core/data-set/list-data-sets.js', () => ({ listDataSets: mockListDataSets }))
@@ -37,10 +37,22 @@ describe('migrateGroupKey', () => {
   const SOURCE_KEY = '0x607caab7156112fc8387bddea0735e0e'
 
   it("writes under the source's group key, not the oldest one add --encrypt picks", async () => {
-    const { commitment } = await deriveGroupKey(OWNER, { owner: OWNER.address, keyspace: OLDER })
-    onChain([{ dataSetId: 5n, isLive: true, metadata: { 'foc/ks': OLDER, 'foc/kc': commitment, 'foc/enc': '1' } }])
+    const { commitment } = await deriveGroupKey(OWNER, { owner: OWNER.address, groupKeyId: OLDER })
+    onChain([{ dataSetId: 5n, isLive: true, metadata: { 'foc/gkid': OLDER, 'foc/kc': commitment, 'foc/enc': '1' } }])
     const picked = await migrateGroupKey(asOwner, NO_SESSION, SOURCE)
-    expect(picked.dataSetMetadata['foc/ks']).toBe(SOURCE_KEY)
+    expect(picked.dataSetMetadata['foc/gkid']).toBe(SOURCE_KEY)
+  })
+
+  it('records the group key in keysmith format 2, ignoring a 0.1.0 data set of the same id', async () => {
+    onChain([{ dataSetId: 5n, isLive: true, metadata: { 'foc/ks': SOURCE_KEY, 'foc/kc': 'v1.00', 'foc/enc': '1' } }])
+    const picked = await migrateGroupKey(asOwner, NO_SESSION, SOURCE)
+    expect(picked.dataSetMetadata).toEqual({
+      'foc/enc': '1',
+      'foc/gkid': SOURCE_KEY,
+      'foc/kc': await groupKeyCommitment(SOURCE_KEY),
+    })
+    expect(picked.dataSetMetadata['foc/kc']).toMatch(/^v2\.[0-9a-f]{32}$/)
+    expect(picked.target.group).toBeUndefined()
   })
 
   it('re-running a source reuses the data sets already tagged with its group key', async () => {
@@ -55,14 +67,14 @@ describe('migrateGroupKey', () => {
     mockListDataSets.mockResolvedValue([])
     const scans = await migrateGroupKey(asOwner, NO_SESSION, SOURCE)
     const other = await migrateGroupKey(asOwner, NO_SESSION, 'gs://bk/invoices')
-    expect(other.dataSetMetadata['foc/ks']).not.toBe(scans.dataSetMetadata['foc/ks'])
+    expect(other.dataSetMetadata['foc/gkid']).not.toBe(scans.dataSetMetadata['foc/gkid'])
     expect(other.dataSetMetadata['foc/kc']).not.toBe(scans.dataSetMetadata['foc/kc'])
   })
 
   it("stops when the source's group key is on chain with another commitment", async () => {
     onChain([
-      { dataSetId: 3n, isLive: true, metadata: { 'foc/ks': SOURCE_KEY, 'foc/kc': 'one', 'foc/enc': '1' } },
-      { dataSetId: 4n, isLive: true, metadata: { 'foc/ks': SOURCE_KEY, 'foc/kc': 'two', 'foc/enc': '1' } },
+      { dataSetId: 3n, isLive: true, metadata: { 'foc/gkid': SOURCE_KEY, 'foc/kc': 'one', 'foc/enc': '1' } },
+      { dataSetId: 4n, isLive: true, metadata: { 'foc/gkid': SOURCE_KEY, 'foc/kc': 'two', 'foc/enc': '1' } },
     ])
     await expect(migrateGroupKey(asOwner, NO_SESSION, SOURCE)).rejects.toThrow(
       new RegExp(`group key ${SOURCE_KEY} .*data sets 3, 4`)
@@ -94,7 +106,28 @@ describe('migrateGroupKey', () => {
       vi.stubEnv('GROUP_KEY_ID', SOURCE_KEY)
       mockListDataSets.mockResolvedValue([])
       const picked = await migrateGroupKey(asSession, session, SOURCE)
-      expect(picked.dataSetMetadata['foc/ks']).toBe(SOURCE_KEY)
+      expect(picked.dataSetMetadata['foc/gkid']).toBe(SOURCE_KEY)
+    })
+
+    it("writes under the group of a Grant for one group of the source's group key", async () => {
+      vi.stubEnv('GROUP_KEY_GRANT', await makeGrant({ groupKey: SOURCE_KEY, node: 'group:scans/2024' }))
+      vi.stubEnv('GROUP_KEY_ID', SOURCE_KEY)
+      mockListDataSets.mockResolvedValue([])
+      const picked = await migrateGroupKey(asSession, session, SOURCE)
+      expect(picked.target.group).toBe('scans/2024')
+      expect(picked.dataSetMetadata['foc/gkid']).toBe(SOURCE_KEY)
+    })
+
+    it('with Grants for several groups, writes under the one for the whole group key', async () => {
+      const grants = [
+        await makeGrant({ groupKey: SOURCE_KEY, node: 'group:scans/2024' }),
+        await makeGrant({ groupKey: SOURCE_KEY }),
+      ]
+      vi.stubEnv('GROUP_KEY_GRANT', grants.join(','))
+      vi.stubEnv('GROUP_KEY_ID', SOURCE_KEY)
+      mockListDataSets.mockResolvedValue([])
+      const picked = await migrateGroupKey(asSession, session, SOURCE)
+      expect(picked.target.group).toBeUndefined()
     })
   })
 })
@@ -106,13 +139,13 @@ describe('assertEncryptedDataSets', () => {
     const encrypted = { ...groupKey.dataSetMetadata, withIPFSIndexing: '' }
     mockListDataSets.mockResolvedValue([
       { dataSetId: 1n, isLive: true, metadata: { withIPFSIndexing: '' } },
-      { dataSetId: 2n, isLive: true, metadata: { ...encrypted, 'foc/ks': `0x${'ff'.repeat(16)}` } },
+      { dataSetId: 2n, isLive: true, metadata: { ...encrypted, 'foc/gkid': `0x${'ff'.repeat(16)}` } },
       { dataSetId: 3n, isLive: true, metadata: encrypted },
     ])
     await expect(assertEncryptedDataSets(asOwner, [1n], groupKey, logger)).rejects.toThrow(
-      /Data set 1 .*foc\/enc is missing/
+      'Data set 1 is public, this upload is public encrypted'
     )
-    await expect(assertEncryptedDataSets(asOwner, [2n], groupKey, logger)).rejects.toThrow(/Data set 2 .*foc\/ks/)
+    await expect(assertEncryptedDataSets(asOwner, [2n], groupKey, logger)).rejects.toThrow(/Data set 2 .*foc\/gkid/)
     await expect(assertEncryptedDataSets(asOwner, [3n], groupKey, logger)).resolves.toBeUndefined()
   })
 })

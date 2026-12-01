@@ -14,8 +14,14 @@ import pino, { type Logger } from 'pino'
 import { type Hex, sha256, slice, toHex } from 'viem'
 import { CliFatal, isCliFatal } from '../common/cli-errors.js'
 import { assertUploadFunds, rerunHint } from '../common/funds-preflight.js'
-import { OWNER_WALLET_REQUIRED, type OwnerGroupKey, ownerGroupKey, ownerSigner } from '../common/group-key.js'
-import { grantGroupKey, loadGroupKeyGrant } from '../common/group-key-grant.js'
+import {
+  GROUP_KEY_ID_KEY,
+  OWNER_WALLET_REQUIRED,
+  type OwnerGroupKey,
+  ownerGroupKey,
+  ownerSigner,
+} from '../common/group-key.js'
+import { grantGroupKey, loadGroupKeyGrants } from '../common/group-key-grant.js'
 import { assertExplicitDataSets, validatePaymentSetup } from '../common/upload-flow.js'
 import { getDataDirectory } from '../config.js'
 import { DEFAULT_COPIES, IPFS_INDEXED_METADATA } from '../core/synapse/constants.js'
@@ -150,17 +156,19 @@ export async function migrateGroupKey(
 ): Promise<OwnerGroupKey> {
   const groupKeyId = sourceGroupKeyId(source)
   const signer = ownerSigner(synapse)
-  if (signer != null) return ownerGroupKey(synapse, signer, logger, groupKeyId)
+  if (signer != null) return ownerGroupKey(synapse, signer, logger, undefined, groupKeyId)
   if ('sessionKey' in config && config.sessionKey != null) {
     const session = { sessionKey: config.sessionKey as Hex, walletAddress: getClientAddress(synapse) }
-    const opened = await loadGroupKeyGrant(session, synapse.chain.id)
-    if (opened.groupKeyId !== groupKeyId) {
-      opened.key.fill(0)
+    // Every Grant loaded is for GROUP_KEY_ID, so the first names them all.
+    const grants = await loadGroupKeyGrants(session, synapse.chain.id)
+    const held = grants[0]?.groupKeyId
+    if (held !== groupKeyId) {
+      for (const g of grants) g.key.fill(0)
       throw new Error(
-        `This session key's Grant is for group key ${opened.groupKeyId}, but ${source} encrypts under group key ${groupKeyId}; run with the owner wallet (set PRIVATE_KEY), or with a Grant for group key ${groupKeyId}.`
+        `This session key's Grant is for group key ${held}, but ${source} encrypts under group key ${groupKeyId}; run with the owner wallet (set PRIVATE_KEY), or with a Grant for group key ${groupKeyId}.`
       )
     }
-    return grantGroupKey(synapse, opened, logger)
+    return grantGroupKey(synapse, grants, undefined, logger)
   }
   throw new Error(OWNER_WALLET_REQUIRED)
 }
@@ -345,7 +353,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     const db = new MigrationDB(dbPath, `${networkSlug}:${owner}`)
     try {
       db.addCids(cids)
-      db.addSources(objects, groupKey?.dataSetMetadata['foc/ks'])
+      db.addSources(objects, groupKey?.dataSetMetadata[GROUP_KEY_ID_KEY])
       cliLog.line(`Registered ${cids.length + objects.length} item(s) from ${sourceArg} (state: ${db.path})`)
       cliLog.flush()
 

@@ -3,7 +3,7 @@ import { readdirSync, statSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { keyspaceKeys as deriveGroupKey, writeTarget } from '@filoz/keysmith'
+import { deriveGroupKey, writeTarget } from '@filoz/keysmith'
 import type { Synapse } from '@filoz/synapse-sdk'
 import { CarWriter } from '@ipld/car'
 import toBuffer from 'it-to-buffer'
@@ -463,7 +463,7 @@ describe('runMigrate pipeline', () => {
 
   it('counts the encrypted temporary copy in the download ceiling error', async () => {
     // hardCap is 3000: 1200 bytes stage plain within it, but not alongside their encrypted copy.
-    const { kk, descriptor } = await deriveGroupKey(OWNER, { owner: OWNER.address, keyspace: GROUP_KEY })
+    const { groupKey: kk, descriptor } = await deriveGroupKey(OWNER, { owner: OWNER.address, groupKeyId: GROUP_KEY })
     const bucketFetch: GcsFetch = async () => new Response(new Uint8Array(1200))
     const h = await harness({ cids: [], budgetBytes: 4000, packTargetBytes: 1000 })
     try {
