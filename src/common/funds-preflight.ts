@@ -128,7 +128,7 @@ export async function assertUploadFunds(
       shortfall > 0n ? summary.availableFunds + shortfall : estimate.costs.lockups.total + estimate.costs.fees.total,
     covered: shortfall === 0n,
   }
-  if (readiness.serviceApproved && estimate.costs.ready) return
+  if (readiness.serviceApproval === 'approved' && estimate.costs.ready) return
 
   const consoleUrl = resolveConsoleUrl()
   const headline = `${pc.red('✗')} Account can't pay for this upload`
@@ -136,7 +136,7 @@ export async function assertUploadFunds(
   else spinner.stop(headline)
   for (const line of formatReadinessLines(readiness, true, funds)) log.line(line)
   // The link on its own line, unstyled, so it copies and parses cleanly.
-  if (!readiness.serviceApproved && funds.covered) {
+  if (readiness.serviceApproval !== 'approved' && funds.covered) {
     log.line('  Approve the storage service in the console:')
     log.line(buildApproveUrl(consoleUrl, synapse.chain.id))
   } else {

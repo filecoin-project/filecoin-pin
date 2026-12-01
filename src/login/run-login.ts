@@ -328,7 +328,7 @@ async function reportReadiness(
   log.line('')
   log.line('  Account readiness for uploads:')
   for (const line of formatReadinessLines(readiness, true)) log.line(line)
-  const needsApproval = !readiness.serviceApproved
+  const needsApproval = readiness.serviceApproval !== 'approved'
   const needsDeposit = readiness.depositUsdfc === 0n
   if (needsApproval || needsDeposit) {
     log.line('')
