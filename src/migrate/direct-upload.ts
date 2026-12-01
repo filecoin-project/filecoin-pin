@@ -302,15 +302,27 @@ export async function runDirectUpload(
       const gcCid = collectedCidFromError(message)
       if (gcCid == null && submitted) {
         // The provider's status check can time out after the tx landed: let the chain decide, as a resume does.
+        let recovered: string | null = null
         try {
-          const recovered = await reconcileUnconfirmed(db, synapse, ctx, deps)
-          if (recovered != null) Object.assign(ctx, await deps.contextForDataSet(opts, recovered))
-          if (cids.every((cid) => db.uploadStatus(cid, ctx.providerId) === 'committed')) {
-            commitFailures = 0
-            return true
-          }
+          recovered = await reconcileUnconfirmed(db, synapse, ctx, deps)
         } catch (checkErr) {
           log.message(`warn: on-chain recovery after the failed commit failed: ${(checkErr as Error).message}`)
+        }
+        if (recovered != null) {
+          // An unbound context would create a second data set on its next commit.
+          const bound = await deps.contextForDataSet(opts, recovered).catch((bindErr: Error) => {
+            throw new Error(
+              `the commit landed in data set ${recovered} on provider ${ctx.providerId}, but binding to it failed ` +
+                `(${bindErr.message}); re-run the same command to resume`,
+              { cause: bindErr }
+            )
+          })
+          Object.assign(ctx, bound)
+        }
+        if (cids.every((cid) => db.uploadStatus(cid, ctx.providerId) === 'committed')) {
+          commitFailures = 0
+          gcRejections = 0
+          return true
         }
       }
       if (gcCid == null) {
@@ -557,6 +569,7 @@ export async function runDirectUpload(
             `error: store of ${sub.subPieceCid} on provider ${ctx.providerId} failed: ${(err as Error).message}`
           )
         }
+        await maybeFlush(false)
       }
       await drain()
     }
