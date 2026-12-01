@@ -1,14 +1,17 @@
 import { randomBytes } from 'node:crypto'
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import { deriveGroupKey, type WriteTarget, writeTarget } from '@filoz/keysmith'
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { decryptToDirectory } from '../../common/encryption.js'
 import { ownerKeyResolver } from '../../common/group-key.js'
 import { createCarFromPath } from '../../core/unixfs/car-builder.js'
 import { MigrationDB } from '../../migrate/db.js'
-import { type GcsFetch, listGcsObjects, parseGcsUrl, stageGcsObject } from '../../migrate/gcs.js'
+import { type GcsFetch, listGcsObjects, parseGcsUrl, rawGet, stageGcsObject } from '../../migrate/gcs.js'
 import { sourceGroupKeyId } from '../../migrate/migrate.js'
 import { GROUP_KEY, OWNER } from '../fixtures/group-key-grants.js'
 
@@ -37,7 +40,12 @@ function fakeBucket(objects: Record<string, Uint8Array<ArrayBuffer>>, pageSize =
     const page = matching.slice(start, start + pageSize)
     const next = start + pageSize < matching.length ? String(start + pageSize) : undefined
     return Response.json({
-      items: page.map((name) => ({ name, size: String(objects[name]?.length), crc32c: `crc-${name}` })),
+      items: page.map((name) => ({
+        name,
+        size: String(objects[name]?.length),
+        generation: `gen-${name}`,
+        ...(!name.startsWith('cmek-') && { crc32c: `crc-${name}` }),
+      })),
       ...(next != null && { nextPageToken: next }),
     })
   }
@@ -66,15 +74,22 @@ describe('listGcsObjects', () => {
     })
     const objects = await listGcsObjects({ bucket: 'bk', prefix: 'a/' }, bucket)
     expect(objects).toEqual([
-      { url: 'gs://bk/a/1', size: 1, crc32c: 'crc-a/1' },
-      { url: 'gs://bk/a/2', size: 2, crc32c: 'crc-a/2' },
-      { url: 'gs://bk/a/3', size: 3, crc32c: 'crc-a/3' },
+      { url: 'gs://bk/a/1', size: 1, generation: 'gen-a/1', crc32c: 'crc-a/1' },
+      { url: 'gs://bk/a/2', size: 2, generation: 'gen-a/2', crc32c: 'crc-a/2' },
+      { url: 'gs://bk/a/3', size: 3, generation: 'gen-a/3', crc32c: 'crc-a/3' },
     ])
   })
 
   it('names the bucket when the listing is refused', async () => {
     const refused: GcsFetch = async () => new Response('denied', { status: 403 })
     await expect(listGcsObjects({ bucket: 'bk', prefix: '' }, refused)).rejects.toThrow(/gs:\/\/bk.*403/)
+  })
+
+  it('lists an object that has no crc32c, as CMEK-encrypted objects do', async () => {
+    const bucket = fakeBucket({ 'cmek-1': new Uint8Array(4) })
+    expect(await listGcsObjects({ bucket: 'bk', prefix: '' }, bucket)).toEqual([
+      { url: 'gs://bk/cmek-1', size: 4, generation: 'gen-cmek-1', crc32c: null },
+    ])
   })
 })
 
@@ -95,7 +110,13 @@ describe('stageGcsObject', () => {
     const bucket = fakeBucket({ 'scans/scan.tiff': bytes })
 
     let counted = 0
-    const member = await stageGcsObject('gs://bk/scans/scan.tiff', dir, { onBytes: (d) => (counted += d) }, bucket)
+    const member = await stageGcsObject(
+      'gs://bk/scans/scan.tiff',
+      dir,
+      { onBytes: (d) => (counted += d) },
+      bucket,
+      'g1'
+    )
 
     expect(member.cid).toBe(added.rootCid.toString())
     expect(member.url).toBe('gs://bk/scans/scan.tiff')
@@ -126,14 +147,14 @@ describe('stageGcsObject', () => {
     const countedAtPull: number[] = []
     const chunks = [new Uint8Array(1000).fill(1), new Uint8Array(1000).fill(2)]
     const bucket = streamingBucket(chunks, () => countedAtPull.push(counted))
-    await stageGcsObject('gs://bk/a', dir, { onBytes: (d) => (counted += d) }, bucket)
+    await stageGcsObject('gs://bk/a', dir, { onBytes: (d) => (counted += d) }, bucket, 'g1')
     expect(countedAtPull.at(-1)).toBeGreaterThan(0)
   })
 
   it('frees its bytes and its temp CAR when the import fails', async () => {
     let counted = 0
     const bucket = streamingBucket([new Uint8Array(3 * 1024 * 1024).fill(7)], () => undefined, true)
-    await expect(stageGcsObject('gs://bk/a', dir, { onBytes: (d) => (counted += d) }, bucket)).rejects.toThrow(
+    await expect(stageGcsObject('gs://bk/a', dir, { onBytes: (d) => (counted += d) }, bucket, 'g1')).rejects.toThrow(
       /connection reset/
     )
     expect(counted).toBe(0)
@@ -149,15 +170,25 @@ describe('stageGcsObject', () => {
       counted += d
       if (d > 0 && counted > 2500) throw new Error('budget exhausted')
     }
-    await expect(stageGcsObject('gs://bk/a', dir, { onBytes }, bucket)).rejects.toThrow(/budget exhausted/)
+    await expect(stageGcsObject('gs://bk/a', dir, { onBytes }, bucket, 'g1')).rejects.toThrow(/budget exhausted/)
     expect(pulls).toBeLessThan(10)
     expect(counted).toBe(0)
     expect(await readdir(dir)).toEqual([])
   })
 
+  it('downloads the generation that was listed, not whatever is current', async () => {
+    const requested: string[] = []
+    const bucket: GcsFetch = async (url) => {
+      requested.push(url)
+      return new Response(new Uint8Array(8))
+    }
+    await stageGcsObject('gs://bk/a', dir, {}, bucket, '1700000000000001')
+    expect(new URL(requested[0] ?? '').searchParams.get('generation')).toBe('1700000000000001')
+  })
+
   it('fails as source_not_found when the object is gone', async () => {
     const bucket = fakeBucket({})
-    await expect(stageGcsObject('gs://bk/gone', dir, {}, bucket)).rejects.toMatchObject({
+    await expect(stageGcsObject('gs://bk/gone', dir, {}, bucket, 'g1')).rejects.toMatchObject({
       category: 'source_not_found',
     })
   })
@@ -186,6 +217,7 @@ describe('stageGcsObject with --encrypt', () => {
       dir,
       { onBytes: (d) => (counted += d) },
       bucket,
+      'g1',
       target
     )
     expect(counted).toBe(member.rawSize)
@@ -206,6 +238,7 @@ describe('stageGcsObject with --encrypt', () => {
       dir,
       {},
       fakeBucket({ 'scans/a.tiff': bytes }),
+      'g1',
       writeTarget(descriptor, kk)
     )
     const out = join(dir, 'out')
@@ -221,6 +254,7 @@ describe('stageGcsObject with --encrypt', () => {
       dir,
       {},
       fakeBucket({ 'a.bin': bytes }),
+      'g1',
       writeTarget(descriptor, groupKey, 'scans/2024')
     )
     let labels: unknown
@@ -262,7 +296,7 @@ describe('stageGcsObject with --encrypt', () => {
         })
       )
     }
-    const member = await stageGcsObject('gs://bk/a.bin', dir, {}, bucket, target)
+    const member = await stageGcsObject('gs://bk/a.bin', dir, {}, bucket, 'g1', target)
     await scan()
     expect(leaked).toEqual([])
     expect(await readdir(dir)).toEqual([basename(member.memberCarPath)])
@@ -276,7 +310,7 @@ describe('stageGcsObject with --encrypt', () => {
       fetches++
       return bucket(url)
     }
-    await stageGcsObject('gs://bk/a.bin', dir, {}, counting, target)
+    await stageGcsObject('gs://bk/a.bin', dir, {}, counting, 'g1', target)
     expect(fetches).toBe(1)
   })
 
@@ -307,7 +341,7 @@ describe('stageGcsObject with --encrypt', () => {
       await writeFile(join(dir, String(spool)), randomBytes(1024 * 1024), { flag: 'r+' })
     })
     await expect(
-      stageGcsObject('gs://bk/a.bin', dir, { onBytes: (d) => (counted += d) }, bucket, target)
+      stageGcsObject('gs://bk/a.bin', dir, { onBytes: (d) => (counted += d) }, bucket, 'g1', target)
     ).rejects.toThrow(/gs:\/\/bk\/a\.bin: its temporary copy changed on disk; re-run/)
     expect(counted).toBe(0)
     expect(await readdir(dir)).toEqual([])
@@ -321,15 +355,43 @@ describe('stageGcsObject with --encrypt', () => {
       counted += d
       peak = Math.max(peak, counted)
     }
-    await expect(stageGcsObject('gs://bk/a.bin', dir, { onBytes }, bucket, target)).rejects.toThrow(/connection reset/)
+    await expect(stageGcsObject('gs://bk/a.bin', dir, { onBytes }, bucket, 'g1', target)).rejects.toThrow(
+      /connection reset/
+    )
     expect(peak).toBe(1024 * 1024)
     expect(counted).toBe(0)
     expect(await readdir(dir)).toEqual([])
   })
 })
 
+describe('rawGet', () => {
+  it('returns the stored gzip bytes of a Content-Encoding: gzip object, not the unzipped content', async () => {
+    const stored = gzipSync('the real content')
+    // Like GCS: the stored bytes when the request accepts gzip, the unzipped content otherwise.
+    const server = createServer((req, res) => {
+      const acceptsGzip = req.headers['accept-encoding']?.includes('gzip') === true
+      if (acceptsGzip) res.setHeader('content-encoding', 'gzip')
+      res.end(acceptsGzip ? stored : 'the real content')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/o/a?alt=media`
+      expect(Buffer.from(await (await rawGet(url, {})).arrayBuffer())).toEqual(stored)
+      // The behaviour being replaced: fetch hands back the unzipped content.
+      expect(await (await fetch(url)).text()).toBe('the real content')
+    } finally {
+      server.close()
+    }
+  })
+})
+
 describe('MigrationDB object sources', () => {
-  const obj = (name: string, crc32c = `crc-${name}`) => ({ url: `gs://b/${name}`, size: 10, crc32c })
+  const obj = (name: string, generation = `gen-${name}`, crc32c: string | null = `crc-${name}`) => ({
+    url: `gs://b/${name}`,
+    size: 10,
+    generation,
+    crc32c,
+  })
   const KEY_A = `0x${'aa'.repeat(16)}`
   const KEY_B = `0x${'bb'.repeat(16)}`
 
@@ -345,6 +407,7 @@ describe('MigrationDB object sources', () => {
       url: 'gs://b/a.pdf',
       cid: 'bafkreia',
       size: 10,
+      generation: 'gen-a.pdf',
       crc32c: 'crc-a.pdf',
       groupKeyId: null,
     })
@@ -355,8 +418,39 @@ describe('MigrationDB object sources', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
     db.addSources([obj('a.pdf')])
     db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
-    db.addSources([obj('a.pdf', 'crc-new')])
+    db.addSources([obj('a.pdf', 'gen-new')])
     expect(db.pendingSources()).toEqual(['gs://b/a.pdf'])
+    expect(db.sourceGeneration('gs://b/a.pdf')).toBe('gen-new')
+    db.close()
+  })
+
+  it('records an object the listing gave no crc32c for', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('cmek.pdf', 'gen-1', null)])
+    expect(db.pendingSources()).toEqual(['gs://b/cmek.pdf'])
+    expect(db.sources()).toContainEqual(expect.objectContaining({ url: 'gs://b/cmek.pdf', crc32c: null }))
+    db.close()
+  })
+
+  it('drops an unfinished old version when the object changes, so it cannot fail later runs', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.resetPieceToPending('bafkreia')
+    db.addSources([obj('a.pdf', 'gen-new')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreib' })
+    expect(db.counts()).toMatchObject({ total: 1, done: 1, pending: 0 })
+    db.close()
+  })
+
+  it('keeps an old version that another object still maps to', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf'), obj('copy.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.recordSourceSuccess('gs://b/copy.pdf', { ...MEMBER, cid: 'bafkreia', url: 'gs://b/copy.pdf' })
+    db.resetPieceToPending('bafkreia')
+    db.addSources([obj('a.pdf', 'gen-new')])
+    expect(db.pendingSources()).toEqual(['gs://b/a.pdf', 'gs://b/copy.pdf'])
     db.close()
   })
 
@@ -398,8 +492,8 @@ describe('MigrationDB object sources', () => {
       /gs:\/\/b\/a\.pdf was migrated without --encrypt.*different --db/
     )
     expect(db.sources().map((s) => s.url)).toEqual(['gs://b/a.pdf'])
-    db.addSources([{ url: 'gs://other/x.pdf', size: 10, crc32c: 'x' }], KEY_A)
-    expect(() => db.addSources([{ url: 'gs://other/x.pdf', size: 10, crc32c: 'x' }])).toThrow(
+    db.addSources([{ url: 'gs://other/x.pdf', size: 10, generation: '1', crc32c: 'x' }], KEY_A)
+    expect(() => db.addSources([{ url: 'gs://other/x.pdf', size: 10, generation: '1', crc32c: 'x' }])).toThrow(
       /gs:\/\/other\/x\.pdf was migrated with --encrypt/
     )
     db.close()

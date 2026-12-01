@@ -7,6 +7,8 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { open, rm, unlink } from 'node:fs/promises'
+import { get as httpGet } from 'node:http'
+import { get as httpsGet } from 'node:https'
 import { basename, join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { WriteTarget } from '@filoz/keysmith'
@@ -30,7 +32,10 @@ export interface GcsObject {
   /** `gs://bucket/name` */
   url: string
   size: number
-  crc32c: string
+  /** Changes on every overwrite; pins the download to the version that was listed. */
+  generation: string
+  /** Null where the listing omits it, as it does for CMEK-encrypted objects. */
+  crc32c: string | null
 }
 
 /** `gs://bucket[/prefix]`, or null when the argument is not a gs:// URL. */
@@ -48,18 +53,26 @@ export async function listGcsObjects(
   const objects: GcsObject[] = []
   let pageToken: string | undefined
   do {
-    const params = new URLSearchParams({ prefix: source.prefix, fields: 'items(name,size,crc32c),nextPageToken' })
+    const params = new URLSearchParams({
+      prefix: source.prefix,
+      fields: 'items(name,size,generation,crc32c),nextPageToken',
+    })
     if (pageToken != null) params.set('pageToken', pageToken)
     const res = await fetchFn(`${API}/b/${encodeURIComponent(source.bucket)}/o?${params}`)
     if (!res.ok) {
       throw new Error(`listing gs://${source.bucket}/${source.prefix} failed: HTTP ${res.status} ${await res.text()}`)
     }
     const page = (await res.json()) as {
-      items?: Array<{ name: string; size: string; crc32c: string }>
+      items?: Array<{ name: string; size: string; generation: string; crc32c?: string }>
       nextPageToken?: string
     }
     for (const item of page.items ?? []) {
-      objects.push({ url: `gs://${source.bucket}/${item.name}`, size: Number(item.size), crc32c: item.crc32c })
+      objects.push({
+        url: `gs://${source.bucket}/${item.name}`,
+        size: Number(item.size),
+        generation: item.generation,
+        crc32c: item.crc32c ?? null,
+      })
     }
     pageToken = page.nextPageToken
   } while (pageToken != null)
@@ -68,10 +81,10 @@ export async function listGcsObjects(
 
 const noopSink = { write: async () => undefined, end: async () => undefined }
 
-/** The object's bytes, with fetch failures categorized like gateway ones. */
-async function readObject(url: string, fetchFn: GcsFetch): Promise<ReadableStream<Uint8Array>> {
+/** The object's bytes at the listed generation, with fetch failures categorized like gateway ones. */
+async function readObject(url: string, fetchFn: GcsFetch, generation: string): Promise<ReadableStream<Uint8Array>> {
   const { bucket, prefix: name } = parseGcsUrl(url) ?? { bucket: '', prefix: '' }
-  const mediaUrl = `${API}/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(name)}?alt=media`
+  const mediaUrl = `${API}/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(name)}?alt=media&generation=${generation}`
   let res: Response
   try {
     res = await fetchFn(mediaUrl)
@@ -92,6 +105,7 @@ async function readObject(url: string, fetchFn: GcsFetch): Promise<ReadableStrea
 async function encryptedObject(
   url: string,
   fetchFn: GcsFetch,
+  generation: string,
   key: PieceKey,
   spool: string,
   count: (delta: number) => void
@@ -104,7 +118,7 @@ async function encryptedObject(
   const plan = await planStreamPayload(
     basename(parseGcsUrl(url)?.prefix ?? ''),
     (async function* () {
-      for await (const chunk of await readObject(url, fetchFn)) {
+      for await (const chunk of await readObject(url, fetchFn, generation)) {
         const sealed = cipher.update(chunk)
         count(sealed.length)
         await file.write(sealed)
@@ -146,6 +160,7 @@ export async function stageGcsObject(
   memberDir: string,
   opts: VerifyCarOptions,
   fetchFn: GcsFetch,
+  generation: string,
   encryptTarget?: WriteTarget
 ): Promise<StagedMember> {
   const key = encryptTarget == null ? undefined : newPieceKey(encryptTarget)
@@ -163,7 +178,10 @@ export async function stageGcsObject(
   let carPath: string | undefined
   const spool = join(memberDir, `${randomUUID()}.spool`)
   try {
-    const input = key == null ? await readObject(url, fetchFn) : await encryptedObject(url, fetchFn, key, spool, count)
+    const input =
+      key == null
+        ? await readObject(url, fetchFn, generation)
+        : await encryptedObject(url, fetchFn, generation, key, spool, count)
     const name = key == null ? (parseGcsUrl(url)?.prefix ?? '') : ENCRYPTED_FILE_NAME
     const car = await createCarFromStream(input.pipeThrough(counter), name, { tempDir: memberDir })
     carPath = car.carPath
@@ -197,15 +215,33 @@ export async function stageGcsObject(
 export function gcsSource(db: MigrationDB, fetchFn: GcsFetch, encryptTarget?: WriteTarget): MemberSource {
   return {
     pending: () => db.pendingSources(),
-    stage: (url, memberDir, opts) => stageGcsObject(url, memberDir, opts, fetchFn, encryptTarget),
+    stage: (url, memberDir, opts) =>
+      stageGcsObject(url, memberDir, opts, fetchFn, db.sourceGeneration(url), encryptTarget),
     recordSuccess: (url, member) => db.recordSourceSuccess(url, member),
     recordFailure: (url, error, category) => db.recordSourceFailure(url, error, category),
   }
+}
+
+/**
+ * GET that returns the stored bytes. `fetch` would gunzip an object stored with
+ * Content-Encoding: gzip, and so would GCS without the Accept-Encoding header.
+ */
+export function rawGet(url: string, headers: Record<string, string>): Promise<Response> {
+  const get = url.startsWith('http:') ? httpGet : httpsGet
+  return new Promise((resolve, reject) => {
+    get(url, { headers: { ...headers, 'accept-encoding': 'gzip' } }, (res) => {
+      const body = Readable.toWeb(res) as ReadableStream<Uint8Array>
+      resolve(new Response(body, { status: res.statusCode ?? 502 }))
+    }).on('error', reject)
+  })
 }
 
 /** A `GcsFetch` authenticated with Application Default Credentials, read-only scope. */
 export async function adcFetch(): Promise<GcsFetch> {
   const { GoogleAuth } = await import('google-auth-library')
   const auth = new GoogleAuth({ scopes: 'https://www.googleapis.com/auth/devstorage.read_only' })
-  return async (url) => fetch(url, { headers: { authorization: `Bearer ${await auth.getAccessToken()}` } })
+  return async (url) => {
+    const headers = { authorization: `Bearer ${await auth.getAccessToken()}` }
+    return url.includes('alt=media') ? rawGet(url, headers) : fetch(url, { headers })
+  }
 }

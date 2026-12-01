@@ -199,13 +199,15 @@ export class MigrationDB {
         FOREIGN KEY (scope, sub_piece_cid) REFERENCES sub_pieces(scope, sub_piece_cid)
       );
       -- Object-store items (gs://bucket/name) and the root CID each imported
-      -- to; the manifest a restore walks. crc32c is the listing's content hash.
+      -- to; the manifest a restore walks. generation changes on every overwrite;
+      -- crc32c is the listing's content hash, absent for CMEK objects.
       -- group_key_id is the --encrypt group key (foc/gkid), NULL for plain.
       CREATE TABLE IF NOT EXISTS sources (
         scope            TEXT NOT NULL,
         url              TEXT NOT NULL,
         size             INTEGER NOT NULL,
-        crc32c           TEXT NOT NULL,
+        generation       TEXT NOT NULL,
+        crc32c           TEXT,
         cid              TEXT,
         error            TEXT,
         failure_category TEXT,
@@ -275,16 +277,25 @@ export class MigrationDB {
 
   /**
    * Register listed objects under `groupKeyId` (`--encrypt`) or none. Unchanged ones keep their CID;
-   * a changed crc32c re-queues the import. Throws, registering nothing, if an object was recorded
+   * a new generation re-queues the import. Throws, registering nothing, if an object was recorded
    * under another group key or the other `--encrypt` mode.
    */
-  addSources(objects: Array<{ url: string; size: number; crc32c: string }>, groupKeyId?: string): void {
+  addSources(
+    objects: Array<{ url: string; size: number; generation: string; crc32c: string | null }>,
+    groupKeyId?: string
+  ): void {
     const recorded = this.#db.prepare('SELECT group_key_id FROM sources WHERE scope = ? AND url = ?')
+    // An unfinished piece only this object maps to has nothing left to re-queue it once the link clears.
+    const dropStale = this.#db.prepare(
+      `DELETE FROM pieces WHERE scope = ?1 AND status IN ('pending', 'failed')
+         AND cid = (SELECT cid FROM sources WHERE scope = ?1 AND url = ?2 AND generation != ?3)
+         AND NOT EXISTS (SELECT 1 FROM sources o WHERE o.scope = ?1 AND o.cid = pieces.cid AND o.url != ?2)`
+    )
     const stmt = this.#db.prepare(
-      `INSERT INTO sources (scope, url, size, crc32c, group_key_id, updated_at) VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(scope, url) DO UPDATE SET size = excluded.size, crc32c = excluded.crc32c, cid = NULL,
-         error = NULL, failure_category = NULL, updated_at = excluded.updated_at
-       WHERE sources.crc32c != excluded.crc32c`
+      `INSERT INTO sources (scope, url, size, generation, crc32c, group_key_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scope, url) DO UPDATE SET size = excluded.size, generation = excluded.generation,
+         crc32c = excluded.crc32c, cid = NULL, error = NULL, failure_category = NULL, updated_at = excluded.updated_at
+       WHERE sources.generation != excluded.generation`
     )
     const now = new Date().toISOString()
     const mode = (id: string | null): string =>
@@ -298,13 +309,20 @@ export class MigrationDB {
             `${o.url} was migrated ${mode(row.group_key_id)} in ${this.path}, not ${mode(groupKeyId ?? null)}; re-run it that way, or pass a different --db to migrate it again`
           )
         }
-        stmt.run(this.scope, o.url, o.size, o.crc32c, groupKeyId ?? null, now)
+        dropStale.run(this.scope, o.url, o.generation)
+        stmt.run(this.scope, o.url, o.size, o.generation, o.crc32c, groupKeyId ?? null, now)
       }
       this.#db.exec('COMMIT')
     } catch (err) {
       this.#db.exec('ROLLBACK')
       throw err
     }
+  }
+
+  /** The generation an object was listed at. */
+  sourceGeneration(url: string): string {
+    const row = this.#db.prepare('SELECT generation FROM sources WHERE scope = ? AND url = ?').get(this.scope, url)
+    return (row as { generation: string }).generation
   }
 
   /** Objects not yet imported, or whose imported piece went back to pending. */
@@ -355,12 +373,28 @@ export class MigrationDB {
   }
 
   /** The object manifest: each object and the root CID it imported to. */
-  sources(): Array<{ url: string; cid: string | null; size: number; crc32c: string; groupKeyId: string | null }> {
+  sources(): Array<{
+    url: string
+    cid: string | null
+    size: number
+    generation: string
+    crc32c: string | null
+    groupKeyId: string | null
+  }> {
     return this.#db
-      .prepare('SELECT url, cid, size, crc32c, group_key_id AS groupKeyId FROM sources WHERE scope = ? ORDER BY url')
+      .prepare(
+        'SELECT url, cid, size, generation, crc32c, group_key_id AS groupKeyId FROM sources WHERE scope = ? ORDER BY url'
+      )
       .all(this.scope)
       .map((r) => ({
-        ...(r as { url: string; cid: string | null; size: number; crc32c: string; groupKeyId: string | null }),
+        ...(r as {
+          url: string
+          cid: string | null
+          size: number
+          generation: string
+          crc32c: string | null
+          groupKeyId: string | null
+        }),
       }))
   }
 

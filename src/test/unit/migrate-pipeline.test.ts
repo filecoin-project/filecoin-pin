@@ -467,7 +467,7 @@ describe('runMigrate pipeline', () => {
     const bucketFetch: GcsFetch = async () => new Response(new Uint8Array(1200))
     const h = await harness({ cids: [], budgetBytes: 4000, packTargetBytes: 1000 })
     try {
-      h.db.addSources([{ url: 'gs://bk/a.bin', size: 1200, crc32c: 'a' }], GROUP_KEY)
+      h.db.addSources([{ url: 'gs://bk/a.bin', size: 1200, generation: '1', crc32c: 'a' }], GROUP_KEY)
       const source = gcsSource(h.db, bucketFetch, writeTarget(descriptor, kk))
       const summary = await runMigrate(h.db, { ...h.options, gateways: [], source }, h.deps)
 
@@ -653,7 +653,9 @@ describe('runMigrate pipeline', () => {
     const bucketFetch: GcsFetch = async (url) => {
       const name = decodeURIComponent(new URL(url).pathname.split('/o/')[1] ?? '')
       if (name === '') {
-        return Response.json({ items: Object.keys(objects).map((n) => ({ name: n, size: '1', crc32c: `crc-${n}` })) })
+        return Response.json({
+          items: Object.keys(objects).map((n) => ({ name: n, size: '1', generation: '1', crc32c: `crc-${n}` })),
+        })
       }
       reads.push(name)
       return new Response(objects[name] ?? null)
@@ -714,7 +716,7 @@ describe('runMigrate pipeline', () => {
       return h.db.recordSourceSuccess(url, member)
     }
     try {
-      h.db.addSources(names.map((n) => ({ url: `gs://bk/${n}`, size: 90_000, crc32c: n })))
+      h.db.addSources(names.map((n) => ({ url: `gs://bk/${n}`, size: 90_000, generation: '1', crc32c: n })))
       const summary = await runMigrate(
         h.db,
         { ...h.options, gateways: [], source: { ...source, recordSuccess } },

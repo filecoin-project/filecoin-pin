@@ -535,7 +535,8 @@ export async function runMigrate(
             if (!source.recordSuccess(cid, member)) {
               await unlink(member.memberCarPath).catch(() => undefined)
               budget.reserved -= reservedHere
-              budget.free(written)
+              // As with eviction: bytes return only once the file is off the disk.
+              if ((await stat(member.memberCarPath).catch(() => null)) == null) budget.free(written)
               break
             }
             if (db.freeMemberBytes() >= opts.packTargetBytes) {
