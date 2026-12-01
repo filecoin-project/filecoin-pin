@@ -23,6 +23,7 @@ import { formatFileSize } from '../utils/cli-helpers.js'
 import { log } from '../utils/cli-logger.js'
 import type { FailureCategory, MigrationDB, SubPieceRow } from './db.js'
 import {
+  assertSelectionMatchesState,
   type DirectUploadDeps,
   type DirectUploadOptions,
   type DirectUploadSummary,
@@ -324,6 +325,8 @@ export async function runMigrate(
     withCDN: opts.withCDN,
   }
   const { contexts } = await deps.setup(uploadOptions)
+  // Refuse a provider selection that would strand unfinished uploads, before any download stages bytes.
+  assertSelectionMatchesState(db, contexts)
   const cachedDeps: DirectUploadDeps = { ...deps, setup: async () => ({ contexts }) }
   const primaryProviderId = contexts[0]?.providerId
 
