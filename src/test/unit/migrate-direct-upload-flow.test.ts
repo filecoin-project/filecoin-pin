@@ -7,6 +7,7 @@ import { MigrationDB } from '../../migrate/db.js'
 import {
   type DirectUploadDeps,
   type DirectUploadOptions,
+  MAX_GC_REJECTIONS,
   pieceParked,
   runDirectUpload,
   UNCONFIRMED_REQUEUE_AFTER_MS,
@@ -801,6 +802,32 @@ describe('runDirectUpload', () => {
     }
   })
 
+  it('finds a landed first commit even when the fresh context points at another data set', async () => {
+    const { dir, db } = await dbAt('du-event-other-set')
+    try {
+      seedBuilt(db, P1, join(dir, 'a.car'))
+      db.recordUploadParked(P1, 'p1', 'primary', null)
+      db.markUploadsAddUnconfirmed([P1], 'p1')
+      db.markUploadTxSubmitted([P1], 'p1', '0xfirst')
+      seedBuilt(db, P2, join(dir, 'b.car'))
+
+      // The resumed run's context points at set 3; the original commit made set 9.
+      const { deps } = fakeDeps({
+        ctxDataSetId: '3',
+        txLanded: () => true,
+        addPiecesEvent: (dataSetId) => (dataSetId == null ? { dataSetId: 9n, pieceIds: [5n], pieceCids: [P1] } : null),
+      })
+      await runDirectUpload(db, OPTS, deps)
+
+      // The receipt is pinned by the tx hash, not by the context's set.
+      const p1 = db.uploadsByStatus('p1', 'committed').find((u) => u.subPieceCid === P1)
+      expect([p1?.dataSetId, p1?.pieceId]).toEqual(['9', '5'])
+    } finally {
+      db.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('holds a fresh hashless add_unconfirmed row even when absent from the data set', async () => {
     const { dir, db } = await dbAt('du-hashless-fresh')
     try {
@@ -948,6 +975,56 @@ describe('runDirectUpload', () => {
       expect(signals[0]?.aborted).toBe(true)
     } finally {
       vi.useRealTimers()
+      db.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('stops with a resumable error when every flush is rejected as "not found"', async () => {
+    const { dir, db } = await dbAt('du-gc-loop')
+    try {
+      seedBuilt(db, P1, join(dir, 'a.car'))
+      const { deps, calls } = fakeDeps({
+        failAllCommits: `Failed to process request: subPiece CID ${P1_V1} not found or does not belong to service svc`,
+        present: () => false,
+      })
+      await expect(
+        runDirectUpload(db, { ...OPTS, forceFlush: () => true, waitForMore: async () => true }, deps)
+      ).rejects.toThrow(/consecutive "piece not found" rejections/)
+      // Rejections on either provider count; the run stops instead of re-storing forever.
+      expect(calls.store.filter((s) => s === `p1:${P1}`).length).toBeLessThanOrEqual(MAX_GC_REJECTIONS)
+    } finally {
+      db.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('lets a resume pick new providers when the old ones hold only committed pieces', async () => {
+    const { dir, db } = await dbAt('du-provider-history')
+    try {
+      seedBuilt(db, P1, join(dir, 'a.car'))
+      db.recordUploadParked(P1, 'p9', 'primary', '4')
+      db.markUploadCommitted(P1, 'p9', { dataSetId: '4', pieceId: '0', txHash: '0xold' })
+      seedBuilt(db, P2, join(dir, 'b.car'))
+      const { deps } = fakeDeps()
+      await runDirectUpload(db, OPTS, deps)
+      expect(db.uploadStatus(P2, 'p1')).toBe('committed')
+    } finally {
+      db.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a provider selection that conflicts with the uploads already recorded', async () => {
+    const { dir, db } = await dbAt('du-provider-conflict')
+    try {
+      seedBuilt(db, P1, join(dir, 'a.car'))
+      db.recordUploadParked(P1, 'p9', 'primary', '4')
+      const { deps, calls } = fakeDeps()
+      await expect(runDirectUpload(db, OPTS, deps)).rejects.toThrow(/unfinished uploads .*--provider-id p9/)
+      expect(calls.store).toHaveLength(0)
+      expect(db.uploadStatus(P1, 'p9')).toBe('parked')
+    } finally {
       db.close()
       await rm(dir, { recursive: true, force: true })
     }
