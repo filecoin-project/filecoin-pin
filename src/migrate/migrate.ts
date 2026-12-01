@@ -14,13 +14,7 @@ import pino, { type Logger } from 'pino'
 import { type Hex, sha256, slice, toHex } from 'viem'
 import { CliFatal, isCliFatal } from '../common/cli-errors.js'
 import { assertUploadFunds, rerunHint } from '../common/funds-preflight.js'
-import {
-  GROUP_KEY_ID_KEY,
-  OWNER_WALLET_REQUIRED,
-  type OwnerGroupKey,
-  ownerGroupKey,
-  ownerSigner,
-} from '../common/group-key.js'
+import { OWNER_WALLET_REQUIRED, type OwnerGroupKey, ownerGroupKey, ownerSigner } from '../common/group-key.js'
 import { grantGroupKey, loadGroupKeyGrants } from '../common/group-key-grant.js'
 import { assertExplicitDataSets, validatePaymentSetup } from '../common/upload-flow.js'
 import { getDataDirectory } from '../config.js'
@@ -166,6 +160,12 @@ export async function migrateGroupKey(
       for (const g of grants) g.key.fill(0)
       throw new Error(
         `This session key's Grant is for group key ${held}, but ${source} encrypts under group key ${groupKeyId}; run with the owner wallet (set PRIVATE_KEY), or with a Grant for group key ${groupKeyId}.`
+      )
+    }
+    if (grants.length > 1 && grants.every((g) => g.group != null)) {
+      for (const g of grants) g.key.fill(0)
+      throw new Error(
+        `This session key holds Grants for several groups of group key ${groupKeyId} (${grants.map((g) => g.group).join(', ')}); migrate needs the owner wallet (set PRIVATE_KEY), a Grant for the whole group key, or exactly one group Grant.`
       )
     }
     return grantGroupKey(synapse, grants, undefined, logger)
@@ -353,7 +353,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     const db = new MigrationDB(dbPath, `${networkSlug}:${owner}`)
     try {
       db.addCids(cids)
-      db.addSources(objects, groupKey?.dataSetMetadata[GROUP_KEY_ID_KEY])
+      db.addSources(objects, groupKey?.target.ref.groupKeyId)
       cliLog.line(`Registered ${cids.length + objects.length} item(s) from ${sourceArg} (state: ${db.path})`)
       cliLog.flush()
 

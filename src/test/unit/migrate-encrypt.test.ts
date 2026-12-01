@@ -118,6 +118,18 @@ describe('migrateGroupKey', () => {
       expect(picked.dataSetMetadata['foc/gkid']).toBe(SOURCE_KEY)
     })
 
+    it('with Grants for several groups and none for the whole group key, says what works', async () => {
+      const grants = [
+        await makeGrant({ groupKey: SOURCE_KEY, node: 'group:scans/2024' }),
+        await makeGrant({ groupKey: SOURCE_KEY, node: 'group:scans/2025' }),
+      ]
+      vi.stubEnv('GROUP_KEY_GRANT', grants.join(','))
+      vi.stubEnv('GROUP_KEY_ID', SOURCE_KEY)
+      await expect(migrateGroupKey(asSession, session, SOURCE)).rejects.toThrow(
+        `This session key holds Grants for several groups of group key ${SOURCE_KEY} (scans/2024, scans/2025); migrate needs the owner wallet (set PRIVATE_KEY), a Grant for the whole group key, or exactly one group Grant.`
+      )
+    })
+
     it('with Grants for several groups, writes under the one for the whole group key', async () => {
       const grants = [
         await makeGrant({ groupKey: SOURCE_KEY, node: 'group:scans/2024' }),
