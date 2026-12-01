@@ -630,7 +630,9 @@ describe('runMigrate pipeline', () => {
     const bucketFetch: GcsFetch = async (url) => {
       const name = decodeURIComponent(new URL(url).pathname.split('/o/')[1] ?? '')
       if (name === '') {
-        return Response.json({ items: Object.keys(objects).map((n) => ({ name: n, size: '1', crc32c: `crc-${n}` })) })
+        return Response.json({
+          items: Object.keys(objects).map((n) => ({ name: n, size: '1', generation: '1', crc32c: `crc-${n}` })),
+        })
       }
       reads.push(name)
       return new Response(objects[name] ?? null)
@@ -691,7 +693,7 @@ describe('runMigrate pipeline', () => {
       return h.db.recordSourceSuccess(url, member)
     }
     try {
-      h.db.addSources(names.map((n) => ({ url: `gs://bk/${n}`, size: 90_000, crc32c: n })))
+      h.db.addSources(names.map((n) => ({ url: `gs://bk/${n}`, size: 90_000, generation: '1', crc32c: n })))
       const summary = await runMigrate(
         h.db,
         { ...h.options, gateways: [], source: { ...source, recordSuccess } },
