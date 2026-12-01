@@ -36,8 +36,8 @@ const EPOCH_DURATION_MS = TIME_CONSTANTS.EPOCH_DURATION * 1000
 const ACCOUNT_STATUS_COLORS = { HEALTHY: pc.green, WARNING: pc.yellow, DEFICIT: pc.red }
 
 /**
- * Debt or zero runway is DEFICIT regardless of approval; short runway or an
- * unapproved storage service is WARNING; otherwise HEALTHY.
+ * Debt or zero runway is DEFICIT regardless of approval; short runway or a
+ * storage service not known to be approved is WARNING; otherwise HEALTHY.
  */
 export function deriveAccountStatus(
   runwayInEpochs: bigint,
@@ -81,10 +81,7 @@ export async function showPaymentStatus(options: StatusOptions): Promise<void> {
       checkFILBalance(synapse),
       checkUSDFCBalance(synapse),
       synapse.payments.accountSummary({}),
-      checkAllowances(synapse).catch((error: unknown) => {
-        const reason = error instanceof Error ? error.message : String(error)
-        throw new Error(`Could not read the storage service approval: ${reason}`, { cause: error })
-      }),
+      checkAllowances(synapse).catch(() => undefined),
     ])
 
     spinner.stop(`${pc.green('✓')} Configuration loaded`)
@@ -100,7 +97,7 @@ export async function showPaymentStatus(options: StatusOptions): Promise<void> {
       totalFixedLockup,
     } = accountSummary
 
-    const approval = serviceApproval(allowances)
+    const approval = allowances === undefined ? 'unknown' : serviceApproval(allowances)
     const accountStatus = deriveAccountStatus(runwayInEpochs, debt, approval === 'approved')
     const statusColor = ACCOUNT_STATUS_COLORS[accountStatus]
     const fundedUntilStr = formatFundedUntil(runwayInEpochs, lockupRatePerEpoch)
@@ -135,9 +132,9 @@ export async function showPaymentStatus(options: StatusOptions): Promise<void> {
     log.line('')
 
     log.line(pc.bold('Account'))
-    const approvalCopy = SERVICE_APPROVAL_COPY[approval]
+    const approvalCopy = approval === 'unknown' ? 'unknown (could not read approval)' : SERVICE_APPROVAL_COPY[approval]
     log.indent(`${'Storage service'.padEnd(LBL)} ${approval === 'approved' ? approvalCopy : pc.yellow(approvalCopy)}`)
-    if (approval !== 'approved') {
+    if (approval === 'limited' || approval === 'none') {
       log.indent(pc.yellow(`⚠ ${approval === 'limited' ? 'Lift the limits' : 'Approve it'} in the console:`))
       log.line(buildApproveUrl(resolveConsoleUrl(), synapse.chain.id))
     }

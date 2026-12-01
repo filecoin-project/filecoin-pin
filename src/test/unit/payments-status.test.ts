@@ -232,10 +232,16 @@ describe('showPaymentStatus', () => {
     expect(lines.some((line) => line.includes('WARNING'))).toBe(true)
   })
 
-  it('names the storage service approval read when it fails', async () => {
+  it('reports the approval as unknown and prints the rest when its read fails', async () => {
     mocks.accountSummary.mockResolvedValue(summary(parseEther('36.7')))
     mocks.checkAllowances.mockRejectedValue(new Error('rpc down'))
 
-    await expect(showPaymentStatus({})).rejects.toThrow('Could not read the storage service approval: rpc down')
+    await showPaymentStatus({})
+
+    const lines = loggedLines()
+    expect(lines.some((line) => line.includes('unknown (could not read approval)'))).toBe(true)
+    expect(lines.some((line) => line.includes('WARNING'))).toBe(true)
+    expect(lines.some((line) => line.includes('Total deposited'))).toBe(true)
+    expect(lines.some((line) => line.includes('operator=fwss'))).toBe(false)
   })
 })
