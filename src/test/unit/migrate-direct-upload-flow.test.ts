@@ -360,6 +360,29 @@ describe('runDirectUpload', () => {
     }
   })
 
+  it('stops when the recovered data set cannot be bound, so no second data set is created', async () => {
+    const { dir, db } = await dbAt('du-rebind-fails')
+    try {
+      seedBuilt(db, P1, join(dir, 'a.car'))
+      seedBuilt(db, P2, join(dir, 'b.car'))
+      const { deps, calls } = fakeDeps({
+        failCommit: { providerId: 'p1', call: 1, message: 'Request timed out after 300000ms' },
+        txLanded: (txHash) => txHash === '0xtx-p1-1',
+        addPiecesEvent: (_dataSetId, txHash) =>
+          txHash === '0xtx-p1-1' ? { dataSetId: 9n, pieceIds: [1n], pieceCids: [P1] } : null,
+      })
+      deps.contextForDataSet = async () => {
+        throw new Error('rpc down')
+      }
+
+      await expect(runDirectUpload(db, { ...OPTS, assumedWindowMs: 1 }, deps)).rejects.toThrow(/data set 9.*rpc down/)
+      expect(calls.commit.get('p1')).toBe(1)
+    } finally {
+      db.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('leaves the batch add_unconfirmed when the on-chain check after a failed commit throws', async () => {
     const { dir, db } = await dbAt('du-status-rpc-blip')
     try {
