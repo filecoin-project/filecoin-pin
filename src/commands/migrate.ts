@@ -4,7 +4,10 @@ import { addAuthOptions, addContextSelectionOptions } from '../utils/cli-options
 import { EGRESS_PROVIDERS } from '../utils/cli-options-egress.js'
 
 export const migrateCommand = new Command('migrate')
-  .description('Migrate IPFS content to Filecoin from a CID list or a GCS bucket, packing items into batched pieces')
+  .alias('backup')
+  .description(
+    'Back up or migrate IPFS content to Filecoin from a CID list or a GCS bucket, packing items into batched pieces'
+  )
   .argument(
     '<source>',
     'A file with one CID per line (# comments and blank lines ignored), or gs://bucket[/prefix] to import every object under it'
