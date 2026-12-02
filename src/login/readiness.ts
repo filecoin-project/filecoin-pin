@@ -22,6 +22,10 @@ export const SERVICE_APPROVAL_COPY: Record<ServiceApproval, string> = {
   none: 'not approved yet',
 }
 
+/** The line printed above the approve link. */
+export const approvePrompt = (approval: ServiceApproval): string =>
+  `${approval === 'limited' ? 'Lift the limits' : 'Approve the storage service'} in the console:`
+
 export function serviceApproval(allowances: Awaited<ReturnType<typeof checkAllowances>>): ServiceApproval {
   if (!allowances.needsUpdate) return 'approved'
   return allowances.currentAllowances.isApproved ? 'limited' : 'none'
