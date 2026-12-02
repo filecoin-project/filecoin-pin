@@ -106,7 +106,7 @@ export class FilecoinPinStore extends EventEmitter {
     const pinStarted = Date.now()
 
     // Generate CAR file path
-    const carFileName = `${cid.toString()}-${pinStarted}.car`
+    const carFileName = `${cid.toString()}-${pinId}.car`
     const carFilePath = join(this.config.carStoragePath, carFileName)
 
     this.logger.info(
