@@ -295,6 +295,11 @@ export class MigrationDB {
   }
 
   /** The generation an object was listed at. */
+  sourceSize(url: string): number {
+    const row = this.#db.prepare('SELECT size FROM sources WHERE scope = ? AND url = ?').get(this.scope, url)
+    return (row as { size: number }).size
+  }
+
   sourceGeneration(url: string): string {
     const row = this.#db.prepare('SELECT generation FROM sources WHERE scope = ? AND url = ?').get(this.scope, url)
     return (row as { generation: string }).generation

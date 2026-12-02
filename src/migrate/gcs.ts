@@ -141,6 +141,7 @@ export async function stageGcsObject(
 export function gcsSource(db: MigrationDB, fetchFn: GcsFetch): MemberSource {
   return {
     pending: () => db.pendingSources(),
+    size: (url) => db.sourceSize(url),
     stage: (url, memberDir, opts) => stageGcsObject(url, memberDir, opts, fetchFn, db.sourceGeneration(url)),
     recordSuccess: (url, member) => db.recordSourceSuccess(url, member),
     recordFailure: (url, error, category) => db.recordSourceFailure(url, error, category),

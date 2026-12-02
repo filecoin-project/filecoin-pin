@@ -66,6 +66,8 @@ export interface MigrateRunOptions {
 /** Work items and how each one stages into a member CAR. */
 export interface MemberSource {
   pending(): string[]
+  /** Bytes the item will stage, when the source knows it before downloading. */
+  size?(item: string): number
   stage(item: string, memberDir: string, opts: VerifyCarOptions): Promise<StagedMember>
   /** False when the member's CID is already staged or stored; the caller drops the copy. */
   recordSuccess(item: string, member: StagedMember): boolean
@@ -151,8 +153,10 @@ class StagingBudget {
     return this.#waiters.length
   }
 
-  async waitToStart(onParked: () => void): Promise<void> {
-    while (this.used + this.reserved > this.startGate) {
+  async waitToStart(onParked: () => void, need = 0): Promise<void> {
+    const claimed = (): number => this.used + this.reserved
+    // A known size waits for its own room instead of starting, overrunning and downloading again.
+    while (claimed() > this.startGate || (claimed() > 0 && claimed() + need > this.hardCap)) {
       // A budget already declared dead must reject late arrivals too, or a
       // worker parking after failAll would wait forever.
       if (this.#failedWith != null) throw this.#failedWith
@@ -162,6 +166,7 @@ class StagingBudget {
       })
     }
     if (this.#failedWith != null) throw this.#failedWith
+    this.reserved += need
   }
 
   /** Park until something frees space, regardless of the start gate. */
@@ -474,17 +479,19 @@ export async function runMigrate(
           // Retry the same CID until it stages, fails terminally, or the
           // pipeline is declared stuck.
           let overran = false
+          const size = source.size?.(cid) ?? 0
+          const need = size + assemblyExtra(size)
           for (;;) {
             try {
               // The same bytes would overrun again until something frees space.
               if (overran) await budget.waitForFree(checkStuck)
-              await budget.waitToStart(checkStuck)
+              await budget.waitToStart(checkStuck, need)
             } catch (err) {
               if (err instanceof PipelineStuckError) return
               throw err
             }
             let written = 0
-            let reservedHere = 0
+            let reservedHere = need
             // The stager refunds `written` to 0 before rethrowing; keep the peak for the ceiling check.
             let peak = 0
             const verifyOpts: VerifyCarOptions = {
@@ -492,8 +499,9 @@ export async function runMigrate(
                 budget.add(delta)
                 written += delta
                 peak = Math.max(peak, written)
-                budget.reserved += assemblyExtra(written) - reservedHere
-                reservedHere = assemblyExtra(written)
+                const reserve = Math.max(assemblyExtra(written), need - written)
+                budget.reserved += reserve - reservedHere
+                reservedHere = reserve
                 if (budget.used + budget.reserved > budget.hardCap) {
                   throw new StagingError(
                     `staging budget exhausted while downloading ${cid}; retrying once space frees`,
