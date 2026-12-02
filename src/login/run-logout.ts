@@ -16,7 +16,11 @@ export async function runLogout({ network, rpcUrl }: NetworkCliOptions = {}): Pr
     if (session.network === undefined) {
       throw new Error('The saved session has no recorded network. Run logout without network flags to remove it.')
     }
-    const requested = rpcUrl === undefined ? network : consoleNetworkSlug((await resolveNetwork({ rpcUrl })).chain.id)
+    let requested = network
+    if (rpcUrl !== undefined) {
+      const { chain } = await resolveNetwork({ rpcUrl })
+      requested = consoleNetworkSlug(chain.id)
+    }
     if (session.network !== requested) {
       throw new Error(`The saved session belongs to ${session.network}. Use that network to log out.`)
     }

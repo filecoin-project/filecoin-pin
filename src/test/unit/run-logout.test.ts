@@ -1,4 +1,4 @@
-import { calibration } from '@filoz/synapse-sdk'
+import { calibration, mainnet } from '@filoz/synapse-sdk'
 import { http } from 'viem'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { logoutCommand } from '../../commands/login.js'
@@ -84,6 +84,17 @@ describe('runLogout', () => {
     expect(deleteSessionFile).not.toHaveBeenCalled()
   })
 
+  it('keeps a saved session without a recorded network when --network is supplied', async () => {
+    vi.mocked(readSessionFile).mockReturnValue({
+      sessionKey: '0xsecret',
+      sessionAddress: SESSION,
+    })
+
+    await expect(runLogout({ network: 'calibration' })).rejects.toThrow('The saved session has no recorded network')
+
+    expect(deleteSessionFile).not.toHaveBeenCalled()
+  })
+
   it('uses the RPC chain before removing a saved session', async () => {
     vi.mocked(readSessionFile).mockReturnValue({
       sessionKey: '0xsecret',
@@ -98,6 +109,21 @@ describe('runLogout', () => {
 
     expect(resolveNetwork).toHaveBeenCalledWith({ rpcUrl })
     expect(deleteSessionFile).toHaveBeenCalledWith('/data/session.env')
+  })
+
+  it('keeps the saved session when --rpc-url resolves to a different chain', async () => {
+    vi.mocked(readSessionFile).mockReturnValue({
+      sessionKey: '0xsecret',
+      sessionAddress: SESSION,
+      network: 'calibration',
+    })
+    const rpcUrl = 'https://rpc.example'
+    vi.mocked(resolveNetwork).mockResolvedValue({ chain: mainnet, rpcUrl, transport: http(rpcUrl) })
+
+    await expect(runLogout({ rpcUrl })).rejects.toThrow('The saved session belongs to calibration')
+
+    expect(resolveNetwork).toHaveBeenCalledWith({ rpcUrl })
+    expect(deleteSessionFile).not.toHaveBeenCalled()
   })
 
   it.each([
