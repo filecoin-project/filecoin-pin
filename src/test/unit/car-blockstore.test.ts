@@ -93,6 +93,20 @@ describe('CARWritingBlockstore', () => {
       expect(result).toEqual(testBlock)
     })
 
+    it('should get a block whose put has not finished yet', async () => {
+      await blockstore.initialize()
+      for (let i = 0; i < 10; i++) {
+        const block = new Uint8Array(1024 * 1024).fill(i + 1)
+        const cid = CID.create(1, raw.code, await sha256.digest(block))
+        const put = blockstore.put(cid, block)
+        // has() is already true here, which is when a DAG walk reads a repeated block
+        expect(await blockstore.has(cid)).toBe(true)
+        const read = await toBuffer(blockstore.get(cid))
+        expect(Buffer.from(read).equals(block)).toBe(true)
+        await put
+      }
+    })
+
     it('should throw error when getting non-existent block', async () => {
       const nonExistentHash = await sha256.digest(new TextEncoder().encode('nonexistent'))
       const nonExistentCID = CID.create(1, raw.code, nonExistentHash)
