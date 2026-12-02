@@ -45,6 +45,18 @@ export function parseGcsUrl(source: string): { bucket: string; prefix: string } 
   return { bucket: match[1] ?? '', prefix: match[2] ?? '' }
 }
 
+/** The API's own `error.message`, or the start of a body that is not the JSON error shape. */
+async function errorMessage(res: Response): Promise<string> {
+  const body = await res.text()
+  try {
+    const message = JSON.parse(body)?.error?.message
+    if (typeof message === 'string') return message
+  } catch {
+    // not JSON
+  }
+  return body.slice(0, 200)
+}
+
 /** Every object under the prefix, following page tokens. */
 export async function listGcsObjects(
   source: { bucket: string; prefix: string },
@@ -60,7 +72,9 @@ export async function listGcsObjects(
     if (pageToken != null) params.set('pageToken', pageToken)
     const res = await fetchFn(`${API}/b/${encodeURIComponent(source.bucket)}/o?${params}`)
     if (!res.ok) {
-      throw new Error(`listing gs://${source.bucket}/${source.prefix} failed: HTTP ${res.status} ${await res.text()}`)
+      throw new Error(
+        `listing gs://${source.bucket}/${source.prefix} failed: HTTP ${res.status} ${await errorMessage(res)}`
+      )
     }
     const page = (await res.json()) as {
       items?: Array<{ name: string; size: string; generation: string; crc32c?: string }>
@@ -221,7 +235,11 @@ export async function stageGcsObject(
 /** Member source over objects registered with `db.addSources`. */
 export function gcsSource(db: MigrationDB, fetchFn: GcsFetch, encryptTarget?: WriteTarget): MemberSource {
   return {
-    pending: () => db.pendingSources(encryptTarget?.ref.groupKeyId),
+    pending: () => {
+      // After the startup sweep, which can return an old version's piece to pending.
+      db.dropOrphanedSourcePieces()
+      return db.pendingSources(encryptTarget?.ref.groupKeyId)
+    },
     size: (url) => db.sourceSize(url),
     stage: (url, memberDir, opts) =>
       stageGcsObject(url, memberDir, opts, fetchFn, db.sourceGeneration(url), encryptTarget),
