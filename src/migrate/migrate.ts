@@ -268,6 +268,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     const db = new MigrationDB(dbPath, `${networkSlug}:${owner}`)
     try {
       db.addCids(cids)
+      if (gcs != null) db.dropUnlistedSources(`gs://${gcs.bucket}/${gcs.prefix}`, new Set(objects.map((o) => o.url)))
       db.addSources(objects)
       cliLog.line(`Registered ${cids.length + objects.length} item(s) from ${sourceArg} (state: ${db.path})`)
       cliLog.flush()

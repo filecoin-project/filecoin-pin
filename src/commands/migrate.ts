@@ -18,7 +18,7 @@ export const migrateCommand = new Command('migrate')
     collect
   )
   .option('--pack-target-size <size>', 'Target raw size for one packed piece, e.g. 1000MiB (default: 1000MiB)')
-  .option('--concurrency <n>', 'CID download concurrency (default: 8)')
+  .option('--concurrency <n>', 'Download concurrency for CIDs or bucket objects (default: 8)')
   .option(
     '--max-staged-bytes <size>',
     'Cap on staged bytes on disk, e.g. 8GiB (default: 80% of free space in the staging directory)'
