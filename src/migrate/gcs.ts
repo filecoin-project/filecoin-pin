@@ -222,6 +222,7 @@ export async function stageGcsObject(
 export function gcsSource(db: MigrationDB, fetchFn: GcsFetch, encryptTarget?: WriteTarget): MemberSource {
   return {
     pending: () => db.pendingSources(encryptTarget?.ref.groupKeyId),
+    size: (url) => db.sourceSize(url),
     stage: (url, memberDir, opts) =>
       stageGcsObject(url, memberDir, opts, fetchFn, db.sourceGeneration(url), encryptTarget),
     recordSuccess: (url, member) => db.recordSourceSuccess(url, member),

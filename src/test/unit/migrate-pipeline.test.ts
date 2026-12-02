@@ -730,9 +730,11 @@ describe('runMigrate pipeline', () => {
 
   it('keeps concurrent bucket imports inside the budget while they stream', async () => {
     const names = ['a', 'b', 'c', 'd', 'e', 'f']
+    let fetches = 0
     const bucketFetch: GcsFetch = async (url) => {
       const name = decodeURIComponent(new URL(url).pathname.split('/o/')[1] ?? '')
       let sent = 0
+      fetches++
       return new Response(
         new ReadableStream<Uint8Array>({
           async pull(controller) {
@@ -766,6 +768,7 @@ describe('runMigrate pipeline', () => {
       )
       expect(summary.pieces).toMatchObject({ total: 6, succeeded: 6 })
       expect(peak).toBeLessThanOrEqual(200_000)
+      expect(fetches).toBe(6)
     } finally {
       h.db.close()
       await rm(h.dir, { recursive: true, force: true })
