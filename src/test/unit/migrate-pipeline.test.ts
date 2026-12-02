@@ -739,7 +739,8 @@ describe('runMigrate pipeline', () => {
 
   it('releases the part of a reservation an object did not use', async () => {
     // Listed at 90 KB, served as 10 KB: what GCS does when it strips an outer gzip layer.
-    const bucketFetch: GcsFetch = async () => new Response(new Uint8Array(10_000).fill(Math.random() * 255))
+    const bucketFetch: GcsFetch = async (url) =>
+      new Response(new Uint8Array(10_000).fill(new URL(url).pathname.charCodeAt(new URL(url).pathname.length - 1)))
     const names = ['a', 'b', 'c', 'd', 'e', 'f']
     // Hard cap 200 KB: leaking 80 KB per object would block the third.
     const h = await harness({ cids: [], budgetBytes: 300_000, packTargetBytes: 100_000 })
