@@ -18,6 +18,6 @@ export function readTelemetryConfigFromEnv(env: NodeJS.ProcessEnv = process.env)
       env.FILECOIN_PIN_TELEMETRY_DISABLED === 'true' ||
       env.DO_NOT_TRACK === '1' ||
       env.DO_NOT_TRACK?.toLowerCase() === 'true',
-    ...(client !== undefined && /^[a-z0-9-]{1,32}$/.test(client) && { client }),
+    ...(client !== undefined && { client }),
   }
 }

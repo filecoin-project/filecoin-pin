@@ -21,6 +21,25 @@ export const AFFORDANCES = ['CLI', 'GitHub Action', 'Library', 'pin.filecoin.clo
 export type Affordance = (typeof AFFORDANCES)[number]
 
 const DEFAULT_AFFORDANCE: Affordance = 'Library'
+const CLIENTS = ['private-share-skill', 'session-share-skill', 'publish-skill']
+const METRIC_DRIVERS = [
+  'antigravity',
+  'augment-cli',
+  'automation',
+  'claude',
+  'codex',
+  'cowork',
+  'cursor',
+  'cursor-cli',
+  'devin',
+  'gemini',
+  'github-copilot',
+  'github-copilot-cli',
+  'human',
+  'opencode',
+  'replit',
+  'v0',
+]
 
 /**
  * Full telemetry configuration. The module holds one of these as its current
@@ -30,7 +49,7 @@ const DEFAULT_AFFORDANCE: Affordance = 'Library'
 export interface TelemetryConfiguration {
   disabled: boolean
   affordance: Affordance
-  /** Optional short slug naming the calling tool or skill. */
+  /** Optional name of a known Filecoin skill. Unknown names are dropped. */
   client?: string | undefined
   /**
    * Who is driving the host, for console links and upload metrics: an agent name
@@ -61,6 +80,7 @@ let config: TelemetryConfiguration = {
   disabled: false,
   affordance: DEFAULT_AFFORDANCE,
 }
+let metricDriver: string | undefined
 const inFlight = new Set<Promise<void>>()
 
 /**
@@ -79,6 +99,13 @@ export function configureTelemetry(overrides: Partial<TelemetryConfiguration>): 
     )
   }
   config = { ...config, ...overrides }
+  if (overrides.client !== undefined && !CLIENTS.includes(overrides.client)) {
+    config.client = undefined
+  }
+  if ('driver' in overrides) {
+    metricDriver = overrides.driver
+    if (metricDriver !== undefined && !METRIC_DRIVERS.includes(metricDriver)) metricDriver = 'other'
+  }
 }
 
 /** The current configuration, for other modules that tag by it (console links). */
@@ -141,7 +168,7 @@ export function recordUploadResult(
   const uploadTags = {
     network,
     encrypted: String(encrypted),
-    ...(config.driver !== undefined && { driver: config.driver }),
+    ...(metricDriver !== undefined && { driver: metricDriver }),
   }
   const pushPair = (tags: Record<string, string>) => {
     points.push({ name: METRIC_UPLOAD_COPY_STATUS, type: 'counter', value: 1, tags })

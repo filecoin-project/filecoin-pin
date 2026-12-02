@@ -209,7 +209,7 @@ describe('telemetry', () => {
 
   it('emits an uploadCopyBytes gauge sharing the status point tags', async () => {
     const { configureTelemetry, recordUploadResult, flushTelemetry } = await freshTelemetry()
-    configureTelemetry({ client: 'session-share', driver: 'codex' })
+    configureTelemetry({ client: 'session-share-skill', driver: 'codex' })
 
     recordUploadResult(
       makeResult({
@@ -224,7 +224,7 @@ describe('telemetry', () => {
 
     const points = parseBody(firstCall())
     for (const point of points) {
-      expect(point.tags).toMatchObject({ client: 'session-share', driver: 'codex', encrypted: 'true' })
+      expect(point.tags).toMatchObject({ client: 'session-share-skill', driver: 'codex', encrypted: 'true' })
     }
     const sizePoints = points.filter((p) => p.name === 'uploadCopyBytes')
     expect(sizePoints).toHaveLength(2)
@@ -251,6 +251,21 @@ describe('telemetry', () => {
         }),
       })
     )
+  })
+
+  it('omits an unknown client and buckets an unknown upload driver', async () => {
+    const { configureTelemetry, recordUploadResult, flushTelemetry, telemetryConfig } = await freshTelemetry()
+    configureTelemetry({ client: 'session-share-skill', driver: 'codex' })
+    configureTelemetry({ client: 'unknown-client', driver: 'custom-driver' })
+
+    recordUploadResult(makeResult({ copies: [makeCopy({})] }), 'mainnet')
+    await flushTelemetry()
+
+    expect(telemetryConfig().driver).toBe('custom-driver')
+    for (const point of parseBody(firstCall())) {
+      expect(point.tags).not.toHaveProperty('client')
+      expect(point.tags.driver).toBe('other')
+    }
   })
 
   it('classifies unrecognised failure strings as status=failure.other', async () => {
