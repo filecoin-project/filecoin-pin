@@ -8,3 +8,10 @@ onlyBuiltDependencies:
   - esbuild
   - node-datachannel
   - playwright
+overrides:
+  # viem pins ws 8.21.0 (memory-exhaustion DoS fixed in 8.23.0); drop once viem moves past it.
+  "viem>ws": ^8.23.0
+  # vitest accepts any vite 8; 8.0.0 has dev-server file-read and fs.deny bypass advisories.
+  vite: ^8.1.6
+  # vite 8 pulls terser 5.48.0 (sourcesContent leak, fixed in 5.51.3).
+  terser: ^5.51.3
