@@ -275,12 +275,6 @@ export class MigrationDB {
 
   /** Register listed objects. Unchanged ones keep their CID; a new generation re-queues the import. */
   addSources(objects: Array<{ url: string; size: number; generation: string; crc32c: string | null }>): void {
-    // An unfinished piece only this object maps to has nothing left to re-queue it once the link clears.
-    const dropStale = this.#db.prepare(
-      `DELETE FROM pieces WHERE scope = ?1 AND status IN ('pending', 'failed')
-         AND cid = (SELECT cid FROM sources WHERE scope = ?1 AND url = ?2 AND generation != ?3)
-         AND NOT EXISTS (SELECT 1 FROM sources o WHERE o.scope = ?1 AND o.cid = pieces.cid AND o.url != ?2)`
-    )
     const stmt = this.#db.prepare(
       `INSERT INTO sources (scope, url, size, generation, crc32c, updated_at) VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(scope, url) DO UPDATE SET size = excluded.size, generation = excluded.generation,
@@ -288,18 +282,26 @@ export class MigrationDB {
        WHERE sources.generation != excluded.generation`
     )
     const now = new Date().toISOString()
-    for (const o of objects) {
-      dropStale.run(this.scope, o.url, o.generation)
-      stmt.run(this.scope, o.url, o.size, o.generation, o.crc32c, now)
-    }
+    for (const o of objects) stmt.run(this.scope, o.url, o.size, o.generation, o.crc32c, now)
+    this.dropOrphanedSourcePieces()
   }
 
-  /** The generation an object was listed at. */
+  /** Unfinished bucket pieces no object maps to: nothing re-queues them, so they would fail every later run. */
+  dropOrphanedSourcePieces(): void {
+    this.#db
+      .prepare(
+        `DELETE FROM pieces WHERE scope = ? AND gateway = 'gcs' AND status IN ('pending', 'failed', 'oversized')
+           AND NOT EXISTS (SELECT 1 FROM sources o WHERE o.scope = pieces.scope AND o.cid = pieces.cid)`
+      )
+      .run(this.scope)
+  }
+
   sourceSize(url: string): number {
     const row = this.#db.prepare('SELECT size FROM sources WHERE scope = ? AND url = ?').get(this.scope, url)
     return (row as { size: number }).size
   }
 
+  /** The generation an object was listed at. */
   sourceGeneration(url: string): string {
     const row = this.#db.prepare('SELECT generation FROM sources WHERE scope = ? AND url = ?').get(this.scope, url)
     return (row as { generation: string }).generation

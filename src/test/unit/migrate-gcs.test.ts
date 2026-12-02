@@ -7,7 +7,7 @@ import { gzipSync } from 'node:zlib'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createCarFromPath } from '../../core/unixfs/car-builder.js'
 import { MigrationDB } from '../../migrate/db.js'
-import { type GcsFetch, listGcsObjects, parseGcsUrl, rawGet, stageGcsObject } from '../../migrate/gcs.js'
+import { type GcsFetch, gcsSource, listGcsObjects, parseGcsUrl, rawGet, stageGcsObject } from '../../migrate/gcs.js'
 
 const MEMBER = {
   pieceCid: 'bafkzcibpiece',
@@ -72,6 +72,14 @@ describe('listGcsObjects', () => {
       { url: 'gs://bk/a/2', size: 2, generation: 'gen-a/2', crc32c: 'crc-a/2' },
       { url: 'gs://bk/a/3', size: 3, generation: 'gen-a/3', crc32c: 'crc-a/3' },
     ])
+  })
+
+  it('reports the API error message, not the whole JSON body', async () => {
+    const body = JSON.stringify({ error: { code: 403, message: 'no storage.objects.list access', errors: [{}] } })
+    const refused: GcsFetch = async () => new Response(body, { status: 403 })
+    await expect(listGcsObjects({ bucket: 'bk', prefix: '' }, refused)).rejects.toThrow(
+      /^listing gs:\/\/bk\/ failed: HTTP 403 no storage.objects.list access$/
+    )
   })
 
   it('names the bucket when the listing is refused', async () => {
@@ -259,6 +267,41 @@ describe('MigrationDB object sources', () => {
     db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
     db.resetPieceToPending('bafkreia')
     db.addSources([obj('a.pdf', 'gen-new')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreib' })
+    expect(db.counts()).toMatchObject({ total: 1, done: 1, pending: 0 })
+    db.close()
+  })
+
+  it('drops an oversized old version when the object changes', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.markOversized(['bafkreia'])
+    db.addSources([obj('a.pdf', 'gen-new')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreib' })
+    expect(db.counts()).toMatchObject({ total: 1, done: 1, oversized: 0 })
+    db.close()
+  })
+
+  it('drops an old version whose object failed to restage before it changed', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.resetPieceToPending('bafkreia')
+    db.recordSourceFailure('gs://b/a.pdf', 'HTTP 503', 'other')
+    db.addSources([obj('a.pdf', 'gen-new')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreib' })
+    expect(db.counts()).toMatchObject({ total: 1, done: 1, pending: 0 })
+    db.close()
+  })
+
+  it('drops an old version the startup sweep resets after the object changed', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.addSources([obj('a.pdf', 'gen-new')])
+    db.resetPieceToPending('bafkreia')
+    expect(gcsSource(db, fakeBucket({})).pending()).toEqual(['gs://b/a.pdf'])
     db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreib' })
     expect(db.counts()).toMatchObject({ total: 1, done: 1, pending: 0 })
     db.close()
