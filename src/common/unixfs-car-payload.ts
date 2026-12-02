@@ -347,20 +347,25 @@ export async function* emitStreamPayload(
       if ((await next(offset - pos)) == null) throw changed(1)
     }
   }
-  yield* emitLayout(plan, async (leaf) => {
-    // Leaves are in file order; a repeated chunk is emitted once, so its later copies are skipped.
-    await skipTo(leaf.targets[0]?.fileOffset ?? 0)
-    const buf = new Uint8Array(leaf.len)
-    for (let filled = 0; filled < leaf.len; ) {
-      const chunk = await next(leaf.len - filled)
-      if (chunk == null) throw changed(1)
-      buf.set(chunk, filled)
-      filled += chunk.length
-    }
-    return { buf, entry: 1 }
-  })
-  await skipTo(size)
-  if ((await next(1)) != null) throw changed(1)
+  try {
+    yield* emitLayout(plan, async (leaf) => {
+      // Leaves are in file order; a repeated chunk is emitted once, so its later copies are skipped.
+      await skipTo(leaf.targets[0]?.fileOffset ?? 0)
+      const buf = new Uint8Array(leaf.len)
+      for (let filled = 0; filled < leaf.len; ) {
+        const chunk = await next(leaf.len - filled)
+        if (chunk == null) throw changed(1)
+        buf.set(chunk, filled)
+        filled += chunk.length
+      }
+      return { buf, entry: 1 }
+    })
+    await skipTo(size)
+    if ((await next(1)) != null) throw changed(1)
+  } finally {
+    // The emitter owns the source: close it on a throw or an early stop too.
+    await source.return?.()
+  }
 }
 
 /** The header, every dag-pb node, then every leaf from `readLeaf`, re-hashed before it is emitted. */

@@ -325,15 +325,18 @@ export class MigrationDB {
     return (row as { generation: string }).generation
   }
 
-  /** Objects not yet imported, or whose imported piece went back to pending. */
-  pendingSources(): string[] {
+  /**
+   * Objects not yet imported, or whose imported piece went back to pending, among those recorded
+   * under `groupKeyId` (none for a plain run): a run never stages another mode's or key's objects.
+   */
+  pendingSources(groupKeyId?: string): string[] {
     return this.#db
       .prepare(
         `SELECT s.url FROM sources s LEFT JOIN pieces p ON p.scope = s.scope AND p.cid = s.cid
-         WHERE s.scope = ? AND (s.cid IS NULL OR p.status IN ('pending', 'failed'))
+         WHERE s.scope = ? AND s.group_key_id IS ? AND (s.cid IS NULL OR p.status IN ('pending', 'failed'))
          ORDER BY s.url`
       )
-      .all(this.scope)
+      .all(this.scope, groupKeyId ?? null)
       .map((r) => (r as { url: string }).url)
   }
 
@@ -351,6 +354,14 @@ export class MigrationDB {
         .get(this.scope, member.cid) as { status: PieceStatus }
       const fresh = status === 'pending' || status === 'failed'
       if (fresh) this.recordPieceSuccess(member.cid, member)
+      // An encrypted re-stage lands on a new CID; the unfinished old one has nothing left to re-queue it.
+      this.#db
+        .prepare(
+          `DELETE FROM pieces WHERE scope = ?1 AND status IN ('pending', 'failed')
+             AND cid = (SELECT cid FROM sources WHERE scope = ?1 AND url = ?2 AND cid IS NOT ?3)
+             AND NOT EXISTS (SELECT 1 FROM sources o WHERE o.scope = ?1 AND o.cid = pieces.cid AND o.url != ?2)`
+        )
+        .run(this.scope, url, member.cid)
       this.#db
         .prepare(
           `UPDATE sources SET cid = ?, error = NULL, failure_category = NULL, updated_at = ? WHERE scope = ? AND url = ?`

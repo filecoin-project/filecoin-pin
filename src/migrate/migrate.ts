@@ -159,7 +159,7 @@ export async function migrateGroupKey(
     if (held !== groupKeyId) {
       for (const g of grants) g.key.fill(0)
       throw new Error(
-        `This session key's Grant is for group key ${held}, but ${source} encrypts under group key ${groupKeyId}; run with the owner wallet (set PRIVATE_KEY), or with a Grant for group key ${groupKeyId}.`
+        `This session key's Grant is for group key ${held}, but ${source} encrypts under group key ${groupKeyId}; run with the owner wallet (set PRIVATE_KEY): login cannot yet issue a Grant for a source's group key.`
       )
     }
     if (grants.length > 1 && grants.every((g) => g.group != null)) {

@@ -152,7 +152,9 @@ export async function ownerGroupKey(
   const tagged = await listDataSets(synapse, {
     filter: (dataSet) => {
       const id = dataSet.metadata?.[GROUP_KEY_ID_KEY]
-      return dataSet.isLive && typeof id === 'string' && (groupKeyId == null || id === groupKeyId)
+      if (!dataSet.isLive || typeof id !== 'string') return false
+      // Unasked, never a migrate source's key: its Grants and shredding are scoped to that source.
+      return groupKeyId == null ? dataSet.metadata?.migrate !== 'true' : id === groupKeyId
     },
     ...(logger != null && { logger }),
   })

@@ -159,6 +159,31 @@ describe('encrypted CAR payload', () => {
     expect(streamed.equals(fromDisk)).toBe(true)
   })
 
+  it('closes the second-pass source when it fails partway or the consumer stops early', async () => {
+    const content = randomBytes(2 * MiB)
+    const plan = await planStreamPayload('input', chunks(content))
+    let opened = 0
+    let closed = 0
+    async function* tracked(bytes: Uint8Array): AsyncGenerator<Uint8Array> {
+      opened++
+      try {
+        yield* chunks(bytes)
+      } finally {
+        closed++
+      }
+    }
+
+    // The input is longer than planned, so the emitter throws with the source still open.
+    await collect(emitStreamPayload(plan, tracked(Buffer.concat([content, Buffer.from('x')])))).catch(() => undefined)
+    expect(closed).toBe(1)
+
+    // A consumer that stops reading, as a staging-budget abort does.
+    for await (const _ of emitStreamPayload(plan, tracked(content))) {
+      if (opened === 2) break
+    }
+    expect(closed).toBe(2)
+  })
+
   it('fails if a streamed file differs between the two passes', async () => {
     const content = randomBytes(2 * MiB)
     const plan = await planStreamPayload('input', chunks(content))

@@ -461,8 +461,30 @@ describe('runMigrate pipeline', () => {
     }
   }, 10_000)
 
-  it('counts the encrypted temporary copy in the download ceiling error', async () => {
-    // hardCap is 3000: 1200 bytes stage plain within it, but not alongside their encrypted copy.
+  it("never stages another source's unfinished --encrypt objects in a plain run", async () => {
+    const reads: string[] = []
+    const bucketFetch: GcsFetch = async (url) => {
+      reads.push(decodeURIComponent(new URL(url).pathname.split('/o/')[1] ?? ''))
+      return new Response(new Uint8Array(1200))
+    }
+    const h = await harness({ cids: [], budgetBytes: 100_000, packTargetBytes: 1000 })
+    try {
+      // An interrupted `migrate gs://secret --encrypt`, then `migrate gs://public` on the same db.
+      h.db.addSources([{ url: 'gs://secret/a.bin', size: 1200, generation: '1', crc32c: 'a' }], GROUP_KEY)
+      h.db.addSources([{ url: 'gs://public/b.bin', size: 1200, generation: '1', crc32c: 'b' }])
+      await runMigrate(h.db, { ...h.options, gateways: [], source: gcsSource(h.db, bucketFetch) }, h.deps)
+
+      expect(reads).toEqual(['b.bin'])
+      expect(h.db.sources().find((s) => s.url === 'gs://secret/a.bin')?.cid).toBeNull()
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it('stages an encrypted object when its temporary copy and its CAR fit under the ceiling', async () => {
+    // hardCap is 3000. The 1200-byte object peaks under it (temporary copy plus CAR), and the copy
+    // is gone before packing, so only the CAR counts toward the solo-assembly reserve.
     const { groupKey: kk, descriptor } = await deriveGroupKey(OWNER, { owner: OWNER.address, groupKeyId: GROUP_KEY })
     const bucketFetch: GcsFetch = async () => new Response(new Uint8Array(1200))
     const h = await harness({ cids: [], budgetBytes: 4000, packTargetBytes: 1000 })
@@ -471,8 +493,28 @@ describe('runMigrate pipeline', () => {
       const source = gcsSource(h.db, bucketFetch, writeTarget(descriptor, kk))
       const summary = await runMigrate(h.db, { ...h.options, gateways: [], source }, h.deps)
 
+      expect(summary.failures).toEqual([])
+      expect(summary.pieces).toMatchObject({ total: 1, succeeded: 1 })
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it('counts the encrypted temporary copy in the download ceiling error', async () => {
+    // 2400 bytes cannot stage under hardCap 3000 alongside their encrypted copy.
+    const { groupKey: kk, descriptor } = await deriveGroupKey(OWNER, { owner: OWNER.address, groupKeyId: GROUP_KEY })
+    const bucketFetch: GcsFetch = async () => new Response(new Uint8Array(2400))
+    const h = await harness({ cids: [], budgetBytes: 4000, packTargetBytes: 1000 })
+    try {
+      h.db.addSources([{ url: 'gs://bk/a.bin', size: 2400, generation: '1', crc32c: 'a' }], GROUP_KEY)
+      const source = gcsSource(h.db, bucketFetch, writeTarget(descriptor, kk))
+      const summary = await runMigrate(h.db, { ...h.options, gateways: [], source }, h.deps)
+
       const needed = Number(/needs at least ([\d.]+) KiB/.exec(summary.failures[0]?.error ?? '')?.[1]) * 1024
-      expect(needed).toBeGreaterThanOrEqual(2 * 1200)
+      // The download is cut off as soon as it overruns, so this is a lower bound above the ceiling.
+      expect(needed).toBeGreaterThan(3000)
+      expect(summary.failures[0]?.error).toContain('raise --max-staged-bytes')
     } finally {
       h.db.close()
       await rm(h.dir, { recursive: true, force: true })

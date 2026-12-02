@@ -484,22 +484,32 @@ export async function runMigrate(
               throw err
             }
             let written = 0
+            let temp = 0
             let reservedHere = 0
-            // The stager refunds `written` to 0 before rethrowing; keep the peak for the ceiling check.
+            // The stager refunds its bytes to 0 before rethrowing; keep the peak for the ceiling check.
             let peak = 0
+            const account = (delta: number): void => {
+              budget.add(delta)
+              // A temporary copy is gone before packing, so its space covers that much of the assembly reserve.
+              const reserve = Math.max(0, assemblyExtra(written) - temp)
+              peak = Math.max(peak, written + temp + reserve)
+              budget.reserved += reserve - reservedHere
+              reservedHere = reserve
+              if (budget.used + budget.reserved > budget.hardCap) {
+                throw new StagingError(
+                  `staging budget exhausted while downloading ${cid}; retrying once space frees`,
+                  'staging_budget'
+                )
+              }
+            }
             const verifyOpts: VerifyCarOptions = {
               onBytes: (delta) => {
-                budget.add(delta)
                 written += delta
-                peak = Math.max(peak, written)
-                budget.reserved += assemblyExtra(written) - reservedHere
-                reservedHere = assemblyExtra(written)
-                if (budget.used + budget.reserved > budget.hardCap) {
-                  throw new StagingError(
-                    `staging budget exhausted while downloading ${cid}; retrying once space frees`,
-                    'staging_budget'
-                  )
-                }
+                account(delta)
+              },
+              onTempBytes: (delta) => {
+                temp += delta
+                account(delta)
               },
             }
             let member: StagedMember
@@ -514,10 +524,10 @@ export async function runMigrate(
                 // A member whose own bytes overran the hard cap can never
                 // fit no matter how much eviction frees; retrying would spin
                 // on the same download forever.
-                if (peak + assemblyExtra(peak) > budget.hardCap) {
+                if (peak > budget.hardCap) {
                   source.recordFailure(
                     cid,
-                    `needs at least ${formatFileSize(peak + assemblyExtra(peak))} of staging (the CAR, or for an encrypted GCS object the object plus its encrypted temporary copy), ` +
+                    `needs at least ${formatFileSize(peak)} of staging (the CAR, or for an encrypted GCS object the object plus its encrypted temporary copy), ` +
                       `over the staging budget's ${formatFileSize(budget.hardCap)} download ceiling; raise --max-staged-bytes and re-run`,
                     'staging_budget'
                   )

@@ -43,6 +43,21 @@ describe('migrateGroupKey', () => {
     expect(picked.dataSetMetadata['foc/gkid']).toBe(SOURCE_KEY)
   })
 
+  it("add --encrypt does not adopt a migrate source's group key when migrate ran first", async () => {
+    const { commitment } = await deriveGroupKey(OWNER, { owner: OWNER.address, groupKeyId: SOURCE_KEY })
+    onChain([
+      {
+        dataSetId: 5n,
+        isLive: true,
+        metadata: { migrate: 'true', 'foc/gkid': SOURCE_KEY, 'foc/kc': commitment, 'foc/enc': '1' },
+      },
+    ])
+    const picked = await ownerGroupKey(asOwner, OWNER)
+    expect(picked.dataSetMetadata['foc/gkid']).not.toBe(SOURCE_KEY)
+    // migrate itself still finds its own data sets.
+    expect((await migrateGroupKey(asOwner, NO_SESSION, SOURCE)).dataSetMetadata['foc/kc']).toBe(commitment)
+  })
+
   it('records the group key in keysmith format 2, ignoring a 0.1.0 data set of the same id', async () => {
     onChain([{ dataSetId: 5n, isLive: true, metadata: { 'foc/ks': SOURCE_KEY, 'foc/kc': 'v1.00', 'foc/enc': '1' } }])
     const picked = await migrateGroupKey(asOwner, NO_SESSION, SOURCE)
@@ -96,7 +111,7 @@ describe('migrateGroupKey', () => {
       vi.stubEnv('GROUP_KEY_ID', GROUP_KEY)
       mockListDataSets.mockClear()
       await expect(migrateGroupKey(asSession, session, SOURCE)).rejects.toThrow(
-        `This session key's Grant is for group key ${GROUP_KEY}, but ${SOURCE} encrypts under group key ${SOURCE_KEY}; run with the owner wallet (set PRIVATE_KEY), or with a Grant for group key ${SOURCE_KEY}.`
+        `This session key's Grant is for group key ${GROUP_KEY}, but ${SOURCE} encrypts under group key ${SOURCE_KEY}; run with the owner wallet (set PRIVATE_KEY): login cannot yet issue a Grant for a source's group key.`
       )
       expect(mockListDataSets).not.toHaveBeenCalled()
     })

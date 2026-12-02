@@ -169,6 +169,11 @@ export async function stageGcsObject(
     counted += delta
     opts.onBytes?.(delta)
   }
+  let spooled = 0
+  const countSpool = (delta: number): void => {
+    spooled += delta
+    ;(opts.onTempBytes ?? opts.onBytes)?.(delta)
+  }
   const counter = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       count(chunk.length)
@@ -181,11 +186,12 @@ export async function stageGcsObject(
     const input =
       key == null
         ? await readObject(url, fetchFn, generation)
-        : await encryptedObject(url, fetchFn, generation, key, spool, count)
+        : await encryptedObject(url, fetchFn, generation, key, spool, countSpool)
     const name = key == null ? (parseGcsUrl(url)?.prefix ?? '') : ENCRYPTED_FILE_NAME
     const car = await createCarFromStream(input.pipeThrough(counter), name, { tempDir: memberDir })
     carPath = car.carPath
     await rm(spool, { force: true })
+    countSpool(-spooled)
     const verified = await verifyCarStream(
       Readable.toWeb(createReadStream(carPath)) as ReadableStream<Uint8Array>,
       car.rootCid,
@@ -205,6 +211,7 @@ export async function stageGcsObject(
     if (carPath != null) await unlink(carPath).catch(() => undefined)
     await rm(spool, { force: true }).catch(() => undefined)
     if (counted !== 0) opts.onBytes?.(-counted)
+    if (spooled !== 0) (opts.onTempBytes ?? opts.onBytes)?.(-spooled)
     throw err
   } finally {
     key?.cek.fill(0)
@@ -214,7 +221,7 @@ export async function stageGcsObject(
 /** Member source over objects registered with `db.addSources`. */
 export function gcsSource(db: MigrationDB, fetchFn: GcsFetch, encryptTarget?: WriteTarget): MemberSource {
   return {
-    pending: () => db.pendingSources(),
+    pending: () => db.pendingSources(encryptTarget?.ref.groupKeyId),
     stage: (url, memberDir, opts) =>
       stageGcsObject(url, memberDir, opts, fetchFn, db.sourceGeneration(url), encryptTarget),
     recordSuccess: (url, member) => db.recordSourceSuccess(url, member),

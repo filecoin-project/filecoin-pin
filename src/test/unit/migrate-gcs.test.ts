@@ -454,6 +454,28 @@ describe('MigrationDB object sources', () => {
     db.close()
   })
 
+  it("lists only the objects recorded under the run's own --encrypt mode", () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([{ url: 'gs://secret/a.bin', size: 10, generation: '1', crc32c: 'a' }], KEY_A)
+    db.addSources([{ url: 'gs://other/b.bin', size: 10, generation: '1', crc32c: 'b' }], KEY_B)
+    db.addSources([{ url: 'gs://public/c.bin', size: 10, generation: '1', crc32c: 'c' }])
+    expect(db.pendingSources()).toEqual(['gs://public/c.bin'])
+    expect(db.pendingSources(KEY_A)).toEqual(['gs://secret/a.bin'])
+    expect(db.pendingSources(KEY_B)).toEqual(['gs://other/b.bin'])
+    db.close()
+  })
+
+  it('drops the old entry when an object is staged again under a new CID', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')], KEY_A)
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.resetPieceToPending('bafkreia')
+    // An encrypted object gets a fresh key each time, so the same bytes stage to another CID.
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreib' })
+    expect(db.counts()).toMatchObject({ total: 1, done: 1, pending: 0 })
+    db.close()
+  })
+
   it('maps a second object with the same content to the existing CID without restaging it', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
     db.addSources([obj('a.pdf'), obj('copy.pdf')])
