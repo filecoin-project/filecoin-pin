@@ -6,14 +6,28 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { deriveGroupKey, type WriteTarget, writeTarget } from '@filoz/keysmith'
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { decryptToDirectory } from '../../common/encryption.js'
 import { ownerKeyResolver } from '../../common/group-key.js'
 import { createCarFromPath } from '../../core/unixfs/car-builder.js'
 import { MigrationDB } from '../../migrate/db.js'
-import { type GcsFetch, gcsSource, listGcsObjects, parseGcsUrl, rawGet, stageGcsObject } from '../../migrate/gcs.js'
+import {
+  adcFetch,
+  type GcsFetch,
+  gcsSource,
+  listGcsObjects,
+  parseGcsUrl,
+  rawGet,
+  stageGcsObject,
+} from '../../migrate/gcs.js'
 import { sourceGroupKeyId } from '../../migrate/migrate.js'
 import { GROUP_KEY, OWNER } from '../fixtures/group-key-grants.js'
+
+vi.mock('google-auth-library', () => ({
+  GoogleAuth: class {
+    getAccessToken = async () => 'token'
+  },
+}))
 
 const MEMBER = {
   pieceCid: 'bafkzcibpiece',
@@ -387,7 +401,23 @@ describe('rawGet', () => {
       expect(Buffer.from(await (await rawGet(url, {})).arrayBuffer())).toEqual(stored)
       // The behaviour being replaced: fetch hands back the unzipped content.
       expect(await (await fetch(url)).text()).toBe('the real content')
+      // The credentialed fetch must route object reads through rawGet.
+      expect(Buffer.from(await (await (await adcFetch())(url)).arrayBuffer())).toEqual(stored)
     } finally {
+      server.close()
+    }
+  })
+
+  it('fails a download that stalls instead of waiting forever', async () => {
+    const server = createServer((_req, res) => {
+      res.write('partial')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const res = await rawGet(`http://127.0.0.1:${(server.address() as AddressInfo).port}/o/a?alt=media`, {}, 50)
+      await expect(res.arrayBuffer()).rejects.toThrow()
+    } finally {
+      server.closeAllConnections()
       server.close()
     }
   })
@@ -483,6 +513,16 @@ describe('MigrationDB object sources', () => {
     expect(gcsSource(db, fakeBucket({})).pending()).toEqual(['gs://b/a.pdf'])
     db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreib' })
     expect(db.counts()).toMatchObject({ total: 1, done: 1, pending: 0 })
+    db.close()
+  })
+
+  it('forgets a never-imported object the bucket no longer lists, and only under that listing', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('gone.pdf'), obj('kept.pdf'), obj('done.pdf')])
+    db.addSources([{ url: 'gs://other/x.pdf', size: 1, generation: '1', crc32c: null }])
+    db.recordSourceSuccess('gs://b/done.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.dropUnlistedSources('gs://b/', new Set(['gs://b/kept.pdf']))
+    expect(db.sources().map((s) => s.url)).toEqual(['gs://b/done.pdf', 'gs://b/kept.pdf', 'gs://other/x.pdf'])
     db.close()
   })
 

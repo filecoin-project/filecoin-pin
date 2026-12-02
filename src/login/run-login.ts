@@ -65,7 +65,7 @@ import { isTTY, log } from '../utils/cli-logger.js'
 import { formatCountdown, formatExpiryDate, shortAddress } from './format.js'
 import { promptForGrant, readGrantArgument } from './grant-input.js'
 import { openBrowser } from './open-browser.js'
-import { checkAccountReadiness, formatReadinessLines } from './readiness.js'
+import { approvePrompt, checkAccountReadiness, formatReadinessLines } from './readiness.js'
 import { getSessionFilePath, readSessionFile, type SavedSession, writeSessionFile } from './session-file.js'
 import type { LoginOptions } from './types.js'
 
@@ -446,7 +446,7 @@ async function reportReadiness(
   log.line('')
   log.line('  Account readiness for uploads:')
   for (const line of formatReadinessLines(readiness, true)) log.line(line)
-  const needsApproval = !readiness.serviceApproved
+  const needsApproval = readiness.serviceApproval !== 'approved'
   const needsDeposit = readiness.depositUsdfc === 0n
   if (needsApproval || needsDeposit) {
     log.line('')
@@ -458,7 +458,7 @@ async function reportReadiness(
       )
       log.line(buildFundingUrl(consoleUrl, DEFAULT_SUGGESTED_DEPOSIT_USDFC, chain.id))
     } else {
-      log.line('  Approve the storage service in the console:')
+      log.line(`  ${approvePrompt(readiness.serviceApproval)}`)
       log.line(buildApproveUrl(consoleUrl, chain.id))
     }
   }

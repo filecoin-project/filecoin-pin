@@ -502,12 +502,12 @@ describe('runMigrate pipeline', () => {
   }, 10_000)
 
   it('counts the encrypted temporary copy in the download ceiling error', async () => {
-    // 2400 bytes cannot stage under hardCap 3000 alongside their encrypted copy.
+    // 1900 bytes pass the up-front size check (hardCap 3000) but cannot stage alongside their encrypted copy.
     const { groupKey: kk, descriptor } = await deriveGroupKey(OWNER, { owner: OWNER.address, groupKeyId: GROUP_KEY })
-    const bucketFetch: GcsFetch = async () => new Response(new Uint8Array(2400))
+    const bucketFetch: GcsFetch = async () => new Response(new Uint8Array(1900))
     const h = await harness({ cids: [], budgetBytes: 4000, packTargetBytes: 1000 })
     try {
-      h.db.addSources([{ url: 'gs://bk/a.bin', size: 2400, generation: '1', crc32c: 'a' }], GROUP_KEY)
+      h.db.addSources([{ url: 'gs://bk/a.bin', size: 1900, generation: '1', crc32c: 'a' }], GROUP_KEY)
       const source = gcsSource(h.db, bucketFetch, writeTarget(descriptor, kk))
       const summary = await runMigrate(h.db, { ...h.options, gateways: [], source }, h.deps)
 
@@ -769,6 +769,54 @@ describe('runMigrate pipeline', () => {
       expect(summary.pieces).toMatchObject({ total: 6, succeeded: 6 })
       expect(peak).toBeLessThanOrEqual(200_000)
       expect(fetches).toBe(6)
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it('fails an object larger than the download ceiling without reading it, and imports the rest', async () => {
+    const reads: string[] = []
+    const bucketFetch: GcsFetch = async (url) => {
+      reads.push(decodeURIComponent(new URL(url).pathname.split('/o/')[1] ?? ''))
+      return new Response(new Uint8Array(1000))
+    }
+    // Hard cap 200 KB.
+    const h = await harness({ cids: [], budgetBytes: 300_000, packTargetBytes: 100_000 })
+    try {
+      h.db.addSources([
+        { url: 'gs://bk/huge', size: 250_000, generation: '1', crc32c: 'h' },
+        { url: 'gs://bk/small', size: 1000, generation: '1', crc32c: 's' },
+      ])
+      const summary = await runMigrate(
+        h.db,
+        { ...h.options, concurrency: 1, gateways: [], source: gcsSource(h.db, bucketFetch) },
+        h.deps
+      )
+      expect(reads).toEqual(['small'])
+      expect(summary.failures).toEqual([expect.objectContaining({ cid: 'gs://bk/huge', category: 'staging_budget' })])
+      expect(summary.pieces).toMatchObject({ succeeded: 1 })
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it('releases the part of a reservation an object did not use', async () => {
+    // Listed at 90 KB, served as 10 KB: what GCS does when it strips an outer gzip layer.
+    const bucketFetch: GcsFetch = async (url) =>
+      new Response(new Uint8Array(10_000).fill(new URL(url).pathname.charCodeAt(new URL(url).pathname.length - 1)))
+    const names = ['a', 'b', 'c', 'd', 'e', 'f']
+    // Hard cap 200 KB: leaking 80 KB per object would block the third.
+    const h = await harness({ cids: [], budgetBytes: 300_000, packTargetBytes: 100_000 })
+    try {
+      h.db.addSources(names.map((n) => ({ url: `gs://bk/${n}`, size: 90_000, generation: '1', crc32c: n })))
+      const summary = await runMigrate(
+        h.db,
+        { ...h.options, concurrency: 1, gateways: [], source: gcsSource(h.db, bucketFetch) },
+        h.deps
+      )
+      expect(summary.pieces).toMatchObject({ total: 6, succeeded: 6 })
     } finally {
       h.db.close()
       await rm(h.dir, { recursive: true, force: true })

@@ -4,7 +4,10 @@ import { addAuthOptions, addContextSelectionOptions } from '../utils/cli-options
 import { EGRESS_PROVIDERS } from '../utils/cli-options-egress.js'
 
 export const migrateCommand = new Command('migrate')
-  .description('Migrate IPFS content to Filecoin from a CID list or a GCS bucket, packing items into batched pieces')
+  .alias('backup')
+  .description(
+    'Back up or migrate IPFS content to Filecoin from a CID list or a GCS bucket, packing items into batched pieces'
+  )
   .argument(
     '<source>',
     'A file with one CID per line (# comments and blank lines ignored), or gs://bucket[/prefix] to import every object under it'
@@ -15,7 +18,7 @@ export const migrateCommand = new Command('migrate')
     collect
   )
   .option('--pack-target-size <size>', 'Target raw size for one packed piece, e.g. 1000MiB (default: 1000MiB)')
-  .option('--concurrency <n>', 'CID download concurrency (default: 8)')
+  .option('--concurrency <n>', 'Download concurrency for CIDs or bucket objects (default: 8)')
   .option(
     '--max-staged-bytes <size>',
     'Cap on staged bytes on disk, e.g. 8GiB (default: 80% of free space in the staging directory)'

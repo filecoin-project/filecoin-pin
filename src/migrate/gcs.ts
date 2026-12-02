@@ -252,13 +252,18 @@ export function gcsSource(db: MigrationDB, fetchFn: GcsFetch, encryptTarget?: Wr
  * GET that returns the stored bytes. `fetch` would gunzip an object stored with
  * Content-Encoding: gzip, and so would GCS without the Accept-Encoding header.
  */
-export function rawGet(url: string, headers: Record<string, string>): Promise<Response> {
+export function rawGet(url: string, headers: Record<string, string>, idleMs = 300_000): Promise<Response> {
   const get = url.startsWith('http:') ? httpGet : httpsGet
   return new Promise((resolve, reject) => {
-    get(url, { headers: { ...headers, 'accept-encoding': 'gzip' } }, (res) => {
+    const req = get(url, { headers: { ...headers, 'accept-encoding': 'gzip' }, timeout: idleMs }, (res) => {
       const body = Readable.toWeb(res) as ReadableStream<Uint8Array>
       resolve(new Response(body, { status: res.statusCode ?? 502 }))
-    }).on('error', reject)
+    })
+    req.on('error', reject)
+    // Same bound fetch's idle timeouts give the gateway path: a stalled download fails instead of hanging the run.
+    req.on('timeout', () =>
+      req.destroy(Object.assign(new Error(`no data for ${idleMs / 1000} s`), { name: 'TimeoutError' }))
+    )
   })
 }
 

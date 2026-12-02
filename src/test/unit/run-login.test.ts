@@ -60,7 +60,7 @@ vi.mock('../../login/readiness.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../login/readiness.js')>()
   return {
     ...actual,
-    checkAccountReadiness: vi.fn(async () => ({ serviceApproved: false, depositUsdfc: 0n })),
+    checkAccountReadiness: vi.fn(async () => ({ serviceApproval: 'none', depositUsdfc: 0n })),
   }
 })
 vi.mock('../../core/synapse/index.js', () => ({ initializeSynapse: vi.fn(async () => ({})) }))
@@ -201,7 +201,7 @@ describe('runLogin', () => {
 
   it('prints the funding link when the storage service is not approved and nothing is deposited', async () => {
     vi.mocked(watchAuthorization).mockResolvedValue(FULL_GRANT)
-    vi.mocked(checkAccountReadiness).mockResolvedValue({ serviceApproved: false, depositUsdfc: 0n })
+    vi.mocked(checkAccountReadiness).mockResolvedValue({ serviceApproval: 'none', depositUsdfc: 0n })
 
     await runLogin({})
 
@@ -214,7 +214,7 @@ describe('runLogin', () => {
   it('prints the approval link without a deposit when only the approval is missing', async () => {
     vi.mocked(watchAuthorization).mockResolvedValue(FULL_GRANT)
     vi.mocked(checkAccountReadiness).mockResolvedValue({
-      serviceApproved: false,
+      serviceApproval: 'none',
       depositUsdfc: 3_000_000_000_000_000_000n,
     })
 
@@ -230,7 +230,7 @@ describe('runLogin', () => {
 
   it('prints the funding link without the combined copy when only the deposit is missing', async () => {
     vi.mocked(watchAuthorization).mockResolvedValue(FULL_GRANT)
-    vi.mocked(checkAccountReadiness).mockResolvedValue({ serviceApproved: true, depositUsdfc: 0n })
+    vi.mocked(checkAccountReadiness).mockResolvedValue({ serviceApproval: 'approved', depositUsdfc: 0n })
 
     await runLogin({})
 
@@ -242,7 +242,7 @@ describe('runLogin', () => {
   it('prints the approved scorecard and no funding link when the account is funded', async () => {
     vi.mocked(watchAuthorization).mockResolvedValue(FULL_GRANT)
     vi.mocked(checkAccountReadiness).mockResolvedValue({
-      serviceApproved: true,
+      serviceApproval: 'approved',
       depositUsdfc: 5_000_000_000_000_000_000n,
     })
 

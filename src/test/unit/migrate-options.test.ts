@@ -1,7 +1,9 @@
 import { join } from 'node:path'
+import { Command } from 'commander'
 import { CID } from 'multiformats/cid'
 import { sha256 } from 'multiformats/hashes/sha2'
 import { describe, expect, it } from 'vitest'
+import { migrateCommand } from '../../commands/migrate.js'
 import {
   dedupeCids,
   MIGRATE_DATA_SET_METADATA,
@@ -135,5 +137,15 @@ describe('MIGRATE_DATA_SET_METADATA', () => {
       source: 'filecoin-pin',
       migrate: 'true',
     })
+  })
+})
+
+describe('migrateCommand', () => {
+  it('answers to backup as well as migrate', () => {
+    const program = new Command().addCommand(migrateCommand)
+    const resolve = (name: string) => program.commands.find((c) => c.name() === name || c.aliases().includes(name))
+
+    expect(resolve('backup')).toBe(resolve('migrate'))
+    expect(resolve('backup')).toBe(migrateCommand)
   })
 })

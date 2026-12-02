@@ -313,6 +313,15 @@ export class MigrationDB {
     }
   }
 
+  /** Forget never-imported objects under `prefix` that the bucket no longer lists: they could only fail every run. */
+  dropUnlistedSources(prefix: string, listed: ReadonlySet<string>): void {
+    const rows = this.#db
+      .prepare('SELECT url FROM sources WHERE scope = ? AND cid IS NULL AND substr(url, 1, ?) = ?')
+      .all(this.scope, prefix.length, prefix) as Array<{ url: string }>
+    const drop = this.#db.prepare('DELETE FROM sources WHERE scope = ? AND url = ?')
+    for (const { url } of rows) if (!listed.has(url)) drop.run(this.scope, url)
+  }
+
   /** Unfinished bucket pieces no object maps to: nothing re-queues them, so they would fail every later run. */
   dropOrphanedSourcePieces(): void {
     this.#db

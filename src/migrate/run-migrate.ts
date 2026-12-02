@@ -481,6 +481,14 @@ export async function runMigrate(
           let overran = false
           const size = source.size?.(cid) ?? 0
           const need = size + assemblyExtra(size)
+          if (need > budget.hardCap) {
+            source.recordFailure(
+              cid,
+              `needs ${formatFileSize(need)} of staging, over the staging budget's ${formatFileSize(budget.hardCap)} download ceiling; raise --max-staged-bytes and re-run`,
+              'staging_budget'
+            )
+            continue
+          }
           for (;;) {
             try {
               // The same bytes would overrun again until something frees space.
@@ -549,6 +557,10 @@ export async function runMigrate(
             } finally {
               inFlightDownloads--
             }
+            // The object may have taken less room than its listed size claimed up front.
+            budget.reserved += assemblyExtra(written) - reservedHere
+            reservedHere = assemblyExtra(written)
+            budget.wakeAll()
             if (!source.recordSuccess(cid, member)) {
               await unlink(member.memberCarPath).catch(() => undefined)
               budget.reserved -= reservedHere
