@@ -273,7 +273,7 @@ filecoin-pin add myfile.txt
 
 Other arguments are possible for individual commands, use `--help` to find out more.
 
-If `add` or `import` finds fewer data sets than requested with `--data-set-metadata`, keep the metadata and add one `--provider-id <id>` per requested copy, using distinct IDs from the [service provider registry](https://filecoin.cloud/service-providers). Filecoin Pin resolves or creates a data set on each selected provider. Add `--dry-run` first to see how many data sets the upload would create and estimate its cost.
+If `add` or `import` finds fewer data sets than requested with `--data-set-metadata`, keep the metadata and add one `--provider-id <id>` per requested copy. Include the provider IDs shown in the error, then choose distinct IDs for the remaining copies from the [service provider registry](https://filecoin.cloud/service-providers). Filecoin Pin resolves or creates a data set on each selected provider. Use `--data-set-id` instead to target existing data sets directly. Add `--dry-run` first to see how many data sets the upload would create and estimate its cost.
 
 ### Login
 

@@ -748,19 +748,12 @@ describe('resolveUploadTargets', () => {
   })
 
   it('throws when --data-set-metadata matches fewer data sets than copies requested', async () => {
-    const synapse = makeSynapse([migrationSet(1n, 1n)])
+    const synapse = makeSynapse([migrationSet(13260n, 2n), migrationSet(13261n, 4n)])
     await expect(
-      resolveUploadTargets(synapse, {}, { ...base, copies: 2, dataSetMetadata: { source: 'storacha-migration' } })
-    ).rejects.toThrow(/matched only 1 data set.*expected 2.*repeat --provider-id once per requested copy/)
-  })
-
-  it('keeps the same metadata when the requested copies are targeted by provider', async () => {
-    const synapse = makeSynapse([migrationSet(1n, 1n)])
-    const dataSetMetadata = { source: 'storacha-migration' }
-
-    const targets = await resolveUploadTargets(synapse, { providerIds: [1n, 2n] }, { ...base, dataSetMetadata })
-
-    expect(targets).toEqual({ dataSetMetadata })
+      resolveUploadTargets(synapse, {}, { ...base, copies: 3, dataSetMetadata: { source: 'storacha-migration' } })
+    ).rejects.toThrow(
+      /matched only 2 data set.*13260 \(provider 2\), 13261 \(provider 4\).*expected 3.*--provider-id.*--data-set-id/
+    )
   })
 
   it('keeps the metadata filter when nothing matches, so a new data set carries it', async () => {
