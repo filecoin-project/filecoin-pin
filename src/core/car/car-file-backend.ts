@@ -115,6 +115,12 @@ export class CARFileBackend extends EventEmitter implements CARStorageBackend {
     const cidStr = cid.toString()
     this.logger?.debug({ cid: cidStr }, 'CARWritingBlockstore.get() called')
 
+    // writeBlock resolves once the block is queued; wait until its bytes are in the file
+    const end = offset.blockStart + offset.blockLength
+    while (this.writeStream != null && !this.writeStream.destroyed && this.writeStream.bytesWritten < end) {
+      await new Promise((resolve) => setTimeout(resolve, 1))
+    }
+
     // Open the file in read-only mode
     const fd = await open(this.outputPath, 'r')
     try {
