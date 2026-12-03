@@ -201,6 +201,7 @@ export class MigrationDB {
       -- Object-store items (gs://bucket/name) and the root CID each imported
       -- to; the manifest a restore walks. generation changes on every overwrite;
       -- crc32c is the listing's content hash, absent for CMEK objects.
+      -- group_key_id is the --encrypt group key (foc/gkid), NULL for plain.
       CREATE TABLE IF NOT EXISTS sources (
         scope            TEXT NOT NULL,
         url              TEXT NOT NULL,
@@ -210,6 +211,7 @@ export class MigrationDB {
         cid              TEXT,
         error            TEXT,
         failure_category TEXT,
+        group_key_id     TEXT,
         updated_at       TEXT NOT NULL,
         PRIMARY KEY (scope, url)
       );
@@ -273,17 +275,42 @@ export class MigrationDB {
       )
   }
 
-  /** Register listed objects. Unchanged ones keep their CID; a new generation re-queues the import. */
-  addSources(objects: Array<{ url: string; size: number; generation: string; crc32c: string | null }>): void {
+  /**
+   * Register listed objects under `groupKeyId` (`--encrypt`) or none. Unchanged ones keep their CID;
+   * a new generation re-queues the import. Throws, registering nothing, if an object was recorded
+   * under another group key or the other `--encrypt` mode.
+   */
+  addSources(
+    objects: Array<{ url: string; size: number; generation: string; crc32c: string | null }>,
+    groupKeyId?: string
+  ): void {
+    const recorded = this.#db.prepare('SELECT group_key_id FROM sources WHERE scope = ? AND url = ?')
     const stmt = this.#db.prepare(
-      `INSERT INTO sources (scope, url, size, generation, crc32c, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO sources (scope, url, size, generation, crc32c, group_key_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(scope, url) DO UPDATE SET size = excluded.size, generation = excluded.generation,
          crc32c = excluded.crc32c, cid = NULL, error = NULL, failure_category = NULL, updated_at = excluded.updated_at
        WHERE sources.generation != excluded.generation`
     )
     const now = new Date().toISOString()
-    for (const o of objects) stmt.run(this.scope, o.url, o.size, o.generation, o.crc32c, now)
-    this.dropOrphanedSourcePieces()
+    const mode = (id: string | null): string =>
+      id == null ? 'without --encrypt' : `with --encrypt under group key ${id}`
+    this.#db.exec('BEGIN')
+    try {
+      for (const o of objects) {
+        const row = recorded.get(this.scope, o.url) as { group_key_id: string | null } | undefined
+        if (row != null && row.group_key_id !== (groupKeyId ?? null)) {
+          throw new Error(
+            `${o.url} was migrated ${mode(row.group_key_id)} in ${this.path}, not ${mode(groupKeyId ?? null)}; re-run it that way, or pass a different --db to migrate it again`
+          )
+        }
+        stmt.run(this.scope, o.url, o.size, o.generation, o.crc32c, groupKeyId ?? null, now)
+      }
+      this.dropOrphanedSourcePieces()
+      this.#db.exec('COMMIT')
+    } catch (err) {
+      this.#db.exec('ROLLBACK')
+      throw err
+    }
   }
 
   /** Forget never-imported objects under `prefix` that the bucket no longer lists: they could only fail every run. */
@@ -316,15 +343,18 @@ export class MigrationDB {
     return (row as { generation: string }).generation
   }
 
-  /** Objects not yet imported, or whose imported piece went back to pending. */
-  pendingSources(): string[] {
+  /**
+   * Objects not yet imported, or whose imported piece went back to pending, among those recorded
+   * under `groupKeyId` (none for a plain run): a run never stages another mode's or key's objects.
+   */
+  pendingSources(groupKeyId?: string): string[] {
     return this.#db
       .prepare(
         `SELECT s.url FROM sources s LEFT JOIN pieces p ON p.scope = s.scope AND p.cid = s.cid
-         WHERE s.scope = ? AND (s.cid IS NULL OR p.status IN ('pending', 'failed'))
+         WHERE s.scope = ? AND s.group_key_id IS ? AND (s.cid IS NULL OR p.status IN ('pending', 'failed'))
          ORDER BY s.url`
       )
-      .all(this.scope)
+      .all(this.scope, groupKeyId ?? null)
       .map((r) => (r as { url: string }).url)
   }
 
@@ -347,6 +377,8 @@ export class MigrationDB {
           `UPDATE sources SET cid = ?, error = NULL, failure_category = NULL, updated_at = ? WHERE scope = ? AND url = ?`
         )
         .run(member.cid, new Date().toISOString(), this.scope, url)
+      // An encrypted re-stage lands on a new CID, which leaves the unfinished old one unmapped.
+      this.dropOrphanedSourcePieces()
       this.#db.exec('COMMIT')
       return fresh
     } catch (err) {
@@ -364,12 +396,28 @@ export class MigrationDB {
   }
 
   /** The object manifest: each object and the root CID it imported to. */
-  sources(): Array<{ url: string; cid: string | null; size: number; generation: string; crc32c: string | null }> {
+  sources(): Array<{
+    url: string
+    cid: string | null
+    size: number
+    generation: string
+    crc32c: string | null
+    groupKeyId: string | null
+  }> {
     return this.#db
-      .prepare('SELECT url, cid, size, generation, crc32c FROM sources WHERE scope = ? ORDER BY url')
+      .prepare(
+        'SELECT url, cid, size, generation, crc32c, group_key_id AS groupKeyId FROM sources WHERE scope = ? ORDER BY url'
+      )
       .all(this.scope)
       .map((r) => ({
-        ...(r as { url: string; cid: string | null; size: number; generation: string; crc32c: string | null }),
+        ...(r as {
+          url: string
+          cid: string | null
+          size: number
+          generation: string
+          crc32c: string | null
+          groupKeyId: string | null
+        }),
       }))
   }
 
