@@ -204,9 +204,14 @@ export const shareReminder = (mode: ShareMode): string =>
     ? 'Anyone with the link can read this upload: send it only where that is acceptable'
     : 'Send the link and the Access key by different channels'
 
-/** A `--no-ipfs` upload: nothing finds its blocks by CID, so neither the viewer nor `get --share` could open a link to it. */
-export const NO_IPFS_SHARE =
-  'Content added with --no-ipfs cannot be shared: a Share link fetches it by its IPFS root CID'
+/**
+ * Why `add --no-ipfs` refuses `--get-share-link*`: nothing finds its blocks by root CID. A private
+ * upload can still be shared afterwards by its piece, which `get-share-link --piece` looks up.
+ */
+export const noIpfsShare = (isPrivate: boolean): string =>
+  isPrivate
+    ? "--get-share-link can't be used with --no-ipfs: share this private upload by its piece CID after upload, with `filecoin-pin get-share-link <root-cid> --piece <piece-cid>`"
+    : 'Content added with --no-ipfs cannot be shared: a Share link fetches it by its IPFS root CID'
 
 /** The link and its secret as plain lines, after the summary, so they copy cleanly. */
 export function printShare(share: CreatedShare, isPrivate: boolean): void {
