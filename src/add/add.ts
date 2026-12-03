@@ -56,7 +56,7 @@ import { DEFAULT_COPIES } from '../core/synapse/constants.js'
 import { getClientAddress, initializeSynapse, isSessionKeyMode } from '../core/synapse/index.js'
 import { cleanupTempCar, createCarFromPath } from '../core/unixfs/index.js'
 import { getNetworkSlug } from '../core/upload/index.js'
-import { NO_IPFS_SHARE, printShare, shareReminder, shareSender } from '../share/get-share-link.js'
+import { noIpfsShare, printShare, shareReminder, shareSender } from '../share/get-share-link.js'
 import { parseCLIAuth, parseContextSelectionOptions } from '../utils/cli-auth.js'
 import { cancel, createSpinner, formatFileSize, intro, outro } from '../utils/cli-helpers.js'
 import { log } from '../utils/cli-logger.js'
@@ -232,7 +232,7 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
     if (shareMode != null && !encrypt) {
       throw new Error('--get-share-link needs --encrypt: plain content is shared by its CID')
     }
-    if (shareMode != null && !ipfsIndexing) throw new Error(NO_IPFS_SHARE)
+    if (shareMode != null && !ipfsIndexing) throw new Error(noIpfsShare(options.private === true))
     if (options.private === true && withCDN) {
       throw new Error("--private can't be used with --egress-provider beam: FilBeam serves pieces publicly")
     }
