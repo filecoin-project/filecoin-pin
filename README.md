@@ -217,6 +217,22 @@ filecoin-pin add myfile.txt --network calibration
 For detailed guides, see:
 - **CLI**: [Complete CLI walkthrough](https://docs.filecoin.io/builder-cookbook/filecoin-pin/filecoin-pin-cli)
 - **GitHub Action**: [CI/CD integration guide](https://docs.filecoin.io/builder-cookbook/filecoin-pin/github-action)
+### Backing up or migrating existing IPFS content
+
+`filecoin-pin backup` copies content you already have on IPFS onto Filecoin Onchain Cloud, whether you are keeping a backup or moving off another service. Give it a text file with one CID per line and the trustless gateway that serves those CIDs:
+
+```bash
+filecoin-pin backup cids.txt --gateway https://your-gateway.example
+```
+
+`filecoin-pin migrate` runs the same command and takes the same arguments. Both names stay; the output says "Migrate" under either.
+
+- `--gateway` is required (there is no default); repeat it to try more gateways in order.
+- Each CID is downloaded once and verified block by block, then many CIDs are packed into ~1000 MiB pieces and committed in batches, so a large list does not mean one transaction per CID.
+- Progress is saved in a local `migrate.db`, so a stopped run resumes when you re-run the same command.
+
+See [How backup and migrate work](documentation/migrate.md) for the pipeline, disk usage, resume behaviour and costs.
+
 ## Configuration
 
 Configuration of the Filecoin Pin CLI can be performed either with arguments, or environment variables.
@@ -389,7 +405,7 @@ In session-key mode, each command checks only the on-chain permissions it needs 
 | Command | Required scopes |
 | --- | --- |
 | Read commands (`payments status`, `data-set ls`, `provider ls`, `data-set show`, `data-set piece-status`, …) | None |
-| `add`, `import` | `createDataSet`, `addPieces` |
+| `add`, `import`, `backup` (`migrate`) | `createDataSet`, `addPieces` |
 | `rm` (`--piece` or `--all`) | `schedulePieceRemovals` |
 | `data-set terminate` | `terminateService` |
 | Pinning server (`filecoin-pinning-server`) | `createDataSet`, `addPieces`, `schedulePieceRemovals` |

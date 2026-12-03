@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  buildApproveUrl,
   buildAuthorizeUrl,
   buildConsoleUrl,
   buildFundingUrl,
@@ -80,9 +81,18 @@ describe('buildAuthorizeUrl key agreement', () => {
 describe('buildFundingUrl', () => {
   it('names the deposit, the storage service, and the network', () => {
     expect(buildFundingUrl('https://pay.filecoin.cloud/', 2, 314159)).toBe(
-      'https://pay.filecoin.cloud/console?deposit=2&operator=fwss&network=calibration'
+      'https://pay.filecoin.cloud/console?deposit=2&operator=fwss&approval=unlimited&network=calibration'
     )
     expect(buildFundingUrl('https://pay.filecoin.cloud', 5, 314)).toMatch(/&network=mainnet$/)
+  })
+})
+
+describe('buildApproveUrl', () => {
+  it('names the storage service and the network, with no deposit', () => {
+    expect(buildApproveUrl('https://pay.filecoin.cloud/', 314159)).toBe(
+      'https://pay.filecoin.cloud/console?operator=fwss&approval=unlimited&network=calibration'
+    )
+    expect(buildApproveUrl('https://pay.filecoin.cloud', 314)).toMatch(/&network=mainnet$/)
   })
 })
 
@@ -121,7 +131,10 @@ describe('console attribution', () => {
       'https://pay.filecoin.cloud/console?utm_source=filecoin-pin&utm_medium=library&utm_term=dashboard'
     )
     expect(buildFundingUrl('https://pay.filecoin.cloud', 2, 314)).toBe(
-      'https://pay.filecoin.cloud/console?deposit=2&operator=fwss&network=mainnet&utm_source=filecoin-pin&utm_medium=library&utm_term=fund'
+      'https://pay.filecoin.cloud/console?deposit=2&operator=fwss&approval=unlimited&network=mainnet&utm_source=filecoin-pin&utm_medium=library&utm_term=fund'
+    )
+    expect(buildApproveUrl('https://pay.filecoin.cloud', 314)).toBe(
+      'https://pay.filecoin.cloud/console?operator=fwss&approval=unlimited&network=mainnet&utm_source=filecoin-pin&utm_medium=library&utm_term=fund'
     )
   })
 
