@@ -232,8 +232,7 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
     if (shareMode != null && !encrypt) {
       throw new Error('--get-share-link needs --encrypt: plain content is shared by its CID')
     }
-    // A private upload's link fetches it by its piece, not over IPFS.
-    if (shareMode != null && !ipfsIndexing && options.private !== true) throw new Error(NO_IPFS_SHARE)
+    if (shareMode != null && !ipfsIndexing) throw new Error(NO_IPFS_SHARE)
     if (options.private === true && withCDN) {
       throw new Error("--private can't be used with --egress-provider beam: FilBeam serves pieces publicly")
     }
