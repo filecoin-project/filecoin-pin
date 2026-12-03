@@ -16,7 +16,8 @@ export const decryptCommand = new Command('decrypt')
 Download the encrypted file by its IPFS Root CID first.
   Guide: https://github.com/filecoin-project/filecoin-pin/blob/master/documentation/retrieval.md
 
-The key is derived from the owner wallet (PRIVATE_KEY) offline; no network connection is made.
+The key comes from the owner wallet (PRIVATE_KEY), or from a session key's group key Grant
+(\`filecoin-pin login --group <group>\`); either way no network connection is made.
 The upload is restored under its original name inside <output-dir>: a file becomes
 <output-dir>/<name>, a directory becomes <output-dir>/<name>/... with its contents.
 Nothing in <output-dir> is overwritten: when the name is taken it is numbered like a browser

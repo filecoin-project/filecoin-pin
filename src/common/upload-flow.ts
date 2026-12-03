@@ -265,7 +265,7 @@ function unknownVisibilityError(id: bigint, metadata: Record<string, string>): E
  * `--data-set-id` cannot put an upload in a data set of another visibility or a
  * foreign group key, or a `--no-ipfs` upload in an indexed one.
  */
-async function assertExplicitDataSets(
+export async function assertExplicitDataSets(
   synapse: Synapse,
   dataSetIds: bigint[],
   required: Record<string, string>,

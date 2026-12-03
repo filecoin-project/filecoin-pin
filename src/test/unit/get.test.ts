@@ -332,6 +332,58 @@ describe('get', () => {
       ).rejects.toThrow(/block \S+ is missing/)
     })
 
+    describe('a private piece that splits one block across CID versions', () => {
+      // The honest DAG under its CIDv1 keys, and another upload's root node filed under the
+      // CIDv0 key of the requested root: a reader that looked the root up by the header's
+      // form would decrypt bytes the walk never hashed.
+      async function splitPiece(headerRoot: (root: CID) => CID): Promise<{ root: CID; stored: Uint8Array }> {
+        // Over one leaf, so both roots are dag-pb and have a CIDv0 form.
+        await writeFile(join(dir, 'honest.txt'), randomBytes(1.5 * MiB))
+        await writeFile(join(dir, 'other.txt'), randomBytes(1.5 * MiB))
+        const honest = await encryptedUpload(join(dir, 'honest.txt'))
+        const other = await encryptedUpload(join(dir, 'other.txt'))
+        const [otherRoot, ...otherRest] = other.blocks
+        if (otherRoot == null) throw new Error('no root block')
+        const stored = await encodeCar(headerRoot(honest.root), [
+          ...honest.blocks,
+          { cid: honest.root.toV0(), bytes: otherRoot.bytes },
+          ...otherRest,
+        ])
+        return { root: honest.root, stored }
+      }
+      const privateGet = (root: CID, stored: Uint8Array) =>
+        get(root, fakeNetwork({}), [GOOD], undefined, {
+          download: { cid: root.toString(), authorizations: async () => ['FOC-Grant reaches'] },
+          fetch: servePiece(stored),
+        })
+
+      it('refuses a header root in the other CID version', async () => {
+        const { root, stored } = await splitPiece((r) => r.toV0())
+        await expect(privateGet(root, stored)).rejects.toThrow(/not rooted at the requested CID/)
+        expect(existsSync(outDir)).toBe(false)
+      })
+
+      it('still reads an honest piece asked for by its CIDv0 root', async () => {
+        await writeFile(join(dir, 'honest.txt'), randomBytes(1.5 * MiB))
+        const honest = await encryptedUpload(join(dir, 'honest.txt'))
+        const stored = await encodeCar(honest.root, honest.blocks)
+        await expect(privateGet(honest.root.toV0(), stored)).resolves.toMatchObject({ encrypted: true })
+      })
+
+      it('refuses a second section for a block already in the CAR', async () => {
+        const { root, stored } = await splitPiece((r) => r)
+        await expect(privateGet(root, stored)).rejects.toThrow(/appears twice in the CAR/)
+      })
+
+      it('refuses a section the DAG does not reach', async () => {
+        await writeFile(join(dir, 'honest.txt'), 'honest')
+        const honest = await encryptedUpload(join(dir, 'honest.txt'))
+        const stray = await block(0x55, new TextEncoder().encode('stray'))
+        const stored = await encodeCar(honest.root, [...honest.blocks, stray])
+        await expect(privateGet(honest.root, stored)).rejects.toThrow(/not part of the DAG/)
+      })
+    })
+
     it('decrypts an encrypted folder under its own name', async () => {
       const source = join(dir, 'photos')
       await mkdir(join(source, 'raw'), { recursive: true })
@@ -593,6 +645,8 @@ describe('get', () => {
         expect(String(input)).toBe(`${GOOD}/download/${PIECE}`)
         const authorization = new Headers(init?.headers).get('authorization') ?? ''
         seen.push(authorization)
+        // A signed request never follows a redirect to another host.
+        expect(init?.redirect).toBe('error')
         // The stored piece is served as raw bytes: no CAR content type, still verified against the root.
         return authorization === 'FOC-Grant reaches'
           ? new Response(new Uint8Array(upload.car), { status: 200 })
@@ -899,6 +953,38 @@ describe('get', () => {
       expect(await readFile(join(outDir, upload.root.toString()), 'utf8')).toBe('tiny')
     })
 
+    describe('with PRIVATE_KEY and an RPC that fails', () => {
+      const RPC_ERROR = 'HTTP request failed. URL: http://127.0.0.1:1/rpc/v1?apikey=secret'
+      beforeEach(async () => {
+        const { initializeSynapse } = await import('../../core/synapse/index.js')
+        vi.mocked(initializeSynapse).mockRejectedValue(new Error(RPC_ERROR))
+      })
+
+      it('still downloads a public CID through IPNI', async () => {
+        await writeFile(join(dir, 'tiny.txt'), 'tiny')
+        const upload = await plainUpload(join(dir, 'tiny.txt'))
+        vi.stubGlobal('fetch', fakeNetwork({ [GOOD]: serve(upload.car) }, ['/dns/good.example/https']).fetch)
+
+        await runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })
+
+        expect(await readFile(join(outDir, upload.root.toString()), 'utf8')).toBe('tiny')
+      })
+
+      it('with --piece, fails without printing the RPC URL', async () => {
+        await writeFile(join(dir, 'tiny.txt'), 'tiny')
+        const upload = await plainUpload(join(dir, 'tiny.txt'))
+        vi.stubGlobal('fetch', fakeNetwork({}).fetch)
+        const PIECE = 'bafkzcibcgmcfzo4vnay2rysh5udpp4ut7lprug3enpwikqvmnjgnekjjcnrwsjy'
+
+        const failure = await runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY, piece: PIECE }).catch(
+          (error: unknown) => error
+        )
+
+        expect(errorChain(failure)).toMatch(/lookup failed/)
+        expect(errorChain(failure)).not.toMatch(/127\.0\.0\.1|apikey/)
+      })
+    })
+
     describe('a private upload', () => {
       const PRIVATE = 'https://private.example'
       const restricted = async () => {
@@ -1014,6 +1100,27 @@ describe('get', () => {
         walletAddress: OWNER.address,
         readOnly: true,
       })
+    })
+
+    it('with --share, refuses plain content at the link root and writes nothing', async () => {
+      await writeFile(join(dir, 'report.pdf'), 'quarterly numbers')
+      const upload = await encryptedUpload(join(dir, 'report.pdf'))
+      await writeFile(join(dir, 'tiny.txt'), 'tiny')
+      const plain = await plainUpload(join(dir, 'tiny.txt'))
+      vi.stubGlobal('fetch', fakeNetwork({ [GOOD]: serve(plain.car) }, ['/dns/good.example/https']).fetch)
+      const share = await createShare({
+        sender: { owner: OWNER },
+        rootCid: upload.root,
+        labels: upload.labels,
+        mode: 'open',
+      })
+      // The link's root is not covered by its share: swapped in transit for a plain upload's.
+      const swapped = share.link.replace(upload.root.toString(), plain.root.toString())
+
+      await expect(runGet(outDir, undefined, { share: swapped })).rejects.toThrow(
+        /plain content, not an encrypted upload/
+      )
+      expect(existsSync(outDir)).toBe(false)
     })
 
     it('with --share, takes the CID from the link: the lone argument is the output directory', async () => {

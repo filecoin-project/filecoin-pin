@@ -18,6 +18,7 @@ import {
   accessKeyText,
   createShare,
   formatShareLink,
+  MAX_SHARE_PROVIDERS,
   parseAccessKey,
   parseShareLink,
   type ShareSender,
@@ -352,8 +353,23 @@ describe('share links for private uploads', () => {
         private: target,
       })
     ).rejects.toThrow(
-      /allows no delegation, so it cannot share a private upload: run `filecoin-pin login --group team`/
+      /allows no delegation, so it cannot share a private upload: run `filecoin-pin login --scopes \S+ --group team`/
     )
+  })
+
+  it('names the login without --group for a whole group key Grant that allows no delegation', async () => {
+    const refused = createShare({
+      sender: await groupSender('groupKey', 0),
+      rootCid: ROOT,
+      labels: labelsFor(newSalt(), 'team'),
+      mode: 'open',
+      viewer: VIEWER,
+      private: target,
+    })
+    await expect(refused).rejects.toThrow(
+      /Grant for the group key allows no delegation.*run `filecoin-pin login --scopes \S+`/
+    )
+    await expect(refused).rejects.not.toThrow(/--group/)
   })
 
   it('refuses a private share once its claim has expired', async () => {
@@ -375,9 +391,31 @@ describe('share links for private uploads', () => {
     }
   })
 
-  it('refuses a provider in s that is not an http(s) URL', () => {
-    const share = `${VIEWER}#v1/${ROOT}&d=gwECAw&s=${encodeURIComponent('javascript:alert(1)')}`
-    expect(() => parseShareLink(share)).toThrow(/not an http\(s\) URL/)
+  const withHints = (...hints: string[]) =>
+    `${VIEWER}#v1/${ROOT}&d=gwECAw&s=${hints.map((h) => encodeURIComponent(h)).join(',')}`
+
+  it.each([
+    ['javascript:alert(1)', /not an https URL/],
+    ['http://sp1.test', /not an https URL/],
+    ['https://user:pw@sp1.test', /more than a host/],
+    ['https://sp1.test/curio', /more than a host/],
+    ['http://169.254.169.254/latest/meta-data/#', /not an https URL/],
+    ['https://sp1.test/latest/meta-data/#', /more than a host/],
+    ['https://sp1.test/?q=', /more than a host/],
+    ['https://sp1.test#x', /more than a host/],
+  ])('refuses the provider hint %s', (hint, message) => {
+    expect(() => parseShareLink(withHints(hint))).toThrow(message)
+  })
+
+  it('keeps each provider hint as its bare origin, http only on loopback', () => {
+    const parsed = parseShareLink(withHints('https://sp1.test/', 'http://localhost:5711', 'http://127.0.0.1:8080'))
+    expect(parsed.providers).toEqual(['https://sp1.test', 'http://localhost:5711', 'http://127.0.0.1:8080'])
+  })
+
+  it(`refuses more than ${MAX_SHARE_PROVIDERS} provider hints`, () => {
+    const hints = Array.from({ length: MAX_SHARE_PROVIDERS + 1 }, (_, i) => `https://sp${i}.test`)
+    expect(() => parseShareLink(withHints(...hints.slice(0, -1)))).not.toThrow()
+    expect(() => parseShareLink(withHints(...hints))).toThrow(/more than 8 providers/)
   })
 
   it("a public upload's share has no download: it is fetched on the open path", async () => {

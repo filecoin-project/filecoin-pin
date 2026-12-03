@@ -357,6 +357,8 @@ export async function gatedDownload(
   for (const [i, authorization] of headers.entries()) {
     const response = await doFetch(`${base}/download/${cid}`, {
       headers: { Authorization: authorization, ...(range != null && { Range: range }) },
+      // A redirect would carry the signed request to a host nobody chose.
+      redirect: 'error',
       ...(signal != null && { signal }),
     })
     if (response.status !== 403 || i === headers.length - 1) return response
@@ -608,10 +610,11 @@ export async function verifyCar(carPath: string, root: CID): Promise<void> {
 }
 
 /**
- * Check a stored piece from a gated `/download/`: a CARv1 rooted at `root` that holds every
- * block of the DAG, each hashing to its CID. Unlike {@link verifyCar} the order is free, since
- * `add` stores the piece leaves first with the root last. Extra blocks are ignored; nothing
- * reads them.
+ * Check a stored piece from a gated `/download/`: a CARv1 whose single header root is `root`
+ * byte for byte in its CIDv1 form (`add` stores roots as CIDv1, so `get Qm…` still works),
+ * holding every block of the DAG once, each hashing to its CID, and nothing else. Unlike {@link verifyCar} the order is free, since `add` stores the piece leaves first
+ * with the root last. A second section for the same block (say under its other CID version)
+ * or a section the DAG does not reach fails, so no reader can find bytes this walk did not hash.
  */
 export async function verifyStoredCar(carPath: string, root: CID): Promise<void> {
   let car: CarIndexedReader | undefined
@@ -620,8 +623,14 @@ export async function verifyStoredCar(carPath: string, root: CID): Promise<void>
     car = await CarIndexedReader.fromFile(carPath)
     const roots = await car.getRoots()
     const headerRoot = roots[0]
-    if (roots.length !== 1 || headerRoot == null || blockKey(CID.decode(headerRoot.bytes)) !== blockKey(root)) {
+    if (roots.length !== 1 || headerRoot == null || Buffer.compare(headerRoot.bytes, root.toV1().bytes) !== 0) {
       throw new CarVerifyError('the CAR is not rooted at the requested CID')
+    }
+    const sections = new Set<string>()
+    for await (const cid of car.cids()) {
+      const key = blockKey(CID.decode(cid.bytes))
+      if (sections.has(key)) throw new CarVerifyError(`block ${cid} appears twice in the CAR`)
+      sections.add(key)
     }
     const blocks = anyCidVersion(car)
     const seen = new Set<string>()
@@ -637,6 +646,9 @@ export async function verifyStoredCar(carPath: string, root: CID): Promise<void>
       }
       await assertHash(cid, block.bytes)
       stack.push(...linksOf(cid, block.bytes))
+    }
+    for (const key of sections) {
+      if (!seen.has(key)) throw new CarVerifyError('the CAR holds a block that is not part of the DAG')
     }
   } catch (error) {
     if (error instanceof CarVerifyError || error instanceof NotUnixfsError || error instanceof UnsupportedHashError) {

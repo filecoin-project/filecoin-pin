@@ -287,7 +287,10 @@ describe('add --encrypt with real packing', () => {
       [{ getShareLink: true }, /needs --encrypt/],
       [{ encrypt: true, getShareLink: true, getShareLinkRestricted: true }, /not both/],
       [{ encrypt: true, ipfs: false, getShareLink: true }, /--no-ipfs cannot be shared/],
-      [{ encrypt: true, private: true, ipfs: false, getShareLink: true }, /--no-ipfs cannot be shared/],
+      [
+        { encrypt: true, private: true, ipfs: false, getShareLink: true },
+        /after upload, with `filecoin-pin get-share-link <root-cid> --piece <piece-cid>`/,
+      ],
     ])('refuses %o before uploading', async (flags, message) => {
       const { performUpload } = await import('../../common/upload-flow.js')
       await expect(runAdd({ ...auth, filePath: input, ...flags })).rejects.toThrow(message)

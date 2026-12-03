@@ -12,7 +12,7 @@ import pc from 'picocolors'
 import pino from 'pino'
 import { CliFatal, isCliFatal } from '../common/cli-errors.js'
 import { assertUploadFunds, rerunHint } from '../common/funds-preflight.js'
-import { validatePaymentSetup } from '../common/upload-flow.js'
+import { assertExplicitDataSets, uploadExcludedKeys, validatePaymentSetup } from '../common/upload-flow.js'
 import { getDataDirectory } from '../config.js'
 import { DEFAULT_COPIES, IPFS_INDEXED_METADATA } from '../core/synapse/constants.js'
 import { APPLICATION_SOURCE, getClientAddress, initializeSynapse, isSessionKeyMode } from '../core/synapse/index.js'
@@ -206,6 +206,15 @@ export async function runMigrateFromCli(
 
     if (withCDN && chainSupportsFilbeam(synapse)) {
       printEgressNotice('beam')
+    }
+
+    // A migrate upload is plain and IPFS-indexed: --data-set-id must not point it at an encrypted
+    // or private data set (checked as add and import check theirs).
+    if (contextSelection.dataSetIds != null) {
+      spinner.start('Checking the chosen data sets...')
+      const excludedKeys = uploadExcludedKeys({ encrypted: false, ipfsIndexing: true })
+      await assertExplicitDataSets(synapse, contextSelection.dataSetIds, {}, excludedKeys, logger)
+      spinner.stop(`${pc.green('✓')} Data sets can take this migration`)
     }
 
     // The total upload size is unknown until CIDs download, so the check
