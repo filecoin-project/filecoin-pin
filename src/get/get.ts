@@ -153,7 +153,7 @@ export async function runGet(
         throw new Error(`Not a piece CID: ${piece}`)
       }
     }
-    const privateAccess = share == null && address != null ? await privateAccessOf(auth, address, logger) : undefined
+    const privateAccess = share == null && address != null ? privateAccessOf(auth, address, logger) : undefined
     if (piece != null && privateAccess == null) {
       throw new Error(
         '--piece needs the owner wallet (PRIVATE_KEY) or a session key holding a group key Grant (`filecoin-pin login --group <group>`)'
@@ -171,6 +171,7 @@ export async function runGet(
         tempDir: workDir,
         logger,
         onClaim,
+        ...(share != null && { encryptedOnly: true }),
         ...(download != null && { download }),
       })
 
@@ -247,16 +248,16 @@ export async function runGet(
 
 /**
  * How these credentials fetch a private upload: the owner wallet authorizes itself, a session key
- * presents its Grants. Undefined for credentials that can do neither.
+ * presents its Grants. Undefined for credentials that can do neither. Nothing is read from the chain
+ * until a private provider is asked, so an RPC that fails only fails the private attempt.
  */
-async function privateAccessOf(
-  auth: SynapseSetupConfig,
-  address: Address,
-  logger: Logger
-): Promise<Authorizations | undefined> {
+function privateAccessOf(auth: SynapseSetupConfig, address: Address, logger: Logger): Authorizations | undefined {
   if ('privateKey' in auth && auth.privateKey != null) {
-    const synapse = await readOnlySynapse(auth, address, logger)
-    return ownerAuthorizations(synapse, privateKeyToAccount(auth.privateKey), logger)
+    return ownerAuthorizations(
+      () => readOnlySynapse(auth, address, logger),
+      privateKeyToAccount(auth.privateKey),
+      logger
+    )
   }
   if ('sessionKey' in auth && auth.sessionKey != null) {
     return grantAuthorizations({ sessionKey: auth.sessionKey, walletAddress: auth.walletAddress }, auth.chain?.id)

@@ -3,7 +3,7 @@
  *
  * ## What is read, and why it must be verified
  *
- * The labels (`foc/own`, `foc/ks`, `foc/salt`, and `foc/scope` when present) sit in the FEE
+ * The labels (`foc/v`, `foc/own`, `foc/gkid`, `foc/salt`, and `foc/group` when present) sit in the FEE
  * header at the very start of `encrypted.fee`, the UnixFS file the Encrypted root CID names.
  * The sharer derives the key it shares from its own group key and the salt it reads here.
  *
@@ -30,6 +30,7 @@ import { UnixFS } from 'ipfs-unixfs'
 import { varint } from 'multiformats'
 import { equals } from 'multiformats/bytes'
 import { CID } from 'multiformats/cid'
+import { anyCidVersion } from './encryption.js'
 import { format1Message } from './group-key.js'
 import { assertHash, MAX_BLOCK_BYTES, RESPONSE_TIMEOUT_MS } from './ipfs-car-fetch.js'
 import { CAR_CONTENT_TYPE, DAG_PB_CODEC, RAW_CODEC } from './unixfs-car-layout.js'
@@ -167,9 +168,10 @@ export async function readEnvelopeLabels(
  */
 export async function envelopeLabelsFromCar(carPath: string, root: CID): Promise<PieceMetadata> {
   const reader = await CarIndexedReader.fromFile(carPath)
+  const blocks = anyCidVersion(reader)
   try {
     const leaf = await firstLeaf(root, async (cid) => {
-      const block = await reader.get(cid as never)
+      const block = await blocks.get(cid)
       if (block == null) throw plainContent(root)
       await assertHash(cid, block.bytes)
       return block.bytes
@@ -208,14 +210,27 @@ const hashesTo = (cid: CID, bytes: Uint8Array): Promise<boolean> =>
   )
 
 /**
+ * Where `cid` starts the CAR section that ends `tail`: the last match of its bytes that the
+ * section's length prefix, `tail.length - at`, directly precedes. One candidate, so one hash.
+ */
+function lastSectionAt(tail: Uint8Array, cid: CID): number | undefined {
+  const haystack = Buffer.from(tail.buffer, tail.byteOffset, tail.byteLength)
+  for (let at = haystack.lastIndexOf(cid.bytes); at > 0; at = haystack.lastIndexOf(cid.bytes, at - 1)) {
+    const prefix = varint.encodeTo(tail.length - at, new Uint8Array(varint.encodingLength(tail.length - at)))
+    if (at >= prefix.length && equals(tail.subarray(at - prefix.length, at), prefix)) return at
+  }
+  return undefined
+}
+
+/**
  * The header labels of the private upload at `root`, from two ranged reads of its piece rather
  * than the whole of it. `add` writes the outer CAR leaves first, in file order, and the root last:
  * so the first leaf is the CAR's first block, and the root's bytes run from its CID to the end of
  * the piece. The root is found in the tail by its CID and checked by hash, and the leaf is checked
  * against the CID the root links to, so the labels are as verified as from the whole piece.
  *
- * `readRange` returns the bytes of one `Range` (`bytes=0-N` or `bytes=-N`), and throws when the
- * provider does not serve it.
+ * `readRange` returns the bytes of one `Range` (`bytes=0-N` or `bytes=-N`), at most `maxBytes` of
+ * them, and throws when the provider does not serve it.
  *
  * ponytail: one level of links. An upload over 1 GiB (a root that links to intermediate nodes,
  * found neither first nor last) throws, and the caller reads the whole piece instead.
@@ -224,25 +239,19 @@ const hashesTo = (cid: CID, bytes: Uint8Array): Promise<boolean> =>
  */
 export async function privateEnvelopeLabels(
   root: CID,
-  readRange: (range: string) => Promise<Uint8Array>
+  readRange: (range: string, maxBytes: number) => Promise<Uint8Array>
 ): Promise<PieceMetadata> {
   let head: Uint8Array | undefined
   let tail: Uint8Array | undefined
   const leaf = await firstLeaf(root, async (cid) => {
     // A one-block upload's root is its first leaf too.
-    head ??= await readRange(`bytes=0-${HEAD_BYTES - 1}`)
+    head ??= await readRange(`bytes=0-${HEAD_BYTES - 1}`, HEAD_BYTES)
     const first = firstBlock(head)
     if (first != null && equals(first.cid, cid.bytes) && (await hashesTo(cid, first.bytes))) return first.bytes
-    tail ??= await readRange(`bytes=-${TAIL_BYTES}`)
-    const haystack = Buffer.from(tail.buffer, tail.byteOffset, tail.byteLength)
-    for (
-      let at = haystack.lastIndexOf(cid.bytes);
-      at >= 0;
-      at = at > 0 ? haystack.lastIndexOf(cid.bytes, at - 1) : -1
-    ) {
-      const bytes = tail.subarray(at + cid.bytes.length)
-      if (await hashesTo(cid, bytes)) return bytes
-    }
+    tail ??= await readRange(`bytes=-${TAIL_BYTES}`, TAIL_BYTES)
+    const at = lastSectionAt(tail, cid)
+    const bytes = at == null ? undefined : tail.subarray(at + cid.bytes.length)
+    if (bytes != null && (await hashesTo(cid, bytes))) return bytes
     throw new Error(`${cid} is neither the first nor the last block of the piece`)
   })
   return headerLabels(leaf, root)

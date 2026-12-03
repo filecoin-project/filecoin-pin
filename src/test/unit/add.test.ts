@@ -1031,6 +1031,25 @@ describe('Add Command', () => {
         })
       })
 
+      it('skips the IPNI wait, as private pieces are not announced in a form it reads', async () => {
+        await runAdd({ ...auth, filePath: testFile, private: true })
+
+        const { performUpload } = await import('../../common/upload-flow.js')
+        expect(vi.mocked(performUpload).mock.calls[0]?.[3]).toMatchObject({ skipIpniVerification: true })
+      })
+
+      it('with --no-ipfs, prints the get command that reads it back by its piece', async () => {
+        const { log } = await import('../../utils/cli-logger.js')
+        const lines = vi.spyOn(log, 'line')
+
+        const result = await runAdd({ ...auth, filePath: testFile, private: true, ipfs: false })
+
+        expect('pieceCid' in result && result.pieceCid).toBeTruthy()
+        expect(lines.mock.calls.map(([text]) => String(text))).toContain(
+          `  Read it back: filecoin-pin get ${result.rootCid} --piece ${'pieceCid' in result ? result.pieceCid : ''}`
+        )
+      })
+
       it('with --no-ipfs, requires read=restricted but not withIPFSIndexing', async () => {
         await runAdd({ ...auth, filePath: testFile, private: true, ipfs: false })
 
@@ -1231,6 +1250,19 @@ describe('Add Command', () => {
         expect(packed).toBeUndefined()
         expect(vi.mocked(performUpload)).not.toHaveBeenCalled()
       })
+    })
+
+    it.each([
+      [{ group: 'team' }, /✗\S* Add failed: --group needs --encrypt or --private/],
+      [{ encrypt: true, group: ' bad' }, /✗\S* Add failed: \S/],
+    ])('prints why --group is refused: %o', async (flags, message) => {
+      await expect(runAdd({ ...auth, filePath: testFile, ...flags })).rejects.toThrow()
+
+      const { createSpinner } = await import('../../utils/cli-helpers.js')
+      const stops = vi.mocked(createSpinner).mock.results[0]?.value.stop.mock.calls.flat()
+      expect(stops).toContainEqual(expect.stringMatching(message))
+      const { performUpload } = await import('../../common/upload-flow.js')
+      expect(vi.mocked(performUpload)).not.toHaveBeenCalled()
     })
 
     it('with view-only credentials, fails before packing or uploading', async () => {

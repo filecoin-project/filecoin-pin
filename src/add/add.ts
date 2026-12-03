@@ -199,11 +199,6 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
   const ipfsIndexing = options.ipfs !== false
   // --private implies --encrypt: a private data set is always encrypted.
   const encrypt = options.encrypt === true || options.private === true
-  // Checked by keysmith's rules before any signature or upload.
-  if (options.group != null && !encrypt)
-    throw new Error('--group needs --encrypt or --private: a group names who can decrypt')
-  const group = options.group == null ? undefined : checkGroup(options.group)
-
   let tempCarPath: string | undefined
   let encryptDir: string | undefined
   // The envelope's header labels (public), kept for --get-share-link.
@@ -223,6 +218,10 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
   let groupKey: OwnerGroupKey | undefined
 
   try {
+    // Checked by keysmith's rules before any signature or upload.
+    if (options.group != null && !encrypt)
+      throw new Error('--group needs --encrypt or --private: a group names who can decrypt')
+    const group = options.group == null ? undefined : checkGroup(options.group)
     // --get-share-link*: at most one, only for an encrypted upload, and checked before uploading.
     if (options.getShareLink === true && options.getShareLinkRestricted === true) {
       throw new Error('Choose --get-share-link or --get-share-link-restricted, not both')
@@ -469,8 +468,11 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
       await validatePaymentSetup(synapse, carSize, spinner)
     }
 
-    // Auto-skip IPNI on devnet (no IPNI infrastructure available) and when nothing is announced (--no-ipfs)
-    const skipIpniVerification = options.skipIpniVerification || !ipfsIndexing || synapse.chain.id === DEVNET_CHAIN_ID
+    // Auto-skip IPNI on devnet (no IPNI infrastructure available) and when nothing is announced (--no-ipfs).
+    // Also for --private: Curio announces private pieces with metadata the validator does not read
+    // yet (a protocol for private advertisements is being agreed with IPNI), and `get` does not use IPNI for them.
+    const skipIpniVerification =
+      options.skipIpniVerification || !ipfsIndexing || options.private === true || synapse.chain.id === DEVNET_CHAIN_ID
 
     const uploadOptions: Parameters<typeof performUpload>[3] = {
       contextType: 'add',
@@ -511,6 +513,8 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
       failedAttempts: uploadResult.failedAttempts,
     }
 
+    // Without IPFS indexing a provider has no index from the root to the private piece, so it is read by piece.
+    const readByPiece = options.private === true && !ipfsIndexing ? ` --piece ${uploadResult.pieceCid}` : ''
     // The upload has succeeded, so a share that cannot be made only warns: get-share-link can retry it.
     let share: CreatedShare | undefined
     if (shareMode != null && encryptedLabels != null) {
@@ -530,7 +534,7 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
           }),
         })
       } catch (error) {
-        const retry = `filecoin-pin get-share-link ${rootCid}${shareMode === 'restricted' ? ' --restricted' : ''}`
+        const retry = `filecoin-pin get-share-link ${rootCid}${readByPiece}${shareMode === 'restricted' ? ' --restricted' : ''}`
         log.warn(`No share link: ${error instanceof Error ? error.message : String(error)}. Run \`${retry}\` to retry.`)
       }
     }
@@ -565,7 +569,7 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
       )
       if (options.private === true) {
         // Not served on the public /ipfs path: get fetches it from /download on the owner's private data sets.
-        log.line(`  Read it back: filecoin-pin get ${result.rootCid}`)
+        log.line(`  Read it back: filecoin-pin get ${result.rootCid}${readByPiece}`)
       }
       log.flush()
     }

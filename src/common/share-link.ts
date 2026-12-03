@@ -60,7 +60,7 @@ import { CID } from 'multiformats/cid'
 import { type Address, bytesToHex, getAddress, type Hex, hexToBytes } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { format1Message, KeyAccessError, type OwnerSigner } from './group-key.js'
-import { GRANT_PREFIX, grantForPiece, type OpenedGrant } from './group-key-grant.js'
+import { GRANT_PREFIX, grantForPiece, groupLoginCommand, type OpenedGrant } from './group-key-grant.js'
 import type { Authorizations } from './ipfs-car-fetch.js'
 
 /** The v1 Share link viewer the links open in (FilOzone/synapse-sdk#1036). */
@@ -127,7 +127,20 @@ export function formatShareLink(
   return `${base}#${fragment}`
 }
 
-/** A provider's service URL from a link's `s`: http(s) only, no credentials, no trailing slash. */
+/** Most providers a link's `s` may name, as the viewer allows. */
+export const MAX_SHARE_PROVIDERS = 8
+
+const isLoopback = (hostname: string): boolean =>
+  hostname === 'localhost' ||
+  hostname.endsWith('.localhost') ||
+  hostname === '[::1]' ||
+  /^127\.\d+\.\d+\.\d+$/.test(hostname)
+
+/**
+ * A provider's origin from a link's `s`. The link is not signed, and the reader sends it signed
+ * read requests, so it must name a bare origin: https (http only on loopback, as on a devnet), no
+ * credentials, and no path, query or fragment that could steer the `/download/<cid>` request elsewhere.
+ */
 function providerUrl(text: string): string {
   let url: URL
   try {
@@ -135,10 +148,21 @@ function providerUrl(text: string): string {
   } catch {
     throw new ShareLinkError('The Share link names a provider that is not a URL; copy it again')
   }
-  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username !== '' || url.password !== '') {
-    throw new ShareLinkError('The Share link names a provider that is not an http(s) URL; copy it again')
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopback(url.hostname))) {
+    throw new ShareLinkError('The Share link names a provider that is not an https URL; copy it again')
   }
-  return url.toString().replace(/\/+$/, '')
+  if (url.username !== '' || url.password !== '' || url.pathname !== '/' || url.search !== '' || url.hash !== '') {
+    throw new ShareLinkError('The Share link names a provider with more than a host; copy it again')
+  }
+  return url.origin
+}
+
+function shareProviders(s: string): string[] {
+  const hints = s.split(',')
+  if (hints.length > MAX_SHARE_PROVIDERS) {
+    throw new ShareLinkError(`The Share link names more than ${MAX_SHARE_PROVIDERS} providers; copy it again`)
+  }
+  return hints.map(providerUrl)
 }
 
 /** Read a Share link, refusing an Access key or a Grant pasted in its place with a clear error. */
@@ -173,7 +197,7 @@ export function parseShareLink(text: string): ParsedShare {
   return {
     rootCid,
     payload: unb64(d, 'The share'),
-    ...(s != null && s !== '' && { providers: s.split(',').map(providerUrl) }),
+    ...(s != null && s !== '' && { providers: shareProviders(s) }),
     ...(k != null && { accessKey: parseAccessKey(k) }),
   }
 }
@@ -313,7 +337,7 @@ async function privateClaim(
   const picked = grantForPiece(sender.grants, labels)
   if ((picked.chain.links.at(-1)?.maxDepth ?? 0) < 1) {
     throw new ShareLinkError(
-      `This session key's Grant for ${picked.group == null ? 'the group key' : `group ${picked.group}`} allows no delegation, so it cannot share a private upload: run \`filecoin-pin login --group ${picked.group ?? '<group>'}\` without --delegation-depth 0 for one that does`
+      `This session key's Grant for ${picked.group == null ? 'the group key' : `group ${picked.group}`} allows no delegation, so it cannot share a private upload: run \`${groupLoginCommand(picked.group)}\` without --delegation-depth 0 for one that does`
     )
   }
   const { chain, nodeKey } = await delegateClaim(privateKeyToAccount(sender.sessionKey), picked.chain, {
