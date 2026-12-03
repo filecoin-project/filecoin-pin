@@ -5,6 +5,7 @@
  * used by both CLI commands and the pinning server. Uses the StorageManager for
  * provider selection and multi-copy orchestration.
  */
+import { createPieceUrlPDP } from '@filoz/synapse-core/utils'
 import type { CopyResult, FailedAttempt, PieceCID, PullStatus, Synapse, UploadResult } from '@filoz/synapse-sdk'
 import { METADATA_KEYS, type PDPProvider } from '@filoz/synapse-sdk'
 import type { StorageContext, StorageManagerUploadOptions } from '@filoz/synapse-sdk/storage'
@@ -124,7 +125,7 @@ export interface SynapseUploadResult {
  */
 export function getDownloadURL(providerInfo: PDPProvider, pieceCid: string): string {
   const serviceURL = providerInfo.pdp?.serviceURL
-  return serviceURL ? `${serviceURL.replace(/\/$/, '')}/piece/${pieceCid}` : ''
+  return serviceURL ? createPieceUrlPDP({ cid: pieceCid, serviceURL }) : ''
 }
 
 /**

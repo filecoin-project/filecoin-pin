@@ -37,6 +37,7 @@ import {
   precheckGroupKeyGrant,
 } from '../common/group-key-grant.js'
 import {
+  buildApproveUrl,
   buildAuthorizeUrl,
   buildFundingUrl,
   consoleNetworkSlug,
@@ -57,7 +58,7 @@ import { isTTY, log } from '../utils/cli-logger.js'
 import { formatCountdown, formatExpiryDate, shortAddress } from './format.js'
 import { promptForGrant, readGrantArgument } from './grant-input.js'
 import { openBrowser } from './open-browser.js'
-import { checkAccountReadiness, formatReadinessLines } from './readiness.js'
+import { approvePrompt, checkAccountReadiness, formatReadinessLines } from './readiness.js'
 import { getSessionFilePath, readSessionFile, type SavedSession, writeSessionFile } from './session-file.js'
 import type { LoginOptions } from './types.js'
 
@@ -327,10 +328,21 @@ async function reportReadiness(
   log.line('')
   log.line('  Account readiness for uploads:')
   for (const line of formatReadinessLines(readiness, true)) log.line(line)
-  if (!readiness.serviceApproved || readiness.depositUsdfc === 0n) {
+  const needsApproval = readiness.serviceApproval !== 'approved'
+  const needsDeposit = readiness.depositUsdfc === 0n
+  if (needsApproval || needsDeposit) {
     log.line('')
-    log.line('  One step fixes both (deposit & approve is a single transaction):')
-    log.line(buildFundingUrl(consoleUrl, DEFAULT_SUGGESTED_DEPOSIT_USDFC, chain.id))
+    if (needsDeposit) {
+      log.line(
+        needsApproval
+          ? '  One step fixes both (deposit & approve is a single transaction):'
+          : '  Deposit USDFC (amount pre-filled):'
+      )
+      log.line(buildFundingUrl(consoleUrl, DEFAULT_SUGGESTED_DEPOSIT_USDFC, chain.id))
+    } else {
+      log.line(`  ${approvePrompt(readiness.serviceApproval)}`)
+      log.line(buildApproveUrl(consoleUrl, chain.id))
+    }
   }
   log.line('')
   log.line(pc.gray('  check anytime: filecoin-pin balance · top up: filecoin-pin dashboard'))
