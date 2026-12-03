@@ -18,8 +18,8 @@ importers:
         specifier: ^1.0.1
         version: 1.5.1
       '@filoz/keysmith':
-        specifier: ^0.1.0
-        version: 0.1.0(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))
+        specifier: ^0.2.0
+        version: 0.2.1(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))
       '@filoz/synapse-core':
         specifier: ^0.12.0
         version: 0.12.0(typescript@6.0.3)(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))
@@ -661,8 +661,8 @@ packages:
   '@fastify/proxy-addr@5.1.2':
     resolution: {integrity: sha512-uqB4QsgVoro0XDC+DIftIMGXHdBPn+lK6Ek3xXAIxPMCJfqxnbtyEoMCm2KPUVOuIosd7Cyw9HawEqMFM/UA+g==}
 
-  '@filoz/keysmith@0.1.0':
-    resolution: {integrity: sha512-rHtKdR9YDZzto9hWGrJXyBI6NvEj8LsWWgFz7fAnLBgSf4rDJv7fyi232flbC3ICiuPz3IqNo8+avQtHb8ycfw==}
+  '@filoz/keysmith@0.2.1':
+    resolution: {integrity: sha512-7iYPlJ1vrL71L2yC5SqBp0K6XcOloEgUfVe9cvRUQmQJwbIOvlsBc9yRGSO4s4y32wcpshmpAL3bOIOhTHV43A==}
     peerDependencies:
       viem: 2.x
 
@@ -1419,6 +1419,10 @@ packages:
 
   cborg@6.1.4:
     resolution: {integrity: sha512-JqjDDfTuED2qUvy570NGQUXqfzC34H++AHJIZnLAmiAdHNqHJKbtzox5yViRz5rc0gM9OPSX7n7Sh+BNU263Xw==}
+    hasBin: true
+
+  cborg@7.0.0:
+    resolution: {integrity: sha512-YYXJ+ozY26INm46oz2P+iOww/LhrfgPz2CuHaskDcitt0rKyh6LlWhNCfMlxxcdD+k7m0TspkRvcPPXAGYzZ8w==}
     hasBin: true
 
   chai@6.2.2:
@@ -2846,11 +2850,11 @@ snapshots:
       '@fastify/forwarded': 3.1.1
       ipaddr.js: 2.5.0
 
-  '@filoz/keysmith@0.1.0(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))':
+  '@filoz/keysmith@0.2.1(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))':
     dependencies:
       '@noble/curves': 2.4.0
       '@noble/hashes': 2.4.0
-      cborg: 6.1.4
+      cborg: 7.0.0
       viem: 2.58.6(typescript@6.0.3)(zod@4.6.7)
 
   '@filoz/synapse-core@0.12.0(typescript@6.0.3)(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))':
@@ -3835,6 +3839,8 @@ snapshots:
   cborg@6.1.2: {}
 
   cborg@6.1.4: {}
+
+  cborg@7.0.0: {}
 
   chai@6.2.2: {}
 
