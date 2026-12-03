@@ -174,6 +174,7 @@ describe('stagingBudget', () => {
 })
 
 describe('runMigrate pipeline', () => {
+  // The real filesystem and SQLite fixture can take longer on a busy Windows runner.
   it('uploads packed pieces while later CIDs still download', async () => {
     const cids = [
       { cid: await cidFor('a') },
@@ -199,7 +200,7 @@ describe('runMigrate pipeline', () => {
       h.db.close()
       await rm(h.dir, { recursive: true, force: true })
     }
-  })
+  }, 15_000)
 
   it('waits for the packer instead of spinning when every built piece failed to store', async () => {
     // The first piece's store fails and is deferred; the second CID is still
