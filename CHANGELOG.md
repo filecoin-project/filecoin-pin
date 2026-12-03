@@ -1,5 +1,34 @@
 # Changelog
 
+## [3.0.0](https://github.com/filecoin-project/filecoin-pin/compare/v2.4.0...v3.0.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* **deps:** upgrade to Synapse SDK 3.1.0 ([#848](https://github.com/filecoin-project/filecoin-pin/issues/848))
+
+### Features
+
+* add backup alias for migrate ([#849](https://github.com/filecoin-project/filecoin-pin/issues/849)) ([4a92dad](https://github.com/filecoin-project/filecoin-pin/commit/4a92dadd023c2810f05271ee6903fd2b055406d9))
+* add migrate batched upload with resume ([#656](https://github.com/filecoin-project/filecoin-pin/issues/656)) ([8e0512f](https://github.com/filecoin-project/filecoin-pin/commit/8e0512fa794eb3c5c9e917efad04b97742864c5b))
+* add migrate command and pipeline ([#657](https://github.com/filecoin-project/filecoin-pin/issues/657)) ([75c9faf](https://github.com/filecoin-project/filecoin-pin/commit/75c9faf00838acde535f70e9f6d09c5d95a26a22))
+
+
+### Bug Fixes
+
+* address backup alias review ([#858](https://github.com/filecoin-project/filecoin-pin/issues/858)) ([228dc43](https://github.com/filecoin-project/filecoin-pin/commit/228dc43ebeb71b6fa24f42e9a0fd82fcc0b378ff))
+* **deps:** upgrade to Synapse SDK 3.1.0 ([#848](https://github.com/filecoin-project/filecoin-pin/issues/848)) ([641fcd9](https://github.com/filecoin-project/filecoin-pin/commit/641fcd9a0c07f033df274acd90a56f8c2d6c2f2e))
+* fail pins when the DAG cannot be fully fetched ([#851](https://github.com/filecoin-project/filecoin-pin/issues/851)) ([ca9564a](https://github.com/filecoin-project/filecoin-pin/commit/ca9564a57144b90a332576d563d2971ace0a9b24))
+* link to approval alone when funds suffice ([#755](https://github.com/filecoin-project/filecoin-pin/issues/755)) ([830af77](https://github.com/filecoin-project/filecoin-pin/commit/830af7717917c289643b5a0145b590d46e213570))
+* **migrate:** issues found in large piece test ([#795](https://github.com/filecoin-project/filecoin-pin/issues/795)) ([b8ab238](https://github.com/filecoin-project/filecoin-pin/commit/b8ab238e391cd4ed5f1ebab3b013380e74280926))
+* **payments:** show storage service approval ([#756](https://github.com/filecoin-project/filecoin-pin/issues/756)) ([2321499](https://github.com/filecoin-project/filecoin-pin/commit/2321499b6f3527ad7626c37806bcc7f9bed74da0))
+
+
+### Chores
+
+* **deps:** bump UnixFS and libp2p stack ([#824](https://github.com/filecoin-project/filecoin-pin/issues/824)) ([0552b43](https://github.com/filecoin-project/filecoin-pin/commit/0552b432349f15e6c40f22bf76971faaa7243a30))
+* **deps:** upgrade @sentry/node to 11 ([#786](https://github.com/filecoin-project/filecoin-pin/issues/786)) ([4d9cd81](https://github.com/filecoin-project/filecoin-pin/commit/4d9cd81fc6b5783315b83a0fcb5b6ae13ee78cc9))
+
 ## [2.4.0](https://github.com/filecoin-project/filecoin-pin/compare/v2.3.0...v2.4.0) (2026-11-11)
 
 
