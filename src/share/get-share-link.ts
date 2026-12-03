@@ -183,11 +183,15 @@ export const shareReminder = (mode: ShareMode): string =>
 export const NO_IPFS_SHARE =
   'Content added with --no-ipfs cannot be shared: a Share link fetches it by its IPFS root CID'
 
-/** A `--private` upload: its pieces are not served on the open path a Share link reads (private share links: #821). */
 /** The link and its secret as plain lines, after the summary, so they copy cleanly. */
-export function printShare(share: CreatedShare): void {
+export function printShare(share: CreatedShare, isPrivate: boolean): void {
   console.log(`Share link:\n${share.link}`)
   if (share.accessKey != null) console.log(`\nAccess key:\n${share.accessKey}`)
+  // The web viewer does not open private links yet.
+  if (isPrivate) {
+    const accessKey = share.accessKey == null ? '' : ' --access-key <access-key>'
+    console.log(`\nThe recipient opens it with: filecoin-pin get --share <link>${accessKey}`)
+  }
 }
 
 export async function runGetShareLink(cidArg: string, options: GetShareLinkOptions): Promise<void> {
@@ -230,7 +234,7 @@ export async function runGetShareLink(cidArg: string, options: GetShareLinkOptio
     spinner.stop(`${pc.green('✓')} Share link created`)
 
     outro(shareReminder(mode))
-    printShare(share)
+    printShare(share, found.target != null)
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     spinner.stop(`${pc.red('✗')} ${message}`)

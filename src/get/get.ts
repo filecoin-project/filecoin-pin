@@ -188,8 +188,8 @@ export async function runGet(
       result = await fetchFrom(sources, shared)
       spinner.stop()
     } else if (privateAccess != null && address != null) {
-      // A private upload is not indexed anywhere: only its own gated data sets serve it, at
-      // /download/<root> (or /download/<piece> with --piece), each request signed over that CID.
+      // A private upload is not served on the public /ipfs path: only its own gated data sets serve
+      // it, at /download/<root> (or /download/<piece> with --piece), each request signed over that CID.
       spinner.start('Looking among your private uploads...')
       try {
         result = await fetchFrom(

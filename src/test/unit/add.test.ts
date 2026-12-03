@@ -121,6 +121,12 @@ vi.mock('../../core/synapse/index.js', () => ({
         upload: vi.fn(),
         findDataSets: mockFindDataSets,
       },
+      providers: {
+        getProvider: vi.fn(async ({ providerId }: { providerId: bigint }) => ({
+          id: providerId,
+          pdp: { serviceURL: `https://sp${providerId}.test` },
+        })),
+      },
     }
   }),
 }))
@@ -1035,17 +1041,17 @@ describe('Add Command', () => {
         expect(targetOptions?.requiredMetadata).toMatchObject({ 'foc/enc': '1', read: 'restricted' })
       })
 
-      it.each([[{ dataSetMetadata: { read: 'restricted' } }, /--data-set-metadata cannot set read/]])(
-        'refuses %o before signing or uploading',
-        async (flags, message) => {
-          const signTypedData = vi.spyOn(OWNER, 'signTypedData')
-          const { performUpload, resolveUploadTargets } = await import('../../common/upload-flow.js')
-          await expect(runAdd({ ...auth, filePath: testFile, private: true, ...flags })).rejects.toThrow(message)
-          expect(signTypedData).not.toHaveBeenCalled()
-          expect(resolveUploadTargets).not.toHaveBeenCalled()
-          expect(performUpload).not.toHaveBeenCalled()
-        }
-      )
+      it.each([
+        [{ dataSetMetadata: { read: 'restricted' } }, /--data-set-metadata cannot set read/],
+        [{ egressProvider: 'beam' as const }, /--private can't be used with --egress-provider beam/],
+      ])('refuses %o before signing or uploading', async (flags, message) => {
+        const signTypedData = vi.spyOn(OWNER, 'signTypedData')
+        const { performUpload, resolveUploadTargets } = await import('../../common/upload-flow.js')
+        await expect(runAdd({ ...auth, filePath: testFile, private: true, ...flags })).rejects.toThrow(message)
+        expect(signTypedData).not.toHaveBeenCalled()
+        expect(resolveUploadTargets).not.toHaveBeenCalled()
+        expect(performUpload).not.toHaveBeenCalled()
+      })
 
       it('with --get-share-link, prints a link that carries the right to fetch it, and its providers', async () => {
         const PIECE = 'bafkzcibcgmcfzo4vnay2rysh5udpp4ut7lprug3enpwikqvmnjgnekjjcnrwsjy'
@@ -1059,7 +1065,8 @@ describe('Add Command', () => {
               dataSetId: 123n,
               pieceId: 789n,
               role: 'primary',
-              retrievalUrl: `https://sp1.test/piece/${PIECE}`,
+              // The Synapse 3.1 shape: the provider's service URL is not parsed from it.
+              retrievalUrl: `https://sp1.test/public/${PIECE}`,
               isNewDataSet: false,
             },
           ],
@@ -1077,6 +1084,7 @@ describe('Add Command', () => {
         const link = printed.mock.calls.map(([text]) => String(text)).find((text) => text.includes('#v1/'))
         const share = parseShareLink(link?.split('\n').at(-1) ?? '')
         expect(share.providers).toEqual(['https://sp1.test'])
+        expect(printed.mock.calls.flat().join('\n')).toContain('opens it with: filecoin-pin get --share <link>')
         // A Delivery (a CBOR array), whose final claim names the piece and is borne by the link's key.
         const { chain } = decodeDelivery(share.payload)
         const final = chain.links.at(-1)

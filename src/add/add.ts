@@ -107,10 +107,10 @@ function describeSkipped(walk: { skippedSymlinks: string[]; skippedSpecial: stri
   return parts.length > 0 ? ` (${parts.join(', ')} skipped)` : ''
 }
 
-/** A provider's service URL from a copy's `<service>/piece/<cid>` retrieval URL. */
-function serviceUrlOf(retrievalUrl: string | undefined): string | undefined {
-  const service = retrievalUrl?.replace(/\/piece\/[^/]+$/, '')
-  return service === retrievalUrl ? undefined : service
+/** The PDP service URLs of the providers that took a copy. */
+async function copyServiceUrls(synapse: Synapse, copies: readonly { providerId: bigint }[]): Promise<string[]> {
+  const providers = await Promise.all(copies.map(({ providerId }) => synapse.providers.getProvider({ providerId })))
+  return providers.flatMap((provider) => provider?.pdp?.serviceURL ?? [])
 }
 
 /**
@@ -235,6 +235,9 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
     }
     // A private upload's link fetches it by its piece, not over IPFS.
     if (shareMode != null && !ipfsIndexing && options.private !== true) throw new Error(NO_IPFS_SHARE)
+    if (options.private === true && withCDN) {
+      throw new Error("--private can't be used with --egress-provider beam: FilBeam serves pieces publicly")
+    }
     assertNoReadMetadata(dataSetMetadata)
 
     // Validate path exists and is readable
@@ -521,7 +524,7 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
           ...(options.private === true && {
             private: {
               cid: rootCid.toString(),
-              providers: uploadResult.copies.flatMap((copy) => serviceUrlOf(copy.retrievalUrl) ?? []),
+              providers: await copyServiceUrls(synapse, uploadResult.copies),
               chainId: synapse.chain.id,
             },
           }),
@@ -542,7 +545,7 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
         ? {
             ...result,
             filePath: `${pieceMetadata?.[PIECE_METADATA_NAME_KEY] ?? ENCRYPTED_FILE_NAME} (the real name stays inside the ciphertext)`,
-            // A private piece is not served on /piece/: printing that URL would only lead to a 404.
+            // A private piece is not served on /public/: printing that URL would only lead to a 404.
             ...(options.private === true && { copies: result.copies.map((copy) => ({ ...copy, retrievalUrl: '' })) }),
           }
         : result,
@@ -561,7 +564,7 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
         )
       )
       if (options.private === true) {
-        // Not indexed anywhere: get finds it by its root among the owner's private data sets.
+        // Not served on the public /ipfs path: get fetches it from /download on the owner's private data sets.
         log.line(`  Read it back: filecoin-pin get ${result.rootCid}`)
       }
       log.flush()
@@ -586,7 +589,7 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
     } else {
       outro('Add completed successfully')
     }
-    if (share != null) printShare(share)
+    if (share != null) printShare(share, options.private === true)
 
     return result
   } catch (error) {
