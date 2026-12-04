@@ -1059,7 +1059,8 @@ describe('Add Command', () => {
               dataSetId: 123n,
               pieceId: 789n,
               role: 'primary',
-              retrievalUrl: `https://sp1.test/piece/${PIECE}`,
+              // A private copy's URL, as the SDK returns it for a read=restricted data set.
+              retrievalUrl: `https://sp1.test/download/${PIECE}`,
               isNewDataSet: false,
             },
           ],
@@ -1084,6 +1085,23 @@ describe('Add Command', () => {
         // Located at the root, like every link: the piece CID appears only with --piece.
         expect(CID.decode(final?.pieceCid ?? new Uint8Array()).toString()).toBe(share.rootCid.toString())
         expect(final?.bearer).toBe(privateKeyToAccount(share.accessKey ?? '0x').address)
+      })
+
+      it('signs a grant per piece so secondary copies can pull it from /download', async () => {
+        await runAdd({ ...auth, filePath: testFile, private: true })
+
+        const { performUpload } = await import('../../common/upload-flow.js')
+        const getGrant = vi.mocked(performUpload).mock.calls[0]?.[3]?.getGrant
+        expect(getGrant).toBeTypeOf('function')
+        const piece = CID.parse('bafkzcibcgmcfzo4vnay2rysh5udpp4ut7lprug3enpwikqvmnjgnekjjcnrwsjy')
+        expect(await getGrant?.(piece as never)).toMatch(/^FOC-Grant [A-Za-z0-9_-]+$/)
+      })
+
+      it('passes no getGrant for an encrypted upload that is not private', async () => {
+        await runAdd({ ...auth, filePath: testFile, encrypt: true })
+
+        const { performUpload } = await import('../../common/upload-flow.js')
+        expect(vi.mocked(performUpload).mock.calls[0]?.[3]).not.toHaveProperty('getGrant')
       })
 
       it('refuses read in --data-set-metadata on a plain upload too', async () => {
@@ -1153,6 +1171,15 @@ describe('Add Command', () => {
           read: 'restricted',
           withIPFSIndexing: '',
         })
+      })
+
+      it('with --private, signs pull grants with the Grant it writes under', async () => {
+        await runAdd({ ...session, filePath: testFile, private: true })
+
+        const { performUpload } = await import('../../common/upload-flow.js')
+        const getGrant = vi.mocked(performUpload).mock.calls[0]?.[3]?.getGrant
+        const piece = CID.parse('bafkzcibcgmcfzo4vnay2rysh5udpp4ut7lprug3enpwikqvmnjgnekjjcnrwsjy')
+        expect(await getGrant?.(piece as never)).toMatch(/^FOC-Grant [A-Za-z0-9_-]+$/)
       })
 
       it("reuses only the Grant's group key, and only when its data sets agree with the Grant", async () => {

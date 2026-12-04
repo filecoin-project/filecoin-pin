@@ -429,7 +429,8 @@ async function writeWith(
   // writeTarget walks a copy when the group is below the Grant's: the caller zeroes target.key once used.
   const target = writeTarget(opened.grant, opened.key, group)
   if (target.key === opened.key) target.key = opened.key.slice()
-  return { target, dataSetMetadata: encryptedDataSetMetadata(opened, opened.commitment) }
+  // The Grant reaches the group written to, so it also signs the grants that let other providers copy the piece.
+  return { target, dataSetMetadata: encryptedDataSetMetadata(opened, opened.commitment), readClaim: opened.chain }
 }
 
 /**

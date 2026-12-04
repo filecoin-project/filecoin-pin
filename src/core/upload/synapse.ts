@@ -6,7 +6,15 @@
  * provider selection and multi-copy orchestration.
  */
 import { createPieceUrlPDP } from '@filoz/synapse-core/utils'
-import type { CopyResult, FailedAttempt, PieceCID, PullStatus, Synapse, UploadResult } from '@filoz/synapse-sdk'
+import type {
+  CopyResult,
+  FailedAttempt,
+  GetGrant,
+  PieceCID,
+  PullStatus,
+  Synapse,
+  UploadResult,
+} from '@filoz/synapse-sdk'
 import { METADATA_KEYS, type PDPProvider } from '@filoz/synapse-sdk'
 import type { StorageContext, StorageManagerUploadOptions } from '@filoz/synapse-sdk/storage'
 import type { CID } from 'multiformats/cid'
@@ -109,6 +117,12 @@ export interface SynapseUploadOptions {
    * content out of IPNI.
    */
   ipfsIndexing?: boolean
+
+  /**
+   * Signs a grant for a piece, so secondary providers can copy a private (`read: restricted`) piece from
+   * the primary's `/download`. Required for a private upload with more than one copy.
+   */
+  getGrant?: GetGrant
 }
 
 export interface SynapseUploadResult {
@@ -358,6 +372,9 @@ export async function uploadToSynapse(
   }
   if (options.signal != null) {
     uploadOptions.signal = options.signal
+  }
+  if (options.getGrant != null) {
+    uploadOptions.getGrant = options.getGrant
   }
 
   const synapseResult: UploadResult = await synapse.storage.upload(carData, uploadOptions)
