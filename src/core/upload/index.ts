@@ -1,4 +1,4 @@
-import type { FilecoinChain, PDPProvider, PieceCID, Synapse } from '@filoz/synapse-sdk'
+import type { FilecoinChain, GetGrant, PDPProvider, PieceCID, Synapse } from '@filoz/synapse-sdk'
 import { calibration, mainnet } from '@filoz/synapse-sdk'
 import type { StorageContext } from '@filoz/synapse-sdk/storage'
 import type { CID } from 'multiformats/cid'
@@ -303,6 +303,12 @@ export interface UploadExecutionOptions {
 
   /** Inject `withIPFSIndexing` into new or matched data sets (default true). See {@link uploadToSynapse}. */
   ipfsIndexing?: boolean
+
+  /**
+   * Signs a grant for a piece, so secondary providers can copy a private (`read: restricted`) piece from
+   * the primary's `/download`. Required for a private upload with more than one copy.
+   */
+  getGrant?: GetGrant
 }
 
 export interface UploadExecutionResult extends SynapseUploadResult {
@@ -451,6 +457,9 @@ export async function executeUpload(
   }
   if (options.ipfsIndexing != null) {
     uploadOptions.ipfsIndexing = options.ipfsIndexing
+  }
+  if (options.getGrant != null) {
+    uploadOptions.getGrant = options.getGrant
   }
 
   const uploadResult = await uploadToSynapse(synapse, carData, rootCid, logger, uploadOptions)
