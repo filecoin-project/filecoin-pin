@@ -7,6 +7,13 @@ describe('readTelemetryConfigFromEnv', () => {
     expect(readTelemetryConfigFromEnv({})).toEqual({ disabled: false })
   })
 
+  it('passes the client through to telemetry configuration', () => {
+    expect(readTelemetryConfigFromEnv({ FILECOIN_PIN_CLIENT: 'session-share-skill' })).toEqual({
+      disabled: false,
+      client: 'session-share-skill',
+    })
+  })
+
   it('disables telemetry when FILECOIN_PIN_TELEMETRY_DISABLED=true', () => {
     expect(readTelemetryConfigFromEnv({ FILECOIN_PIN_TELEMETRY_DISABLED: 'true' })).toEqual({ disabled: true })
   })
