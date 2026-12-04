@@ -1059,7 +1059,8 @@ describe('Add Command', () => {
               dataSetId: 123n,
               pieceId: 789n,
               role: 'primary',
-              retrievalUrl: `https://sp1.test/piece/${PIECE}`,
+              // A private copy's URL, as the SDK returns it for a read=restricted data set.
+              retrievalUrl: `https://sp1.test/download/${PIECE}`,
               isNewDataSet: false,
             },
           ],

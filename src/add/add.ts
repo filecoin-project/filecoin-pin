@@ -107,9 +107,9 @@ function describeSkipped(walk: { skippedSymlinks: string[]; skippedSpecial: stri
   return parts.length > 0 ? ` (${parts.join(', ')} skipped)` : ''
 }
 
-/** A provider's service URL from a copy's `<service>/piece/<cid>` retrieval URL. */
+/** A provider's service URL from a copy's `<service>/<path>/<cid>` retrieval URL (`/download/` for a private copy). */
 function serviceUrlOf(retrievalUrl: string | undefined): string | undefined {
-  const service = retrievalUrl?.replace(/\/piece\/[^/]+$/, '')
+  const service = retrievalUrl?.replace(/\/(?:piece|public|download)\/[^/]+$/, '')
   return service === retrievalUrl ? undefined : service
 }
 
