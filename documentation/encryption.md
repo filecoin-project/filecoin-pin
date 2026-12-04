@@ -33,25 +33,14 @@ What it does not give you:
 
 ## Terms
 
-Filecoin Pin builds on two libraries from [synapse-sdk](https://github.com/FilOzone/synapse-sdk): [Keysmith](https://github.com/FilOzone/synapse-sdk/tree/master/packages/keysmith), which derives and shares keys, and the [Filecoin Encryption Envelope](https://github.com/FilOzone/synapse-sdk/tree/master/packages/filecoin-encryption-envelope) (FEE), which encrypts the bytes. Filecoin Pin 3.0 writes and reads Keysmith format 2 and uses its terms, except where the table says otherwise.
+Filecoin Pin builds on two libraries from [synapse-sdk](https://github.com/FilOzone/synapse-sdk): [Keysmith](https://github.com/FilOzone/synapse-sdk/tree/master/packages/keysmith), which derives and shares keys, and the [Filecoin Encryption Envelope](https://github.com/FilOzone/synapse-sdk/tree/master/packages/filecoin-encryption-envelope) (FEE), which encrypts the bytes. From 3.0, Filecoin Pin reads and writes Keysmith format 2 and uses its terms ([Group Key](glossary.md#group-key), [Group](glossary.md#group), [Claim Chain](glossary.md#claim-chain), [Delivery](glossary.md#delivery), [Owner](glossary.md#owner)), except for:
 
-| Filecoin Pin | Keysmith | What it is |
-| --- | --- | --- |
-| [Group Key](glossary.md#group-key) | group key | The root key an Owner's uploads under it are encrypted from. Named by a public 16-byte id (`foc/gkid`). |
-| [Group](glossary.md#group) | group | A named path in a group key (`team/design`), with its own derived key, so access can cover some uploads only. |
-| [Grant](glossary.md#grant) | delivery (claim chain + grant) | A group key, or a group's key, wrapped to one session key, plus an Owner-signed claim. Text form `fgr1_…`. |
-| [Claim Chain](glossary.md#claim-chain) | claim chain | Signed statements of who may read which key, rooted in the Owner's signature. |
-| [Delivery](glossary.md#delivery) | delivery | One blob holding a claim chain and the wrapped key it vouches for. A Grant is a delivery in text form. |
-| [Owner](glossary.md#owner) | owner | The wallet that pays for storage and derives the group key. |
-| [Session Key](glossary.md#session-key) | bearer | A key the Owner authorizes for this machine, without sharing the wallet key. |
-| [Envelope](glossary.md#envelope) | (FEE) | The encrypted file that is uploaded, named `encrypted.fee`. |
-| [Private Data Set](glossary.md#private-data-set) | | A data set created with `read: restricted`, which providers serve only on the authenticated path. |
-| [Encrypted Root CID](glossary.md#encrypted-root-cid) | | The IPFS Root CID of the envelope: what `add --encrypt` prints and `get` takes. |
-| [Plaintext Root CID](glossary.md#plaintext-root-cid) | | The IPFS Root CID of the original content. It exists only inside the ciphertext and is never printed. |
-| [Share Link](glossary.md#share-link) | | A link that opens one upload, made by `get-share-link`. It carries that upload's key, wrapped to a throwaway key pair. |
-| [Access Key](glossary.md#access-key) | (recipient private key) | The private half of a share link's throwaway key pair, text form `fak1_…`. An open link carries it; a restricted link needs it sent separately. |
+- **[Grant](glossary.md#grant)**: what Keysmith calls a delivery, in text form (`fgr1_…`): a claim chain plus the wrapped key. Keysmith's "grant" is only the wrapped key inside it.
+- **[Session Key](glossary.md#session-key)**: the bearer of its Grant's claim. The owner wallet, or a Share Link's key, can be a bearer too.
+- **[Access Key](glossary.md#access-key)**: the private key of a Share Link's throwaway key pair (`fak1_…`), which the share is wrapped to. An open link carries it; a restricted link needs it sent separately.
+- **[Envelope](glossary.md#envelope)**: the FEE envelope that is uploaded, named `encrypted.fee`.
 
-Keysmith shares a key by wrapping it to the recipient's public key, so only the recipient's private key opens it. A Grant works this way: it is wrapped to the session key. The Access Key is Filecoin Pin's name for a private key the sender generates for a recipient who has no key pair of their own; the share is wrapped to its public key, and the private key is handed over separately.
+Filecoin Pin also uses [Private Data Set](glossary.md#private-data-set), [Encrypted Root CID](glossary.md#encrypted-root-cid), [Plaintext Root CID](glossary.md#plaintext-root-cid) and [Share Link](glossary.md#share-link), which have no Keysmith equivalent.
 
 ## Two modes: encrypted and private
 
@@ -159,7 +148,7 @@ The [README](../README.md#encrypted-uploads) lists every flag. In terms of the m
 
 ## Reading private uploads
 
-Providers serve a private upload only at `/download/<cid>` on its own private data set, to a request that carries a claim reaching the upload's group key or group and a fresh request signed by that claim's bearer. `get` does this for you:
+Providers serve a private upload only at `/download/<cid>` on its own private data set, to a request that carries a [Claim Chain](glossary.md#claim-chain) from the Owner reaching the upload (its group key, a group above it, or the upload itself for a private [Share Link](glossary.md#share-link)) and a fresh request, signed by the chain's last bearer over the CID in the URL. See [Access control](https://docs.filecoin.cloud/developer-guides/encryption/access-control/) for what providers check. `get` does this for you:
 
 ```
 filecoin-pin get <root-cid> [dir]
@@ -249,7 +238,7 @@ input file or folder
      { "foc/v": 2, "foc/own": "<owner, lowercase>", "foc/gkid": "<group key id>", "foc/group": "<group path>", "foc/salt": "<16 random bytes, hex>" }
      ```
    Each upload gets a fresh salt, and so its own key, derived from the group key (or its group's key) and the salt.
-3. **Outer CAR.** The envelope, named `encrypted.fee`, is packed like any single-file `add` and uploaded. Its root is the [Encrypted Root CID](glossary.md#encrypted-root-cid). Leaves come first, in file order, and the root last, so the envelope header is in the piece's first block.
+3. **Outer CAR.** Filecoin Pin imports the envelope as one UnixFS file, with the same profile and no wrapping directory (`encrypted.fee` is only the piece's `name` metadata). Its root is the [Encrypted Root CID](glossary.md#encrypted-root-cid). Filecoin Pin writes the blocks leaves first, in file order, with the root block last, so the envelope header is in the piece's first block. The CAR format doesn't fix the block order, and other tools may write it differently: the root CID stays the same, but the [Piece CID](glossary.md#piece-cid) changes, since it covers the CAR's exact bytes. Filecoin Pin's readers check a piece by walking from its root, so they accept any order.
 
 ### Data set metadata
 
@@ -272,16 +261,30 @@ Encrypted uploads go to their own [Data Sets](glossary.md#data-set) (see [Three 
 
 A Grant's claim names what it covers: `groupKey` for the whole group key, or `group:<path>` for a group and every group beneath it. A private upload's Share Link carries a claim for `piece:<salt>`, that one upload. A Grant travels as `fgr1_` followed by the base64url Keysmith [Delivery](glossary.md#delivery).
 
+### Share Link
+
+```
+<viewer>#v1/<encrypted root CID>&d=<payload>[&s=<providers>][&k=fak1_<key>]
+```
+
+Everything is in the URL fragment, so nothing reaches a server. Every value is base64url without padding, except `s`. Each link has its own key pair, T.
+
+- `d`: for a public encrypted upload, a Keysmith piece grant (a CBOR map): the upload's key wrapped to T. For a private upload, a Keysmith [Delivery](glossary.md#delivery) (a CBOR array): a claim chain ending in a `piece:<salt>` claim whose bearer is T, with the CID to fetch as its locator (the root CID, or the piece CID when the sharer passed `--piece`), and the piece's key wrapped to T.
+- `s` (private uploads only): the providers that hold the piece, as comma-separated, URI-encoded `https` origins, at most 8.
+- `k`: T's private key as an [Access Key](glossary.md#access-key); left out of a restricted link, whose Access Key is sent separately.
+
+A reader of a private link signs a fresh read request with T for each fetch and presents it at `<provider>/download/<locator>`.
+
 ## Upgrading from 2.x
 
-Filecoin Pin 3.0 reads and writes Keysmith format 2 only. Uploads, Grants and Share Links made with 2.3 or 2.4 use format 1 (`foc/v: 1`, `foc/ks`, `v1.` commitments, and Keysmith's old "keyspace" and "scope" for group key and group), and 3.0 refuses them with a message that says so.
+From 3.0, Filecoin Pin reads and writes Keysmith format 2 only. Uploads, Grants and Share Links made with 2.3 or 2.4 use format 1 (`foc/v: 1`, `foc/ks`, `v1.` commitments, and Keysmith's old "keyspace" and "scope" for group key and group), and 3.0 refuses them with a message that says so.
 
-- **To keep using old encrypted content**, read it with 2.4 and add it again with 3.0:
+- **To keep using old encrypted content**, read it with 2.4 and add it again with 3.0 or later:
   ```bash
   npx filecoin-pin@2.4 get <cid> ./restored
   filecoin-pin add ./restored/<name> --encrypt      # or --private
   ```
-  3.0 never reuses 2.x encrypted data sets, so it creates new ones. Root CIDs and Share Links change: send new links to whoever had the old ones.
+  From 3.0, Filecoin Pin never reuses 2.x encrypted data sets, so it creates new ones. Root CIDs and Share Links change: send new links to whoever had the old ones.
 - **Old data sets keep costing storage** until you terminate them (`filecoin-pin data-set terminate <id>`), once you no longer need the old copies.
 - **Run `filecoin-pin login` again** for a format 2 Grant. Grants saved by 2.x don't open, so a session key with only an old Grant can't encrypt or decrypt.
 - **Filecoin Pin Drive reads both formats**; the CLI reads format 2 only.
@@ -291,5 +294,6 @@ Filecoin Pin 3.0 reads and writes Keysmith format 2 only. Uploads, Grants and Sh
 - [README: Encrypted Uploads](../README.md#encrypted-uploads), [Share Links](../README.md#share-links), [Get](../README.md#get), [Login](../README.md#login), [Group key Grants](../README.md#group-key-grants), [Session-Key Permissions](../README.md#session-key-permissions), [Environment Variables](../README.md#environment-variables)
 - [Glossary](glossary.md)
 - [Retrieving Your Data](retrieval.md)
+- Synapse SDK guides: [Encrypt a file](https://docs.filecoin.cloud/developer-guides/encryption/encrypt-a-file/), [Access control](https://docs.filecoin.cloud/developer-guides/encryption/access-control/), [Share encrypted data](https://docs.filecoin.cloud/developer-guides/encryption/share-encrypted-data/), [Keysmith encryption keys](https://docs.filecoin.cloud/developer-guides/encryption/keysmith-encryption-keys/)
 - [Keysmith README](https://github.com/FilOzone/synapse-sdk/tree/master/packages/keysmith)
 - [Filecoin Encryption Envelope](https://github.com/FilOzone/synapse-sdk/tree/master/packages/filecoin-encryption-envelope) and its draft FRC ([filecoin-project/FIPs#1294](https://github.com/filecoin-project/FIPs/pull/1294))
