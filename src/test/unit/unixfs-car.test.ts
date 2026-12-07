@@ -503,18 +503,22 @@ describe('filecoin-pin/core/unixfs entry', () => {
 })
 
 describe('createCarFromStream', () => {
-  it('rejects with the disk error when the CAR file cannot be written', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'fp-car-ro-'))
-    await chmod(dir, 0o500)
-    try {
-      await expect(
-        createCarFromStream(new Response(randomBytes(3 * 2 ** 20)).body as ReadableStream<Uint8Array>, 'x', {
-          tempDir: dir,
-        })
-      ).rejects.toThrow(/EACCES/)
-    } finally {
-      await chmod(dir, 0o700)
-      await rm(dir, { recursive: true, force: true })
+  // chmod does not make a directory read-only on Windows.
+  it.skipIf(process.platform === 'win32')(
+    'rejects with the disk error when the CAR file cannot be written',
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'fp-car-ro-'))
+      await chmod(dir, 0o500)
+      try {
+        await expect(
+          createCarFromStream(new Response(randomBytes(3 * 2 ** 20)).body as ReadableStream<Uint8Array>, 'x', {
+            tempDir: dir,
+          })
+        ).rejects.toThrow(/EACCES/)
+      } finally {
+        await chmod(dir, 0o700)
+        await rm(dir, { recursive: true, force: true })
+      }
     }
-  })
+  )
 })
