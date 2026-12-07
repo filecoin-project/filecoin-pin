@@ -5,7 +5,8 @@
  */
 
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
-import { createReadStream } from 'node:fs'
+import { once } from 'node:events'
+import { createReadStream, type ReadStream } from 'node:fs'
 import { open, rm, unlink } from 'node:fs/promises'
 import { get as httpGet } from 'node:http'
 import { get as httpsGet } from 'node:https'
@@ -100,11 +101,20 @@ export const carBytesBound = (size: number): number => size + 128 * (Math.ceil(s
 
 const noopSink = { write: async () => undefined, end: async () => undefined }
 
+/** Registers cleanup that runs, awaited, before the stager removes its files. */
+type Defer = (cleanup: () => Promise<unknown>) => void
+
+async function closeStream(stream: ReadStream): Promise<void> {
+  stream.destroy()
+  if (!stream.closed) await once(stream, 'close')
+}
+
 /** The object's bytes at the listed generation, with fetch and read failures categorized like gateway ones. */
 async function readObject(
   url: string,
   fetchFn: GcsFetch,
   generation: string,
+  defer: Defer,
   onChunk?: (bytes: number) => void
 ): Promise<ReadableStream<Uint8Array>> {
   const parsed = parseGcsUrl(url)
@@ -122,6 +132,7 @@ async function readObject(
     throw new StagingError(`${url}: HTTP ${res.status}`, categoryForStatus(res.status))
   }
   const reader = res.body.getReader()
+  defer(() => reader.cancel())
   // Wrap network errors here, where they are told apart from local disk errors in the import.
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -146,7 +157,9 @@ async function encryptedObject(
   generation: string,
   key: PieceKey,
   spool: string,
-  count: (delta: number) => void
+  count: (delta: number) => void,
+  defer: Defer,
+  signal: AbortSignal
 ): Promise<ReadableStream<Uint8Array>> {
   // Unauthenticated, but emit re-hashes every leaf it reads against its CID, so the emitted bytes match the plan.
   const spoolKey = randomBytes(32)
@@ -156,7 +169,7 @@ async function encryptedObject(
   const plan = await planStreamPayload(
     posix.basename(parseGcsUrl(url)?.prefix ?? ''),
     (async function* () {
-      for await (const chunk of await readObject(url, fetchFn, generation)) {
+      for await (const chunk of await readObject(url, fetchFn, generation, defer)) {
         const sealed = cipher.update(chunk)
         count(sealed.length)
         await file.write(sealed)
@@ -165,9 +178,13 @@ async function encryptedObject(
     })()
   ).finally(() => file.close())
   async function* spooled(): AsyncGenerator<Uint8Array> {
+    // A failed import may pull after its cleanup ran; nothing may open the spool then.
+    signal.throwIfAborted()
     const decipher = createDecipheriv('aes-256-ctr', spoolKey, iv)
     spoolKey.fill(0)
-    for await (const chunk of createReadStream(spool)) yield decipher.update(chunk)
+    const file = createReadStream(spool)
+    defer(() => closeStream(file))
+    for await (const chunk of file) yield decipher.update(chunk)
   }
   async function* emitted(): AsyncGenerator<Uint8Array> {
     try {
@@ -221,14 +238,24 @@ export async function stageGcsObject(
   })
   let carPath: string | undefined
   const spool = join(memberDir, `${randomUUID()}.spool`)
+  const cleanups: Array<() => Promise<unknown>> = []
+  const defer: Defer = (fn) => cleanups.push(fn)
+  const stop = new AbortController()
+  const cleanup = () => {
+    stop.abort()
+    return Promise.all(cleanups.splice(0).map((fn) => fn().catch(() => undefined)))
+  }
   try {
     const input =
       key == null
-        ? await readObject(url, fetchFn, generation, count)
-        : (await encryptedObject(url, fetchFn, generation, key, spool, countSpool)).pipeThrough(counter)
+        ? await readObject(url, fetchFn, generation, defer, count)
+        : (await encryptedObject(url, fetchFn, generation, key, spool, countSpool, defer, stop.signal)).pipeThrough(
+            counter
+          )
     const name = key == null ? (parseGcsUrl(url)?.prefix ?? '') : ENCRYPTED_FILE_NAME
     const car = await createCarFromStream(input, name, { tempDir: memberDir })
     carPath = car.carPath
+    await cleanup()
     await rm(spool, { force: true })
     countSpool(-spooled)
     const verified = await verifyCarStream(
@@ -248,6 +275,7 @@ export async function stageGcsObject(
     }
   } catch (err) {
     if (carPath != null) await unlink(carPath).catch(() => undefined)
+    await cleanup()
     await rm(spool, { force: true }).catch(() => undefined)
     if (counted !== 0) opts.onBytes?.(-counted)
     if (spooled !== 0) (opts.onTempBytes ?? opts.onBytes)?.(-spooled)
