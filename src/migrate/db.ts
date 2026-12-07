@@ -216,6 +216,8 @@ export class MigrationDB {
         PRIMARY KEY (scope, url)
       );
       CREATE INDEX IF NOT EXISTS idx_sources_cid ON sources (scope, cid);
+      CREATE INDEX IF NOT EXISTS idx_pieces_unpacked ON pieces (scope, raw_size)
+        WHERE status='done' AND member_car_path IS NOT NULL;
       CREATE TABLE IF NOT EXISTS provider_windows (
         scope             TEXT NOT NULL,
         provider_id       TEXT NOT NULL,
@@ -655,12 +657,12 @@ export class MigrationDB {
   freeMemberBytes(): number {
     const row = this.#db
       .prepare(
-        `SELECT COALESCE(SUM(p.raw_size), 0) AS n
-         FROM pieces p
-         WHERE p.scope = ? AND p.status='done'
-           AND p.cid NOT IN (SELECT member_cid FROM sub_piece_members WHERE scope = ?)`
+        // Packing clears member_car_path, so the partial index holds only unpacked members.
+        `SELECT COALESCE(SUM(raw_size), 0) AS n
+         FROM pieces
+         WHERE scope = ? AND status='done' AND member_car_path IS NOT NULL`
       )
-      .get(this.scope, this.scope) as { n: number }
+      .get(this.scope) as { n: number }
     return Number(row.n)
   }
 
