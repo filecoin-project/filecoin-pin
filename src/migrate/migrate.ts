@@ -174,17 +174,17 @@ export async function migrateGroupKey(
   throw new Error(OWNER_WALLET_REQUIRED)
 }
 
-/** `add --encrypt`'s check: explicit data sets must be IPFS-indexed and in this group key. */
-export async function assertEncryptedDataSets(
+/** `add`'s check: explicit data sets must be IPFS-indexed, and in this group key or, without one, plain. */
+export async function assertMigrateDataSets(
   synapse: Synapse,
   dataSetIds: bigint[],
-  groupKey: OwnerGroupKey,
+  groupKey: OwnerGroupKey | undefined,
   logger: Logger
 ): Promise<void> {
   await assertExplicitDataSets(
     synapse,
     dataSetIds,
-    { ...groupKey.dataSetMetadata, ...IPFS_INDEXED_METADATA },
+    { ...groupKey?.dataSetMetadata, ...IPFS_INDEXED_METADATA },
     [],
     logger
   )
@@ -311,9 +311,9 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
       spinner.start('Deriving the encryption key...')
       groupKey = await migrateGroupKey(synapse, config, sourceArg, logger)
       spinner.stop(`${pc.green('✓')} Encryption key derived`)
-      if (contextSelection.dataSetIds != null) {
-        await assertEncryptedDataSets(synapse, contextSelection.dataSetIds, groupKey, logger)
-      }
+    }
+    if (contextSelection.dataSetIds != null) {
+      await assertMigrateDataSets(synapse, contextSelection.dataSetIds, groupKey, logger)
     }
     const dataSetMetadata = { ...MIGRATE_DATA_SET_METADATA, ...groupKey?.dataSetMetadata }
 

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { OWNER_WALLET_REQUIRED, ownerGroupKey } from '../../common/group-key.js'
 import type { DataSetSummary } from '../../core/data-set/index.js'
 import type { SynapseSetupConfig } from '../../core/synapse/index.js'
-import { assertEncryptedDataSets, migrateGroupKey, sourceGroupKeyId } from '../../migrate/migrate.js'
+import { assertMigrateDataSets, migrateGroupKey, sourceGroupKeyId } from '../../migrate/migrate.js'
 import { GROUP_KEY, groupKeyCommitment, makeGrant, OWNER, SESSION_KEY } from '../fixtures/group-key-grants.js'
 
 const { mockListDataSets } = vi.hoisted(() => ({ mockListDataSets: vi.fn() }))
@@ -159,7 +159,7 @@ describe('migrateGroupKey', () => {
   })
 })
 
-describe('assertEncryptedDataSets', () => {
+describe('assertMigrateDataSets', () => {
   it('takes an explicit data set only in this group key, as add --encrypt does', async () => {
     const groupKey = await ownerGroupKey(asOwner, OWNER)
     const logger = pino({ level: 'silent' })
@@ -169,10 +169,26 @@ describe('assertEncryptedDataSets', () => {
       { dataSetId: 2n, isLive: true, metadata: { ...encrypted, 'foc/gkid': `0x${'ff'.repeat(16)}` } },
       { dataSetId: 3n, isLive: true, metadata: encrypted },
     ])
-    await expect(assertEncryptedDataSets(asOwner, [1n], groupKey, logger)).rejects.toThrow(
+    await expect(assertMigrateDataSets(asOwner, [1n], groupKey, logger)).rejects.toThrow(
       'Data set 1 is public, this upload is public encrypted'
     )
-    await expect(assertEncryptedDataSets(asOwner, [2n], groupKey, logger)).rejects.toThrow(/Data set 2 .*foc\/gkid/)
-    await expect(assertEncryptedDataSets(asOwner, [3n], groupKey, logger)).resolves.toBeUndefined()
+    await expect(assertMigrateDataSets(asOwner, [2n], groupKey, logger)).rejects.toThrow(/Data set 2 .*foc\/gkid/)
+    await expect(assertMigrateDataSets(asOwner, [3n], groupKey, logger)).resolves.toBeUndefined()
+  })
+
+  it('keeps a plain migrate out of an encrypted data set, as add does', async () => {
+    const logger = pino({ level: 'silent' })
+    mockListDataSets.mockResolvedValue([
+      { dataSetId: 1n, isLive: true, metadata: { withIPFSIndexing: '' } },
+      {
+        dataSetId: 3n,
+        isLive: true,
+        metadata: { 'foc/enc': '1', 'foc/gkid': `0x${'ff'.repeat(16)}`, withIPFSIndexing: '' },
+      },
+    ])
+    await expect(assertMigrateDataSets(asOwner, [3n], undefined, logger)).rejects.toThrow(
+      'Data set 3 is public encrypted, this upload is public'
+    )
+    await expect(assertMigrateDataSets(asOwner, [1n], undefined, logger)).resolves.toBeUndefined()
   })
 })
