@@ -28,6 +28,7 @@ import {
   type CarLayout,
   DAG_PB_CODEC,
   encodeVarint,
+  isUnsafeName,
   layout,
   type MetadataNode,
   RAW_CODEC,
@@ -204,9 +205,7 @@ export async function planCarPayload(
  * reads the same bytes again in order with {@link emitStreamPayload}.
  */
 export async function planStreamPayload(name: string, bytes: AsyncIterable<Uint8Array>): Promise<CarPayloadPlan> {
-  if (name.includes('\\')) {
-    throw new EncryptInputError('Entry #1 has a name containing "\\", which cannot be restored safely')
-  }
+  if (isUnsafeName(name)) throw new EncryptInputError(`Entry #1 is named "${name}", which cannot be restored safely`)
   const file: InputFile = { rel: name, abs: '', size: 0, mtimeNs: 0n, entry: 1 }
   const walk: InputWalk = { name, isDirectory: false, files: [file], dirs: [], skippedSymlinks: [], skippedSpecial: [] }
   return planWalk(walk, async function* () {

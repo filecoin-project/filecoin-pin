@@ -275,6 +275,16 @@ describe('stageGcsObject with --encrypt', () => {
     expect((await readFile(join(out, 'scan.tiff'))).equals(bytes)).toBe(true)
   })
 
+  it.each(['dir/.', 'dir/..', 'dir/a\\b.txt'])('refuses %s before downloading it', async (name) => {
+    let fetched = false
+    const bucket: GcsFetch = async () => {
+      fetched = true
+      return new Response(new Uint8Array(10))
+    }
+    await expect(stageGcsObject(`gs://bk/${name}`, dir, {}, bucket, 'g1', target)).rejects.toThrow(/cannot be restored/)
+    expect(fetched).toBe(false)
+  })
+
   it("restores an object encrypted under its source's group key with the owner wallet", async () => {
     const { groupKey: kk, descriptor } = await deriveGroupKey(OWNER, {
       owner: OWNER.address,

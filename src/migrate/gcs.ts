@@ -9,7 +9,7 @@ import { createReadStream } from 'node:fs'
 import { open, rm, unlink } from 'node:fs/promises'
 import { get as httpGet } from 'node:http'
 import { get as httpsGet } from 'node:https'
-import { basename, join } from 'node:path'
+import { join, posix } from 'node:path'
 import { Readable } from 'node:stream'
 import type { WriteTarget } from '@filoz/keysmith'
 import * as fee from 'filecoin-encryption-envelope'
@@ -154,7 +154,7 @@ async function encryptedObject(
   const cipher = createCipheriv('aes-256-ctr', spoolKey, iv)
   const file = await open(spool, 'wx')
   const plan = await planStreamPayload(
-    basename(parseGcsUrl(url)?.prefix ?? ''),
+    posix.basename(parseGcsUrl(url)?.prefix ?? ''),
     (async function* () {
       for await (const chunk of await readObject(url, fetchFn, generation)) {
         const sealed = cipher.update(chunk)
