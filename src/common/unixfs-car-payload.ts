@@ -348,7 +348,7 @@ export async function* emitStreamPayload(
   }
   try {
     yield* emitLayout(plan, async (leaf) => {
-      // Leaves are in file order; a repeated chunk is emitted once, so its later copies are skipped.
+      // Leaves are in file order; a repeated chunk is emitted once, so its later copies are skipped unread.
       await skipTo(leaf.targets[0]?.fileOffset ?? 0)
       const buf = new Uint8Array(leaf.len)
       for (let filled = 0; filled < leaf.len; ) {
