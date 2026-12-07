@@ -147,6 +147,13 @@ export function resolveMigratePaths(
   }
 }
 
+/** Register a bucket listing. An empty one still reconciles, and fails only when nothing is left to resume. */
+export function registerListing(db: MigrationDB, sourceArg: string, objects: GcsObject[]): void {
+  db.dropUnlistedSources(new Set(objects.map((o) => o.url)))
+  db.addSources(objects)
+  if (db.sources().length === 0) throw new Error(`no objects found under ${sourceArg}`)
+}
+
 /**
  * Deduplicate a CID list by parsed bytes: CIDv0 and CIDv1 encodings of the
  * same content are one migration item, and letting both through would stage
@@ -215,7 +222,6 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     } else {
       gcsFetch = await adcFetch()
       objects = await listGcsObjects(gcs, gcsFetch)
-      if (objects.length === 0) throw new Error(`no objects found under ${sourceArg}`)
     }
 
     spinner.start('Initializing Synapse SDK...')
@@ -273,8 +279,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     const db = new MigrationDB(dbPath, dbScope)
     try {
       db.addCids(cids)
-      if (gcs != null) db.dropUnlistedSources(new Set(objects.map((o) => o.url)))
-      db.addSources(objects)
+      if (gcs != null) registerListing(db, sourceArg, objects)
       cliLog.line(`Registered ${cids.length + objects.length} item(s) from ${sourceArg} (state: ${db.path})`)
       cliLog.flush()
 
