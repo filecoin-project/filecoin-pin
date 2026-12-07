@@ -40,7 +40,7 @@ export interface GcsObject {
 
 /** `gs://bucket[/prefix]`, or null when the argument is not a gs:// URL. */
 export function parseGcsUrl(source: string): { bucket: string; prefix: string } | null {
-  const match = source.match(/^gs:\/\/([^/]+)\/?(.*)$/)
+  const match = source.match(/^gs:\/\/([^/]+)\/?(.*)$/s)
   if (match == null) return null
   return { bucket: match[1] ?? '', prefix: match[2] ?? '' }
 }
@@ -81,6 +81,8 @@ export async function listGcsObjects(
       nextPageToken?: string
     }
     for (const item of page.items ?? []) {
+      // A console "folder" is an empty object named `.../`; it holds no data to back up.
+      if (item.name.endsWith('/') && item.size === '0') continue
       objects.push({
         url: `gs://${source.bucket}/${item.name}`,
         size: Number(item.size),
@@ -93,11 +95,21 @@ export async function listGcsObjects(
   return objects
 }
 
+/** Upper bound on an object's member CAR: header, plus a CID and length per 1 MiB leaf and a root link for each. */
+export const carBytesBound = (size: number): number => size + 128 * (Math.ceil(size / 2 ** 20) + 1)
+
 const noopSink = { write: async () => undefined, end: async () => undefined }
 
-/** The object's bytes at the listed generation, with fetch failures categorized like gateway ones. */
-async function readObject(url: string, fetchFn: GcsFetch, generation: string): Promise<ReadableStream<Uint8Array>> {
-  const { bucket, prefix: name } = parseGcsUrl(url) ?? { bucket: '', prefix: '' }
+/** The object's bytes at the listed generation, with fetch and read failures categorized like gateway ones. */
+async function readObject(
+  url: string,
+  fetchFn: GcsFetch,
+  generation: string,
+  onChunk?: (bytes: number) => void
+): Promise<ReadableStream<Uint8Array>> {
+  const parsed = parseGcsUrl(url)
+  if (parsed == null) throw new Error(`not a gs:// object URL: ${url}`)
+  const { bucket, prefix: name } = parsed
   const mediaUrl = `${API}/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(name)}?alt=media&generation=${generation}`
   let res: Response
   try {
@@ -109,7 +121,19 @@ async function readObject(url: string, fetchFn: GcsFetch, generation: string): P
     void res.body?.cancel().catch(() => undefined)
     throw new StagingError(`${url}: HTTP ${res.status}`, categoryForStatus(res.status))
   }
-  return res.body
+  const reader = res.body.getReader()
+  // Wrap network errors here, where they are told apart from local disk errors in the import.
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const next = await reader.read().catch((err: unknown) => {
+        throw new StagingError(`${url}: ${rootCause(err)}`, categoryForFetchError(err), { cause: err })
+      })
+      if (next.done) return controller.close()
+      onChunk?.(next.value.length)
+      controller.enqueue(next.value)
+    },
+    cancel: (reason) => reader.cancel(reason),
+  })
 }
 
 /**
@@ -199,10 +223,10 @@ export async function stageGcsObject(
   try {
     const input =
       key == null
-        ? await readObject(url, fetchFn, generation)
-        : await encryptedObject(url, fetchFn, generation, key, spool, countSpool)
+        ? await readObject(url, fetchFn, generation, count)
+        : (await encryptedObject(url, fetchFn, generation, key, spool, countSpool)).pipeThrough(counter)
     const name = key == null ? (parseGcsUrl(url)?.prefix ?? '') : ENCRYPTED_FILE_NAME
-    const car = await createCarFromStream(input.pipeThrough(counter), name, { tempDir: memberDir })
+    const car = await createCarFromStream(input, name, { tempDir: memberDir })
     carPath = car.carPath
     await rm(spool, { force: true })
     countSpool(-spooled)
@@ -240,7 +264,7 @@ export function gcsSource(db: MigrationDB, fetchFn: GcsFetch, encryptTarget?: Wr
       db.dropOrphanedSourcePieces()
       return db.pendingSources(encryptTarget?.ref.groupKeyId)
     },
-    size: (url) => db.sourceSize(url),
+    size: (url) => carBytesBound(db.sourceSize(url)),
     stage: (url, memberDir, opts) =>
       stageGcsObject(url, memberDir, opts, fetchFn, db.sourceGeneration(url), encryptTarget),
     recordSuccess: (url, member) => db.recordSourceSuccess(url, member),
@@ -272,7 +296,9 @@ export async function adcFetch(): Promise<GcsFetch> {
   const { GoogleAuth } = await import('google-auth-library')
   const auth = new GoogleAuth({ scopes: 'https://www.googleapis.com/auth/devstorage.read_only' })
   return async (url) => {
-    const headers = { authorization: `Bearer ${await auth.getAccessToken()}` }
+    // Not just the token: ADC also adds x-goog-user-project when a quota project is configured.
+    const headers = Object.fromEntries(await auth.getRequestHeaders(url))
+    if (headers.authorization == null) throw new Error('Application Default Credentials gave no access token')
     return url.includes('alt=media') ? rawGet(url, headers) : fetch(url, { headers })
   }
 }

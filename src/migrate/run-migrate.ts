@@ -111,6 +111,8 @@ class StagingBudget {
   used = 0
   /** Extra bytes solo assemblies of free and in-flight members will write, held until the member is evicted. */
   reserved = 0
+  /** Downloads admitted and not yet settled, counted from the moment they reserve. */
+  inFlight = 0
   #waiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = []
   #failedWith: Error | null = null
   constructor(
@@ -167,6 +169,7 @@ class StagingBudget {
     }
     if (this.#failedWith != null) throw this.#failedWith
     this.reserved += need
+    this.inFlight++
   }
 
   /** Park until something frees space, regardless of the start gate. */
@@ -398,7 +401,6 @@ export async function runMigrate(
   // staged is stuck in unresolved commits, stop the producers so the run
   // finishes incomplete and resumable instead of hanging.
   let stuck = false
-  let inFlightDownloads = 0
   // Free-member bytes when a pack last built nothing; repacking the same members would loop.
   let idlePackFree = -1
   const checkStuck = (): void => {
@@ -410,7 +412,7 @@ export async function runMigrate(
       return
     }
     // An in-flight download re-evaluates when it lands; packing now would split its bin.
-    if (inFlightDownloads > 0) return
+    if (budget.inFlight > 0) return
     const free = db.freeMemberBytes()
     if (free > 0 && free !== idlePackFree) {
       void packNow()
@@ -504,13 +506,15 @@ export async function runMigrate(
             // The stager refunds its bytes to 0 before rethrowing; keep the peak for the ceiling check.
             let peak = 0
             const account = (delta: number): void => {
-              budget.add(delta)
+              if (delta < 0) budget.free(-delta)
+              else budget.add(delta)
               // A temporary copy is gone before packing, so its space covers that much of the assembly reserve.
               const reserve = Math.max(0, assemblyExtra(written) - temp, need - written - temp)
               peak = Math.max(peak, written + temp + reserve)
               budget.reserved += reserve - reservedHere
               reservedHere = reserve
-              if (budget.used + budget.reserved > budget.hardCap) {
+              // A refund never throws: it would replace the stager's real error.
+              if (delta > 0 && budget.used + budget.reserved > budget.hardCap) {
                 throw new StagingError(
                   `staging budget exhausted while downloading ${cid}; retrying once space frees`,
                   'staging_budget'
@@ -528,12 +532,12 @@ export async function runMigrate(
               },
             }
             let member: StagedMember
-            inFlightDownloads++
             try {
               member = await source.stage(cid, opts.memberDir, verifyOpts)
             } catch (err) {
               // The temp file is gone either way; return its bytes.
               budget.reserved -= reservedHere
+              budget.inFlight--
               budget.free(written)
               if (failureCategoryOf(err) === 'staging_budget') {
                 // A member whose own bytes overran the hard cap can never
@@ -554,20 +558,22 @@ export async function runMigrate(
               const message = err instanceof Error ? err.message : String(err)
               source.recordFailure(cid, message, failureCategoryOf(err))
               break
-            } finally {
-              inFlightDownloads--
             }
             // The object may have taken less room than its listed size claimed up front.
+            const shrank = assemblyExtra(written) < reservedHere
             budget.reserved += assemblyExtra(written) - reservedHere
             reservedHere = assemblyExtra(written)
-            budget.wakeAll()
             if (!source.recordSuccess(cid, member)) {
               await unlink(member.memberCarPath).catch(() => undefined)
               budget.reserved -= reservedHere
+              budget.inFlight--
               // As with eviction: bytes return only once the file is off the disk.
-              if ((await stat(member.memberCarPath).catch(() => null)) == null) budget.free(written)
+              const gone = (await stat(member.memberCarPath).catch(() => null)) == null
+              budget.free(gone ? written : 0)
               break
             }
+            budget.inFlight--
+            if (shrank) budget.wakeAll()
             if (db.freeMemberBytes() >= opts.packTargetBytes) {
               // Kick the packer without awaiting it: parking a download
               // worker behind an assembly would serialize the stages this

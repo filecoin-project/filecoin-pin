@@ -79,6 +79,7 @@ describe('normalizeMigrateOptions', () => {
 
 describe('resolveMigratePaths', () => {
   const scope = { network: 'calibration', owner: '0xABC' }
+  const bucketA = { bucket: 'county-a', prefix: '' }
 
   it('keeps one DB per data dir and stages files per network and owner', () => {
     const paths = resolveMigratePaths('/data/filecoin-pin', scope)
@@ -97,11 +98,20 @@ describe('resolveMigratePaths', () => {
 
   it('gives a gs:// source its own default DB and staging dirs', () => {
     const cids = resolveMigratePaths('/data', scope)
-    const gcs = resolveMigratePaths('/data', scope, undefined, true)
+    const gcs = resolveMigratePaths('/data', scope, undefined, bucketA)
     expect(gcs.dbPath).toBe(join('/data', 'migrate', 'migrate-gcs.db'))
     expect(gcs.memberDir.startsWith(cids.memberDir)).toBe(false)
     expect(gcs.carStore.startsWith(cids.carStore)).toBe(false)
-    expect(resolveMigratePaths('/data', scope, '/elsewhere/x.db', true).dbPath).toBe('/elsewhere/x.db')
+    expect(resolveMigratePaths('/data', scope, '/elsewhere/x.db', bucketA).dbPath).toBe('/elsewhere/x.db')
+  })
+
+  it('scopes state and staging per bucket and prefix so one listing never ships another', () => {
+    const a = resolveMigratePaths('/data', scope, undefined, bucketA)
+    const b = resolveMigratePaths('/data', scope, undefined, { bucket: 'county-b', prefix: '' })
+    const sub = resolveMigratePaths('/data', scope, undefined, { bucket: 'county-a', prefix: 'scans/' })
+    expect(new Set([a.dbScope, b.dbScope, sub.dbScope]).size).toBe(3)
+    expect(new Set([a.memberDir, b.memberDir, sub.memberDir]).size).toBe(3)
+    expect(resolveMigratePaths('/data', scope).dbScope).toBe('calibration:0xabc')
   })
 
   it('lets --db override the database path but keeps the staging dirs', () => {
