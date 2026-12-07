@@ -884,6 +884,65 @@ describe('runMigrate pipeline', () => {
     }
   }, 10_000)
 
+  it('refunds a temporary copy even when a sibling holds the budget over its ceiling', async () => {
+    const signal = () => {
+      let resolve: () => void = () => undefined
+      const promise = new Promise<void>((r) => {
+        resolve = r
+      })
+      return { promise, resolve }
+    }
+    const [aGrown, bOver, aDone] = [signal(), signal(), signal()]
+    const attempts = { a: 0, b: 0 }
+    const h = await harness({ cids: [], budgetBytes: 300_000, packTargetBytes: 100_000 })
+    // Hard cap 200 KB: `b` holds 160 KB over it while `a` refunds its 50 KB CAR and 50 KB copy, as gcs.ts does.
+    const source: MemberSource = {
+      pending: () => ['a', 'b'],
+      async stage(item, _dir, opts) {
+        attempts[item as 'a' | 'b']++
+        const onBytes = opts.onBytes ?? (() => undefined)
+        const onTempBytes = opts.onTempBytes ?? (() => undefined)
+        if (item === 'a') {
+          if (attempts.a === 1) {
+            onTempBytes(50_000)
+            onBytes(50_000)
+            aGrown.resolve()
+            await bOver.promise
+            try {
+              onBytes(-50_000)
+              onTempBytes(-50_000)
+            } finally {
+              aDone.resolve()
+            }
+          }
+          throw new Error('socket hang up')
+        }
+        if (attempts.b > 1) throw new Error('socket hang up')
+        await aGrown.promise
+        try {
+          onBytes(160_000)
+        } catch (err) {
+          bOver.resolve()
+          await aDone.promise
+          onBytes(-160_000)
+          throw err
+        }
+        throw new Error('expected an overrun')
+      },
+      recordSuccess: () => true,
+      recordFailure: (item, error, category) => failures.push({ item, error, category }),
+    }
+    const failures: Array<{ item: string; error: string; category: string }> = []
+    try {
+      await runMigrate(h.db, { ...h.options, concurrency: 2, source }, h.deps)
+      expect(failures).toContainEqual({ item: 'a', error: 'socket hang up', category: 'other' })
+      expect(attempts.a).toBe(1)
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
   it('frees a duplicate object before waking the workers parked behind it', async () => {
     const same = new Uint8Array(143_000).fill(1)
     const objects: Record<string, Uint8Array<ArrayBuffer>> = {
