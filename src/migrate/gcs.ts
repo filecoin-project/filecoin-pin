@@ -148,11 +148,11 @@ async function encryptedObject(
   spool: string,
   count: (delta: number) => void
 ): Promise<ReadableStream<Uint8Array>> {
-  // Unauthenticated, but emit re-hashes every leaf against its CID, so a tampered spool fails.
+  // Unauthenticated, but emit re-hashes every leaf it reads against its CID, so the emitted bytes match the plan.
   const spoolKey = randomBytes(32)
   const iv = randomBytes(16)
   const cipher = createCipheriv('aes-256-ctr', spoolKey, iv)
-  const file = await open(spool, 'wx')
+  const file = await open(spool, 'wx', 0o600)
   const plan = await planStreamPayload(
     posix.basename(parseGcsUrl(url)?.prefix ?? ''),
     (async function* () {
@@ -166,6 +166,7 @@ async function encryptedObject(
   ).finally(() => file.close())
   async function* spooled(): AsyncGenerator<Uint8Array> {
     const decipher = createDecipheriv('aes-256-ctr', spoolKey, iv)
+    spoolKey.fill(0)
     for await (const chunk of createReadStream(spool)) yield decipher.update(chunk)
   }
   async function* emitted(): AsyncGenerator<Uint8Array> {
