@@ -19,9 +19,10 @@ import {
   stageGcsObject,
 } from '../../migrate/gcs.js'
 
+const adc = vi.hoisted(() => ({ headers: { authorization: 'Bearer token' } as Record<string, string> }))
 vi.mock('google-auth-library', () => ({
   GoogleAuth: class {
-    getAccessToken = async () => 'token'
+    getRequestHeaders = async () => new Headers(adc.headers)
   },
 }))
 
@@ -254,6 +255,28 @@ describe('rawGet', () => {
       // The credentialed fetch must route object reads through rawGet.
       expect(Buffer.from(await (await (await adcFetch())(url)).arrayBuffer())).toEqual(stored)
     } finally {
+      server.close()
+    }
+  })
+
+  it('sends every header ADC builds, such as the quota project for Requester Pays buckets', async () => {
+    const seen: Array<string | undefined> = []
+    const server = createServer((req, res) => {
+      seen.push(req.headers['x-goog-user-project'] as string | undefined)
+      res.end('{}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    adc.headers = { authorization: 'Bearer token', 'x-goog-user-project': 'billing' }
+    try {
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/o/a`
+      const get = await adcFetch()
+      await (await get(`${base}?alt=media`)).arrayBuffer()
+      await (await get(base)).arrayBuffer()
+      expect(seen).toEqual(['billing', 'billing'])
+      adc.headers = {}
+      await expect(get(base)).rejects.toThrow(/no access token/)
+    } finally {
+      adc.headers = { authorization: 'Bearer token' }
       server.close()
     }
   })

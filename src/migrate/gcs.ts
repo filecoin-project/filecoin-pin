@@ -202,7 +202,9 @@ export async function adcFetch(): Promise<GcsFetch> {
   const { GoogleAuth } = await import('google-auth-library')
   const auth = new GoogleAuth({ scopes: 'https://www.googleapis.com/auth/devstorage.read_only' })
   return async (url) => {
-    const headers = { authorization: `Bearer ${await auth.getAccessToken()}` }
+    // Not just the token: ADC also adds x-goog-user-project when a quota project is configured.
+    const headers = Object.fromEntries(await auth.getRequestHeaders(url))
+    if (headers.authorization == null) throw new Error('Application Default Credentials gave no access token')
     return url.includes('alt=media') ? rawGet(url, headers) : fetch(url, { headers })
   }
 }
