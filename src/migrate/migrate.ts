@@ -15,7 +15,7 @@ import pino, { type Logger } from 'pino'
 import { type Hex, sha256, slice, toHex } from 'viem'
 import { CliFatal, isCliFatal } from '../common/cli-errors.js'
 import { assertUploadFunds, rerunHint } from '../common/funds-preflight.js'
-import { OWNER_WALLET_REQUIRED, type OwnerGroupKey, ownerGroupKey, ownerSigner } from '../common/group-key.js'
+import { type OwnerGroupKey, ownerGroupKey, ownerSigner } from '../common/group-key.js'
 import { grantGroupKey, loadGroupKeyGrants } from '../common/group-key-grant.js'
 import { assertExplicitDataSets, validatePaymentSetup } from '../common/upload-flow.js'
 import { getDataDirectory } from '../config.js'
@@ -171,7 +171,9 @@ export async function migrateGroupKey(
     }
     return grantGroupKey(synapse, grants, undefined, logger)
   }
-  throw new Error(OWNER_WALLET_REQUIRED)
+  throw new Error(
+    "migrate --encrypt needs the owner wallet (set PRIVATE_KEY): login cannot yet issue a Grant for a source's group key."
+  )
 }
 
 /** `add`'s check: explicit data sets must be IPFS-indexed, and in this group key or, without one, plain. */

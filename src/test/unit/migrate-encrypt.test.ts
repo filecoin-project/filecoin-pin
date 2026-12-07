@@ -2,7 +2,7 @@ import { deriveGroupKey } from '@filoz/keysmith'
 import type { Synapse } from '@filoz/synapse-sdk'
 import pino from 'pino'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { OWNER_WALLET_REQUIRED, ownerGroupKey } from '../../common/group-key.js'
+import { ownerGroupKey } from '../../common/group-key.js'
 import type { DataSetSummary } from '../../core/data-set/index.js'
 import type { SynapseSetupConfig } from '../../core/synapse/index.js'
 import { assertMigrateDataSets, migrateGroupKey, sourceGroupKeyId } from '../../migrate/migrate.js'
@@ -96,9 +96,11 @@ describe('migrateGroupKey', () => {
     )
   })
 
-  it('needs the owner wallet or a session key Grant, never falling back to plaintext', async () => {
+  it('needs the owner wallet, never falling back to plaintext or pointing at login', async () => {
     const readOnly = { client: { account: OWNER.address }, chain: { id: 314159 } } as unknown as Synapse
-    await expect(migrateGroupKey(readOnly, NO_SESSION, SOURCE)).rejects.toThrow(OWNER_WALLET_REQUIRED)
+    await expect(migrateGroupKey(readOnly, NO_SESSION, SOURCE)).rejects.toThrow(
+      "migrate --encrypt needs the owner wallet (set PRIVATE_KEY): login cannot yet issue a Grant for a source's group key."
+    )
   })
 
   describe('with a session key', () => {
