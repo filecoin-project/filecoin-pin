@@ -286,11 +286,11 @@ export class MigrationDB {
     this.dropOrphanedSourcePieces()
   }
 
-  /** Forget never-imported objects under `prefix` that the bucket no longer lists: they could only fail every run. */
-  dropUnlistedSources(prefix: string, listed: ReadonlySet<string>): void {
-    const rows = this.#db
-      .prepare('SELECT url FROM sources WHERE scope = ? AND cid IS NULL AND substr(url, 1, ?) = ?')
-      .all(this.scope, prefix.length, prefix) as Array<{ url: string }>
+  /** Forget never-imported objects the bucket no longer lists: they could only fail every run. */
+  dropUnlistedSources(listed: ReadonlySet<string>): void {
+    const rows = this.#db.prepare('SELECT url FROM sources WHERE scope = ? AND cid IS NULL').all(this.scope) as Array<{
+      url: string
+    }>
     const drop = this.#db.prepare('DELETE FROM sources WHERE scope = ? AND url = ?')
     for (const { url } of rows) if (!listed.has(url)) drop.run(this.scope, url)
   }

@@ -337,13 +337,12 @@ describe('MigrationDB object sources', () => {
     db.close()
   })
 
-  it('forgets a never-imported object the bucket no longer lists, and only under that listing', () => {
+  it('forgets a never-imported object the bucket no longer lists', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
     db.addSources([obj('gone.pdf'), obj('kept.pdf'), obj('done.pdf')])
-    db.addSources([{ url: 'gs://other/x.pdf', size: 1, generation: '1', crc32c: null }])
     db.recordSourceSuccess('gs://b/done.pdf', { ...MEMBER, cid: 'bafkreia' })
-    db.dropUnlistedSources('gs://b/', new Set(['gs://b/kept.pdf']))
-    expect(db.sources().map((s) => s.url)).toEqual(['gs://b/done.pdf', 'gs://b/kept.pdf', 'gs://other/x.pdf'])
+    db.dropUnlistedSources(new Set(['gs://b/kept.pdf']))
+    expect(db.sources().map((s) => s.url)).toEqual(['gs://b/done.pdf', 'gs://b/kept.pdf'])
     db.close()
   })
 

@@ -4,6 +4,7 @@
  * around `runMigrate`.
  */
 
+import { createHash } from 'node:crypto'
 import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AddPiecesPermission, CreateDataSetPermission } from '@filoz/synapse-core/session-key'
@@ -123,19 +124,23 @@ export function normalizeMigrateOptions(options: Record<string, unknown>, gcs = 
  * verified member CARs and `.../cars` for assembled pieces. The DB scopes
  * rows by network and owner; the directories follow, or a run for one wallet
  * would sweep away files another wallet's run is still using. A gs:// source
- * gets its own `migrate-gcs.db` and `.../<owner>/gcs/` staging dirs.
+ * gets its own `migrate-gcs.db`, and rows and staging dirs per bucket and prefix.
  */
 export function resolveMigratePaths(
   dataDir: string,
   scope: { network: string; owner: string },
   dbFlag?: string,
-  gcs = false
-): { migrateDir: string; dbPath: string; stagingDir: string; memberDir: string; carStore: string } {
+  gcs?: { bucket: string; prefix: string } | null
+): { migrateDir: string; dbPath: string; dbScope: string; stagingDir: string; memberDir: string; carStore: string } {
   const migrateDir = join(dataDir, 'migrate')
-  const stagingDir = join(migrateDir, scope.network, scope.owner.toLowerCase(), gcs ? 'gcs' : '')
+  const owner = scope.owner.toLowerCase()
+  const source = gcs == null ? null : `gs://${gcs.bucket}/${gcs.prefix}`
+  const sourceDir = source == null ? '' : join('gcs', createHash('sha256').update(source).digest('hex').slice(0, 16))
+  const stagingDir = join(migrateDir, scope.network, owner, sourceDir)
   return {
     migrateDir,
-    dbPath: dbFlag ?? join(migrateDir, gcs ? 'migrate-gcs.db' : 'migrate.db'),
+    dbPath: dbFlag ?? join(migrateDir, gcs == null ? 'migrate.db' : 'migrate-gcs.db'),
+    dbScope: source == null ? `${scope.network}:${owner}` : `${scope.network}:${owner}:${source}`,
     stagingDir,
     memberDir: join(stagingDir, 'members'),
     carStore: join(stagingDir, 'cars'),
@@ -257,18 +262,18 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     // State is scoped per network AND owner, rows and staging files alike:
     // two wallets on one machine must not resume or sweep each other's work.
     const owner = getClientAddress(synapse).toLowerCase()
-    const { dbPath, stagingDir, memberDir, carStore } = resolveMigratePaths(
+    const { dbPath, dbScope, stagingDir, memberDir, carStore } = resolveMigratePaths(
       getDataDirectory(),
       { network: networkSlug, owner },
       options.db as string | undefined,
-      gcs != null
+      gcs
     )
     await mkdir(memberDir, { recursive: true })
     await mkdir(carStore, { recursive: true })
-    const db = new MigrationDB(dbPath, `${networkSlug}:${owner}`)
+    const db = new MigrationDB(dbPath, dbScope)
     try {
       db.addCids(cids)
-      if (gcs != null) db.dropUnlistedSources(`gs://${gcs.bucket}/${gcs.prefix}`, new Set(objects.map((o) => o.url)))
+      if (gcs != null) db.dropUnlistedSources(new Set(objects.map((o) => o.url)))
       db.addSources(objects)
       cliLog.line(`Registered ${cids.length + objects.length} item(s) from ${sourceArg} (state: ${db.path})`)
       cliLog.flush()
