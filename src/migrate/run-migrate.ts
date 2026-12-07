@@ -512,8 +512,12 @@ export async function runMigrate(
                 const reserve = Math.max(assemblyExtra(written), need - written)
                 budget.reserved += reserve - reservedHere
                 reservedHere = reserve
-                // A refund never throws: it would replace the stager's real error.
-                if (delta > 0 && budget.used + budget.reserved > budget.hardCap) {
+                // A refund never throws, and bytes inside the object's own reservation never overran.
+                if (
+                  delta > 0 &&
+                  written + assemblyExtra(written) > need &&
+                  budget.used + budget.reserved > budget.hardCap
+                ) {
                   throw new StagingError(
                     `staging budget exhausted while downloading ${cid}; retrying once space frees`,
                     'staging_budget'

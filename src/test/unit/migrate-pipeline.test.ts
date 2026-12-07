@@ -942,6 +942,40 @@ describe('runMigrate pipeline', () => {
     }
   }, 10_000)
 
+  it('lets a download inside its reservation finish while a pack runs past the cap', async () => {
+    const reads = new Map<string, number>()
+    const bucketFetch: GcsFetch = async (url) => {
+      const name = decodeURIComponent(new URL(url).pathname.split('/o/')[1] ?? '')
+      reads.set(name, (reads.get(name) ?? 0) + 1)
+      let sent = 0
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            await new Promise((resolve) => setTimeout(resolve, 1))
+            if (sent === 10) return controller.close()
+            sent++
+            controller.enqueue(new Uint8Array(3_000).fill(Number(name.slice(1)) * 10 + sent))
+          },
+        })
+      )
+    }
+    const names = Array.from({ length: 40 }, (_, i) => `o${String(i).padStart(2, '0')}`)
+    const h = await harness({ cids: [], budgetBytes: 400_000, packTargetBytes: 100_000 })
+    try {
+      h.db.addSources(names.map((n) => ({ url: `gs://bk/${n}`, size: 30_000, generation: '1', crc32c: n })))
+      const summary = await runMigrate(
+        h.db,
+        { ...h.options, concurrency: 8, gateways: [], source: gcsSource(h.db, bucketFetch) },
+        h.deps
+      )
+      expect(summary.pieces).toMatchObject({ total: 40, succeeded: 40 })
+      expect([...reads.entries()].filter(([, n]) => n > 1)).toEqual([])
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 20_000)
+
   it('reuses members already staged on disk when resuming', async () => {
     const staged = await cidFor('already-staged')
     const fresh = await cidFor('fresh')
