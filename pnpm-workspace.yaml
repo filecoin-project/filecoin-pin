@@ -8,3 +8,6 @@ onlyBuiltDependencies:
   - esbuild
   - node-datachannel
   - playwright
+overrides:
+  # viem pins ws 8.21.0 (memory-exhaustion DoS fixed in 8.23.0); drop once viem moves past it.
+  "viem>ws": ^8.23.0
