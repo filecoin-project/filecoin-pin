@@ -394,6 +394,54 @@ describe('MigrationDB object sources', () => {
     db.close()
   })
 
+  it('keeps the last imported CID until the new generation lands', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.addSources([obj('a.pdf', 'gen-new')])
+    expect(db.pendingSources()).toEqual(['gs://b/a.pdf'])
+    db.recordSourceFailure('gs://b/a.pdf', 'HTTP 503', 'source_gateway_5xx')
+    expect(db.sources()[0]?.cid).toBe('bafkreia')
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreib' })
+    expect(db.sources()[0]?.cid).toBe('bafkreib')
+    expect(db.pendingSources()).toEqual([])
+    db.close()
+  })
+
+  it('keeps the imported version of a changed object the bucket then deleted', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.addSources([obj('a.pdf', 'gen-new')])
+    db.dropUnlistedSources(new Set())
+    expect(db.pendingSources()).toEqual([])
+    expect(db.sources()[0]).toMatchObject({ cid: 'bafkreia', generation: 'gen-a.pdf' })
+    db.close()
+  })
+
+  it('forgets a deleted object whose import never finished', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.resetPieceToPending('bafkreia')
+    db.dropUnlistedSources(new Set())
+    db.addSources([])
+    expect(db.sources()).toEqual([])
+    expect(db.counts()).toMatchObject({ total: 0 })
+    db.close()
+  })
+
+  it('counts an object whose restage failed once', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.resetPieceToPending('bafkreia')
+    db.recordSourceFailure('gs://b/a.pdf', 'HTTP 503', 'source_gateway_5xx')
+    expect(db.counts()).toMatchObject({ total: 1 })
+    expect(db.failures()).toEqual([{ cid: 'gs://b/a.pdf', error: 'HTTP 503', category: 'source_gateway_5xx' }])
+    db.close()
+  })
+
   it('counts a failed object as failed in the summary so the run exits non-zero', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
     db.addSources([obj('a.pdf'), obj('b.pdf')])

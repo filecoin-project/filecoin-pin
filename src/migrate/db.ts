@@ -200,7 +200,8 @@ export class MigrationDB {
       );
       -- Object-store items (gs://bucket/name) and the root CID each imported
       -- to; the manifest a restore walks. generation changes on every overwrite;
-      -- crc32c is the listing's content hash, absent for CMEK objects.
+      -- crc32c is the listing's content hash, absent for CMEK objects. cid stays
+      -- on the last imported version (cid_generation) until a newer one lands.
       CREATE TABLE IF NOT EXISTS sources (
         scope            TEXT NOT NULL,
         url              TEXT NOT NULL,
@@ -208,6 +209,7 @@ export class MigrationDB {
         generation       TEXT NOT NULL,
         crc32c           TEXT,
         cid              TEXT,
+        cid_generation   TEXT,
         error            TEXT,
         failure_category TEXT,
         updated_at       TEXT NOT NULL,
@@ -278,7 +280,7 @@ export class MigrationDB {
     const stmt = this.#db.prepare(
       `INSERT INTO sources (scope, url, size, generation, crc32c, updated_at) VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(scope, url) DO UPDATE SET size = excluded.size, generation = excluded.generation,
-         crc32c = excluded.crc32c, cid = NULL, error = NULL, failure_category = NULL, updated_at = excluded.updated_at
+         crc32c = excluded.crc32c, error = NULL, failure_category = NULL, updated_at = excluded.updated_at
        WHERE sources.generation != excluded.generation`
     )
     const now = new Date().toISOString()
@@ -286,13 +288,24 @@ export class MigrationDB {
     this.dropOrphanedSourcePieces()
   }
 
-  /** Forget never-imported objects the bucket no longer lists: they could only fail every run. */
+  /**
+   * Reconcile objects the bucket no longer lists: forget those with no finished
+   * import (they could only fail every run), and keep the rest at their imported version.
+   */
   dropUnlistedSources(listed: ReadonlySet<string>): void {
-    const rows = this.#db.prepare('SELECT url FROM sources WHERE scope = ? AND cid IS NULL').all(this.scope) as Array<{
-      url: string
-    }>
-    const drop = this.#db.prepare('DELETE FROM sources WHERE scope = ? AND url = ?')
-    for (const { url } of rows) if (!listed.has(url)) drop.run(this.scope, url)
+    const rows = this.#db.prepare('SELECT url FROM sources WHERE scope = ?').all(this.scope) as Array<{ url: string }>
+    const drop = this.#db.prepare(
+      `DELETE FROM sources WHERE scope = ? AND url = ? AND (cid IS NULL
+         OR cid IN (SELECT cid FROM pieces WHERE scope = sources.scope AND status != 'done'))`
+    )
+    const revert = this.#db.prepare(
+      'UPDATE sources SET generation = cid_generation, error = NULL, failure_category = NULL WHERE scope = ? AND url = ?'
+    )
+    for (const { url } of rows) {
+      if (listed.has(url)) continue
+      drop.run(this.scope, url)
+      revert.run(this.scope, url)
+    }
   }
 
   /** Unfinished bucket pieces no object maps to: nothing re-queues them, so they would fail every later run. */
@@ -321,7 +334,7 @@ export class MigrationDB {
     return this.#db
       .prepare(
         `SELECT s.url FROM sources s LEFT JOIN pieces p ON p.scope = s.scope AND p.cid = s.cid
-         WHERE s.scope = ? AND (s.cid IS NULL OR p.status IN ('pending', 'failed'))
+         WHERE s.scope = ? AND (s.cid IS NULL OR s.cid_generation != s.generation OR p.status IN ('pending', 'failed'))
          ORDER BY s.url`
       )
       .all(this.scope)
@@ -344,9 +357,11 @@ export class MigrationDB {
       if (fresh) this.recordPieceSuccess(member.cid, member)
       this.#db
         .prepare(
-          `UPDATE sources SET cid = ?, error = NULL, failure_category = NULL, updated_at = ? WHERE scope = ? AND url = ?`
+          `UPDATE sources SET cid = ?, cid_generation = generation, error = NULL, failure_category = NULL, updated_at = ?
+           WHERE scope = ? AND url = ?`
         )
         .run(member.cid, new Date().toISOString(), this.scope, url)
+      this.dropOrphanedSourcePieces()
       this.#db.exec('COMMIT')
       return fresh
     } catch (err) {
@@ -357,9 +372,7 @@ export class MigrationDB {
 
   recordSourceFailure(url: string, error: string, category: FailureCategory): void {
     this.#db
-      .prepare(
-        `UPDATE sources SET cid = NULL, error = ?, failure_category = ?, updated_at = ? WHERE scope = ? AND url = ?`
-      )
+      .prepare(`UPDATE sources SET error = ?, failure_category = ?, updated_at = ? WHERE scope = ? AND url = ?`)
       .run(error, category, new Date().toISOString(), this.scope, url)
   }
 
@@ -406,7 +419,8 @@ export class MigrationDB {
          FROM (
            SELECT status FROM pieces WHERE scope = ?
            UNION ALL
-           SELECT IIF(error IS NULL, 'pending', 'failed') FROM sources WHERE scope = ? AND cid IS NULL
+           SELECT IIF(error IS NULL, 'pending', 'failed') FROM sources
+           WHERE scope = ? AND (cid IS NULL OR cid_generation != generation)
          )`
       )
       .get(this.scope, this.scope) as Record<string, number | null>
@@ -424,7 +438,7 @@ export class MigrationDB {
       .prepare(
         `SELECT cid, error, failure_category FROM pieces WHERE scope = ? AND status='failed'
          UNION ALL
-         SELECT url, error, failure_category FROM sources WHERE scope = ? AND cid IS NULL AND error IS NOT NULL
+         SELECT url, error, failure_category FROM sources WHERE scope = ? AND error IS NOT NULL
          ORDER BY 1`
       )
       .all(this.scope, this.scope)
