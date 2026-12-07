@@ -394,6 +394,14 @@ describe('MigrationDB object sources', () => {
     db.close()
   })
 
+  it('registers a listing all or nothing', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    const broken = { ...obj('b.pdf'), generation: undefined as unknown as string }
+    expect(() => db.addSources([obj('a.pdf'), broken])).toThrow()
+    expect(db.sources()).toEqual([])
+    db.close()
+  })
+
   it('keeps the last imported CID until the new generation lands', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
     db.addSources([obj('a.pdf')])

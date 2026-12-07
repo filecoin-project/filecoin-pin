@@ -215,6 +215,7 @@ export class MigrationDB {
         updated_at       TEXT NOT NULL,
         PRIMARY KEY (scope, url)
       );
+      CREATE INDEX IF NOT EXISTS idx_sources_cid ON sources (scope, cid);
       CREATE TABLE IF NOT EXISTS provider_windows (
         scope             TEXT NOT NULL,
         provider_id       TEXT NOT NULL,
@@ -284,8 +285,22 @@ export class MigrationDB {
        WHERE sources.generation != excluded.generation`
     )
     const now = new Date().toISOString()
-    for (const o of objects) stmt.run(this.scope, o.url, o.size, o.generation, o.crc32c, now)
-    this.dropOrphanedSourcePieces()
+    this.#transaction(() => {
+      for (const o of objects) stmt.run(this.scope, o.url, o.size, o.generation, o.crc32c, now)
+      this.dropOrphanedSourcePieces()
+    })
+  }
+
+  #transaction<T>(fn: () => T): T {
+    this.#db.exec('BEGIN')
+    try {
+      const result = fn()
+      this.#db.exec('COMMIT')
+      return result
+    } catch (err) {
+      this.#db.exec('ROLLBACK')
+      throw err
+    }
   }
 
   /**
@@ -301,11 +316,13 @@ export class MigrationDB {
     const revert = this.#db.prepare(
       'UPDATE sources SET generation = cid_generation, error = NULL, failure_category = NULL WHERE scope = ? AND url = ?'
     )
-    for (const { url } of rows) {
-      if (listed.has(url)) continue
-      drop.run(this.scope, url)
-      revert.run(this.scope, url)
-    }
+    this.#transaction(() => {
+      for (const { url } of rows) {
+        if (listed.has(url)) continue
+        drop.run(this.scope, url)
+        revert.run(this.scope, url)
+      }
+    })
   }
 
   /** Unfinished bucket pieces no object maps to: nothing re-queues them, so they would fail every later run. */
@@ -347,8 +364,7 @@ export class MigrationDB {
    * under another name): the caller drops its copy.
    */
   recordSourceSuccess(url: string, member: StagedMemberInfo & { cid: string }): boolean {
-    this.#db.exec('BEGIN')
-    try {
+    return this.#transaction(() => {
       this.addCids([member.cid])
       const { status } = this.#db
         .prepare('SELECT status FROM pieces WHERE scope = ? AND cid = ?')
@@ -362,12 +378,8 @@ export class MigrationDB {
         )
         .run(member.cid, new Date().toISOString(), this.scope, url)
       this.dropOrphanedSourcePieces()
-      this.#db.exec('COMMIT')
       return fresh
-    } catch (err) {
-      this.#db.exec('ROLLBACK')
-      throw err
-    }
+    })
   }
 
   recordSourceFailure(url: string, error: string, category: FailureCategory): void {
