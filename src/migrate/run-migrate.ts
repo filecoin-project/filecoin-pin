@@ -188,7 +188,7 @@ class StagingBudget {
  * whose member file is missing or truncated go back to `pending`, and the
  * budget counter starts from what is actually still on disk.
  */
-async function sha256File(filePath: string): Promise<string> {
+export async function sha256File(filePath: string): Promise<string> {
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(filePath)) {
     hash.update(chunk as Uint8Array)
