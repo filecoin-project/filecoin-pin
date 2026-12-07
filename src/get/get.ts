@@ -23,6 +23,7 @@ import {
   NoProviderError,
   ownProviderUrls,
   type ProviderSource,
+  reasonOf,
 } from '../common/ipfs-car-fetch.js'
 import { type GetOptions, type GetResult, getToDirectory } from '../common/ipfs-get.js'
 import {
@@ -64,6 +65,27 @@ export async function ownProviders(
   restricted = false
 ): Promise<string[]> {
   return ownProviderUrls(await readOnlySynapse(auth, address, logger), logger, restricted)
+}
+
+/**
+ * Where a private share's Grant is presented: the sharer's own read-restricted data sets, as the
+ * chain names them. The link's `s=` hints are unsigned, so they are used only when the chain
+ * lookup fails or finds none; otherwise an edited link would get a live Grant sent to its host.
+ */
+export async function sharedProviders(
+  auth: SynapseSetupConfig,
+  sharer: Address | undefined,
+  hints: string[],
+  logger: Logger
+): Promise<string[]> {
+  if (sharer == null) return hints
+  try {
+    const own = await ownProviders(auth, sharer, logger, true)
+    if (own.length > 0) return own
+  } catch (error) {
+    logger.debug({ reason: reasonOf(error) }, 'Sharer lookup failed; using the Share link providers')
+  }
+  return hints
 }
 
 export interface GetCommandOptions extends CLIAuthOptions {
@@ -179,12 +201,14 @@ export async function runGet(
     // Why the private path failed, when it got as far as a provider: shown only if the public path fails too.
     let privateFailure: string | undefined
     if (shared != null) {
-      // A private share is served only on the gated path: by the providers the link names, then the
-      // sharer's own read-restricted data sets. Never public, so there is nothing to fall back to.
-      const sources: ProviderSource[] = [{ name: 'Share link', find: async () => share?.providers ?? [] }]
-      if (sharer != null) {
-        sources.push({ name: "Sharer's private data set", find: () => ownProviders(auth, sharer, logger, true) })
-      }
+      // A private share is served only on the gated path, by the sharer's own read-restricted data
+      // sets (the link's providers only as a fallback). Never public, so there is no public fallback.
+      const sources: ProviderSource[] = [
+        {
+          name: "Sharer's private data set",
+          find: () => sharedProviders(auth, sharer, share?.providers ?? [], logger),
+        },
+      ]
       spinner.start('Downloading the shared private upload...')
       result = await fetchFrom(sources, shared)
       spinner.stop()
@@ -251,7 +275,12 @@ export async function runGet(
  * presents its Grants. Undefined for credentials that can do neither. Nothing is read from the chain
  * until a private provider is asked, so an RPC that fails only fails the private attempt.
  */
-function privateAccessOf(auth: SynapseSetupConfig, address: Address, logger: Logger): Authorizations | undefined {
+export function privateAccessOf(
+  auth: SynapseSetupConfig,
+  address: Address,
+  logger: Logger,
+  chainId = auth.chain?.id
+): Authorizations | undefined {
   if ('privateKey' in auth && auth.privateKey != null) {
     return ownerAuthorizations(
       () => readOnlySynapse(auth, address, logger),
@@ -260,7 +289,7 @@ function privateAccessOf(auth: SynapseSetupConfig, address: Address, logger: Log
     )
   }
   if ('sessionKey' in auth && auth.sessionKey != null) {
-    return grantAuthorizations({ sessionKey: auth.sessionKey, walletAddress: auth.walletAddress }, auth.chain?.id)
+    return grantAuthorizations({ sessionKey: auth.sessionKey, walletAddress: auth.walletAddress }, chainId)
   }
   return undefined
 }

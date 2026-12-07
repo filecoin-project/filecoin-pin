@@ -93,6 +93,30 @@ describe('share link text', () => {
   })
 })
 
+describe('formatShareLink providers', () => {
+  it('drops hints parseShareLink refuses, de-duplicates and caps, so its own link always parses', () => {
+    const good = Array.from({ length: MAX_SHARE_PROVIDERS + 2 }, (_, i) => `https://sp${i}.test`)
+    const link = formatShareLink(VIEWER, ROOT, new Uint8Array([0x83]), undefined, [
+      'http://plain.test',
+      'https://sp0.test/pdp',
+      'https://sp0.test?x=1',
+      'not a url',
+      'http://localhost:5711',
+      'https://sp0.test/',
+      ...good,
+    ])
+
+    expect(parseShareLink(link).providers).toEqual(['http://localhost:5711', ...good.slice(0, MAX_SHARE_PROVIDERS - 1)])
+  })
+
+  it('omits s= when no provider remains', () => {
+    const link = formatShareLink(VIEWER, ROOT, new Uint8Array([0x83]), undefined, ['http://plain.test'])
+
+    expect(link).not.toContain('&s=')
+    expect(parseShareLink(link).providers).toBeUndefined()
+  })
+})
+
 describe('createShare', () => {
   it('restricted mode: a link the Access key opens, and nothing else does', async () => {
     const labels = labelsFor()

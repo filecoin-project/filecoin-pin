@@ -22,6 +22,7 @@ import { encryptPath } from '../../common/encryption.js'
 import { newPieceKey, ownerKeyResolver, type PieceKey } from '../../common/group-key.js'
 import {
   BODY_IDLE_TIMEOUT_MS,
+  checkFraming,
   DISCOVERY_TIMEOUT_MS,
   FETCH_CONCURRENCY,
   FetchFailedError,
@@ -36,7 +37,7 @@ import { type GetOptions, getToDirectory, NotEnoughSpaceError } from '../../comm
 import { createShare } from '../../common/share-link.js'
 import { CAR_CONTENT_TYPE, encodeVarint, isUnsafeName } from '../../common/unixfs-car-layout.js'
 import { createCarFromPath } from '../../core/unixfs/index.js'
-import { runGet } from '../../get/get.js'
+import { runGet, sharedProviders } from '../../get/get.js'
 import { groupKeyCommitment, makeGrant, SESSION_KEY } from '../fixtures/group-key-grants.js'
 
 // Lets a test act right after get claims its entry, before anything is written into it.
@@ -1034,6 +1035,64 @@ describe('get', () => {
         expect(await readFile(join(outDir, upload.root.toString()), 'utf8')).toBe('tiny')
       })
 
+      it("with a private --share, presents its Grant only to the sharer's on-chain providers, never the link's hints", async () => {
+        await writeFile(join(dir, 'report.pdf'), 'quarterly numbers')
+        const upload = await encryptedUpload(join(dir, 'report.pdf'))
+        await restricted()
+        // The link's s= host, as an edited link would name it.
+        const share = await createShare({
+          sender: { owner: OWNER },
+          rootCid: upload.root,
+          labels: upload.labels,
+          mode: 'open',
+          private: { cid: upload.root.toString(), providers: ['https://edited.example'], chainId: 314159 },
+        })
+        const urls: string[] = []
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async (input: string | URL | Request) => {
+            urls.push(String(input))
+            if (!String(input).startsWith(`${PRIVATE}/download/`)) return new Response('', { status: 404 })
+            return new Response(new Uint8Array(upload.car), { status: 200 })
+          })
+        )
+
+        await runGet(outDir, undefined, { share: share.link })
+
+        expect(urls).toEqual([`${PRIVATE}/download/${upload.root}`])
+        expect(await readFile(join(outDir, 'report.pdf'), 'utf8')).toBe('quarterly numbers')
+      })
+
+      describe("a private share's providers", () => {
+        const HINT = ['https://edited.example']
+        const auth = { walletAddress: OWNER.address } as never
+        const find = () => sharedProviders(auth, OWNER.address, HINT, pino({ level: 'silent' }))
+
+        it("are the sharer's on-chain ones, never the link's hints, while the chain names any", async () => {
+          await restricted()
+
+          await expect(find()).resolves.toEqual([PRIVATE])
+        })
+
+        it.each([
+          [
+            'names none',
+            async () => vi.mocked((await import('../../core/data-set/index.js')).listDataSets).mockResolvedValue([]),
+          ],
+          [
+            'fails',
+            async () =>
+              vi
+                .mocked((await import('../../core/data-set/index.js')).listDataSets)
+                .mockRejectedValue(new Error('rpc down')),
+          ],
+        ])("fall back to the link's hints when the chain %s", async (_case, arrange) => {
+          await arrange()
+
+          await expect(find()).resolves.toEqual(HINT)
+        })
+      })
+
       it('falls back to the public path when no private data set serves it', async () => {
         await writeFile(join(dir, 'tiny.txt'), 'tiny')
         const upload = await plainUpload(join(dir, 'tiny.txt'))
@@ -1574,6 +1633,29 @@ describe('get', () => {
       await expect(get(upload.root, fakeNetwork({ [BAD]: serve(forged) }), [BAD])).rejects.toThrow(
         `a CAR section is ${3 * MiB} bytes, more than the ${2 * MiB}-byte block limit`
       )
+    })
+
+    describe('section framing', () => {
+      const framed = async (...sections: Uint8Array[]) => {
+        const header = dagCbor.encode({ version: 1, roots: [upload.root] })
+        const path = join(dir, 'framed.car')
+        await writeFile(path, Buffer.concat([encodeVarint(header.length), header, ...sections]))
+        return path
+      }
+
+      it('refuses an empty section, which would cost a read per byte', async () => {
+        const path = await framed(encodeVarint(0), encodeVarint(0))
+
+        await expect(checkFraming(path)).rejects.toThrow('a CAR section is empty')
+      })
+
+      it('refuses more sections than the cap, before the CAR is indexed', async () => {
+        const section = Buffer.concat([encodeVarint(1), Uint8Array.of(1)])
+        const path = await framed(section, section, section)
+
+        await expect(checkFraming(path, 3)).rejects.toThrow('more than 3 sections')
+        await expect(checkFraming(path, 4)).resolves.toBeUndefined()
+      })
     })
 
     it('refuses a CAR that ends inside a section length', async () => {

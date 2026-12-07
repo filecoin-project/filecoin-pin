@@ -468,8 +468,6 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
     }
 
     // Auto-skip IPNI on devnet (no IPNI infrastructure available) and when nothing is announced (--no-ipfs).
-    // Also for --private: Curio announces private pieces with metadata the validator does not read
-    // yet (a protocol for private advertisements is being agreed with IPNI), and `get` does not use IPNI for them.
     const skipIpniVerification =
       options.skipIpniVerification || !ipfsIndexing || options.private === true || synapse.chain.id === DEVNET_CHAIN_ID
 

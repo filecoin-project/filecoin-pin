@@ -62,6 +62,36 @@ describe('runGetShareLink', () => {
     expect(fetchVerifiedCar).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['a restricted link', { restricted: true }, 'filecoin-pin get --share <link> --access-key <access-key>'],
+    ['an open link', {}, 'filecoin-pin get --share <link>'],
+  ])('tells the recipient of %s to open a private upload with `get --share`', async (_, mode, command) => {
+    header.labels = pieceMetadata({ owner: OWNER.address, groupKeyId: GROUP_KEY }, { salt: newSalt() })
+    own.providers = ['https://a.test']
+    ranged.mockResolvedValueOnce(header.labels)
+    const printed: string[] = []
+    vi.spyOn(console, 'log').mockImplementation((line: string) => printed.push(line))
+
+    await runGetShareLink(ROOT, {
+      privateKey: OWNER_KEY,
+      network: 'calibration',
+      viewer: 'https://viewer.test/',
+      ...mode,
+    })
+
+    expect(printed.join('\n')).toContain(`The recipient opens it with: ${command}`)
+  })
+
+  it('prints no `get --share` instruction for a public upload', async () => {
+    header.labels = pieceMetadata({ owner: OWNER.address, groupKeyId: GROUP_KEY }, { salt: newSalt() })
+    const printed: string[] = []
+    vi.spyOn(console, 'log').mockImplementation((line: string) => printed.push(line))
+
+    await runGetShareLink(ROOT, { privateKey: OWNER_KEY, network: 'calibration', viewer: 'https://viewer.test/' })
+
+    expect(printed.join('\n')).not.toContain('The recipient opens it with')
+  })
+
   it("falls back to the whole piece, naming only the provider that served it, not the sharer's others", async () => {
     header.labels = pieceMetadata({ owner: OWNER.address, groupKeyId: GROUP_KEY }, { salt: newSalt() })
     own.providers = ['https://a.test', 'https://b.test']

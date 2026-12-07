@@ -43,6 +43,8 @@ export const MAX_CAR_BYTES = SIZE_CONSTANTS.MAX_UPLOAD_SIZE + 64 * 1024 * 1024
 export const MAX_BLOCK_BYTES = 2 * 1024 * 1024
 /** A section also holds its CID: a few dozen bytes for the hashes accepted here. */
 const MAX_SECTION_BYTES = MAX_BLOCK_BYTES + 256
+/** Most sections a stored CAR may hold: a full {@link MAX_CAR_BYTES} CAR of blocks averaging 8 KiB; real ones run 256 KiB to 1 MiB. */
+export const MAX_CAR_SECTIONS = 8 * 1024 * 1024
 export const DEFAULT_IPNI_INDEXER_URL = 'https://cid.contact'
 /** Trustless gateway CAR: depth-first, each block once (`dups=y` can inflate a response many times over). */
 export const CAR_ACCEPT = 'application/vnd.ipld.car;version=1;order=dfs;dups=n'
@@ -515,17 +517,22 @@ function decodeSectionLength(bytes: Uint8Array): [number, number] {
  * Walk the section framing of the CAR at `carPath` without reading any block: the header must
  * be CARv1 and no section may exceed {@link MAX_BLOCK_BYTES} plus its CID. `@ipld/car` buffers
  * a whole section before parsing it, so a forged length would otherwise pull the rest of the
- * file into memory. One small read per section; the file is already capped in size.
+ * file into memory. A section cannot be empty and there are at most `maxSections`, so a CAR of
+ * millions of tiny sections is refused before it is indexed. One small read per section; the
+ * file is already capped in size.
  */
-async function checkFraming(carPath: string): Promise<void> {
+export async function checkFraming(carPath: string, maxSections = MAX_CAR_SECTIONS): Promise<void> {
   const file = await open(carPath, 'r')
   try {
     const { size } = await file.stat()
     const head = new Uint8Array(10)
     let offset = 0
+    let sections = 0
     while (offset < size) {
+      if (++sections > maxSections) throw new CarVerifyError(`the CAR holds more than ${maxSections} sections`)
       const { bytesRead } = await file.read(head, 0, head.length, offset)
       const [length, varintBytes] = decodeSectionLength(head.subarray(0, bytesRead))
+      if (length === 0) throw new CarVerifyError('a CAR section is empty')
       if (length > MAX_SECTION_BYTES) {
         throw new CarVerifyError(`a CAR section is ${length} bytes, more than the ${MAX_BLOCK_BYTES}-byte block limit`)
       }

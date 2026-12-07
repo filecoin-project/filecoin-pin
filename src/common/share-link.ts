@@ -122,7 +122,17 @@ export function formatShareLink(
 ): string {
   const base = viewer.split('#')[0] ?? viewer
   let fragment = `v1/${rootCid.toString()}&d=${b64(payload)}`
-  if (providers != null && providers.length > 0) fragment += `&s=${providers.map(encodeURIComponent).join(',')}`
+  // Only hints `parseShareLink` would accept, so a link is never minted that its own reader refuses.
+  const hints = new Set<string>()
+  for (const provider of providers ?? []) {
+    try {
+      hints.add(providerUrl(provider))
+    } catch {
+      // Dropped: a plain-http, pathed or unparsable URL would make the whole link unreadable.
+    }
+  }
+  const kept = [...hints].slice(0, MAX_SHARE_PROVIDERS)
+  if (kept.length > 0) fragment += `&s=${kept.map(encodeURIComponent).join(',')}`
   if (accessKey != null) fragment += `&k=${accessKeyText(accessKey)}`
   return `${base}#${fragment}`
 }

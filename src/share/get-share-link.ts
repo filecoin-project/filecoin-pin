@@ -22,8 +22,8 @@ import {
   privateEnvelopeLabels,
   readEnvelopeLabels,
 } from '../common/envelope-labels.js'
-import { GRANT_LOGIN_COMMAND, ownerAuthorizations } from '../common/group-key.js'
-import { grantAuthorizations, loadGroupKeyGrants } from '../common/group-key-grant.js'
+import { GRANT_LOGIN_COMMAND } from '../common/group-key.js'
+import { loadGroupKeyGrants } from '../common/group-key-grant.js'
 import {
   type Authorizations,
   DISCOVERY_TIMEOUT_MS,
@@ -37,7 +37,7 @@ import {
 } from '../common/ipfs-car-fetch.js'
 import { type CreatedShare, createShare, type ShareMode, type ShareSender } from '../common/share-link.js'
 import type { SynapseSetupConfig } from '../core/synapse/index.js'
-import { addressOf, ownProviders, readOnlySynapse } from '../get/get.js'
+import { addressOf, ownProviders, privateAccessOf, readOnlySynapse } from '../get/get.js'
 import { type CLIAuthOptions, getCLILogger, parseCLIAuth } from '../utils/cli-auth.js'
 import { cancel, createSpinner, intro, outro } from '../utils/cli-helpers.js'
 
@@ -64,17 +64,8 @@ async function findPrivateUpload(
   chainId: number,
   logger: Logger
 ): Promise<{ labels: PieceMetadata; providers: string[]; target: string } | undefined> {
-  // The owner wallet authorizes itself; a session key presents its Grants.
-  let authorizations: Authorizations
-  if ('privateKey' in auth && auth.privateKey != null) {
-    const owner = privateKeyToAccount(auth.privateKey)
-    authorizations = ownerAuthorizations(() => readOnlySynapse(auth, address, logger), owner, logger)
-  } else if ('sessionKey' in auth && auth.sessionKey != null) {
-    const session = { sessionKey: auth.sessionKey, walletAddress: auth.walletAddress }
-    authorizations = grantAuthorizations(session, chainId)
-  } else {
-    throw new Error(SHARE_NEEDS_CREDENTIALS)
-  }
+  const authorizations = privateAccessOf(auth, address, logger, chainId)
+  if (authorizations == null) throw new Error(SHARE_NEEDS_CREDENTIALS)
   // What the link will ask for, and what is read here: the piece if named, else the root.
   const target = piece ?? cid.toString()
   let providers: string[]
