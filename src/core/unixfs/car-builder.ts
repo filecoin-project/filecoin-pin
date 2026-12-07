@@ -91,22 +91,25 @@ async function createCar(
     blockstoreOptions.logger = logger
   }
   const blockstore = new CARWritingBlockstore(blockstoreOptions)
+  // The file backend reports write errors (EACCES, ENOSPC) as an event; unheard, they crash the process.
+  const writeFailed = new Promise<never>((_, reject) => blockstore.on('error', reject))
+  writeFailed.catch(() => undefined)
 
   let rootCid: CID
   try {
     // Initialize blockstore (writes CAR header with placeholder)
-    await blockstore.initialize()
+    await Promise.race([blockstore.initialize(), writeFailed])
 
     // Create UnixFS instance with our blockstore
     const fs = unixfs({ blockstore })
 
     // Add content using the provided function
-    rootCid = await addContent(fs)
+    rootCid = await Promise.race([addContent(fs), writeFailed])
 
     logger?.info({ rootCid: rootCid.toString() }, `Content added to UnixFS`)
 
     // Finalize CAR (close writer, flush to disk)
-    await blockstore.finalize()
+    await Promise.race([blockstore.finalize(), writeFailed])
 
     // Update the root CID in the CAR file
     logger?.debug('Updating root CID in CAR file')
@@ -117,7 +120,8 @@ async function createCar(
       await fd.close()
     }
   } catch (err) {
-    await blockstore.cleanup()
+    // After a write error the writer's close never settles; don't wait on it.
+    await Promise.race([blockstore.cleanup(), writeFailed]).catch(() => undefined)
     await unlink(tempCarPath).catch(() => undefined)
     throw err
   }
