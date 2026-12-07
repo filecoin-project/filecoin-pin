@@ -13,7 +13,7 @@ import { Readable } from 'node:stream'
 import { authorizationHeader, type PieceMetadata } from '@filoz/keysmith'
 import { AddPiecesPermission, CreateDataSetPermission } from '@filoz/synapse-core/session-key'
 import { SIZE_CONSTANTS } from '@filoz/synapse-core/utils'
-import type { GetGrant, Synapse } from '@filoz/synapse-sdk'
+import type { Synapse, TransformSourceUrl } from '@filoz/synapse-sdk'
 import pc from 'picocolors'
 import pino, { type Logger } from 'pino'
 import type { Hex } from 'viem'
@@ -116,13 +116,20 @@ async function copyServiceUrls(synapse: Synapse, copies: readonly { providerId: 
 }
 
 /**
- * Signs a grant for one piece with the uploader's read claim, as that claim's bearer. Each call
- * signs a fresh request, valid for Keysmith's default few minutes.
+ * Adds a grant for the piece to a pull source URL, as the userinfo `FOC%20Grant:<token>@` that Curio forwards to
+ * the source provider as basic auth. The grant is signed with the uploader's read claim, as that claim's bearer,
+ * and is valid for Keysmith's default few minutes, so each call signs a fresh one.
  */
-function grantSigner(bearer: OwnerSigner, groupKey: OwnerGroupKey): GetGrant | undefined {
+function grantSigner(bearer: OwnerSigner, groupKey: OwnerGroupKey): TransformSourceUrl | undefined {
   const claim = groupKey.readClaim
   if (claim == null) return undefined
-  return (pieceCid) => authorizationHeader(bearer, claim, { pieceCid: pieceCid.bytes })
+  return async (url, pieceCid) => {
+    const header = await authorizationHeader(bearer, claim, { pieceCid: pieceCid.bytes })
+    const withGrant = new URL(url)
+    withGrant.username = 'FOC%20Grant'
+    withGrant.password = header.slice('FOC-Grant '.length)
+    return withGrant.toString()
+  }
 }
 
 /**
@@ -228,8 +235,8 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
   const cleanupSignals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const
   // Declared here so the finally below zeroes its key on every exit path.
   let groupKey: OwnerGroupKey | undefined
-  // A private upload's secondary copies pull from the primary's /download, each with a fresh grant.
-  let getGrant: GetGrant | undefined
+  // A private upload's secondary copies pull from the primary's /download, each URL carrying a fresh grant.
+  let transformSourceUrl: TransformSourceUrl | undefined
 
   try {
     // Checked by keysmith's rules before any signature or upload.
@@ -311,14 +318,17 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
       const signer = ownerSigner(synapse)
       if (signer != null) {
         spinner.start('Deriving the encryption key from the owner wallet...')
-        groupKey = await ownerGroupKey(synapse, signer, logger, group, undefined, { readClaim: options.private === true })
+        groupKey = await ownerGroupKey(synapse, signer, logger, group, undefined, {
+          readClaim: options.private === true,
+        })
         spinner.stop(`${pc.green('✓')} Encryption key derived`)
-        if (options.private === true) getGrant = grantSigner(signer, groupKey)
+        if (options.private === true) transformSourceUrl = grantSigner(signer, groupKey)
       } else if ('sessionKey' in config && config.sessionKey != null) {
         spinner.start("Opening this session key's group key Grant...")
         groupKey = await sessionGroupKey(synapse, config.sessionKey, group, logger)
         spinner.stop(`${pc.green('✓')} Group key Grant opened`)
-        if (options.private === true) getGrant = grantSigner(privateKeyToAccount(config.sessionKey as Hex), groupKey)
+        if (options.private === true)
+          transformSourceUrl = grantSigner(privateKeyToAccount(config.sessionKey as Hex), groupKey)
       } else {
         // A plain Error, so the catch below prints it (a CliFatal is taken as already shown).
         throw new Error(OWNER_WALLET_REQUIRED)
@@ -497,7 +507,7 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
       ...(pieceMetadata && { pieceMetadata }),
       ...(effectiveDataSetMetadata && { metadata: effectiveDataSetMetadata }),
       ...(options.copies != null && { copies: options.copies }),
-      ...(getGrant != null && { getGrant }),
+      ...(transformSourceUrl != null && { transformSourceUrl }),
     }
     if (contextSelection.providerIds) {
       uploadOptions.providerIds = contextSelection.providerIds
