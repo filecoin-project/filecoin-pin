@@ -32,7 +32,7 @@ export interface GcsObject {
 
 /** `gs://bucket[/prefix]`, or null when the argument is not a gs:// URL. */
 export function parseGcsUrl(source: string): { bucket: string; prefix: string } | null {
-  const match = source.match(/^gs:\/\/([^/]+)\/?(.*)$/)
+  const match = source.match(/^gs:\/\/([^/]+)\/?(.*)$/s)
   if (match == null) return null
   return { bucket: match[1] ?? '', prefix: match[2] ?? '' }
 }
@@ -102,7 +102,9 @@ export async function stageGcsObject(
   fetchFn: GcsFetch,
   generation: string
 ): Promise<StagedMember> {
-  const { bucket, prefix: name } = parseGcsUrl(url) ?? { bucket: '', prefix: '' }
+  const parsed = parseGcsUrl(url)
+  if (parsed == null) throw new Error(`not a gs:// object URL: ${url}`)
+  const { bucket, prefix: name } = parsed
   const mediaUrl = `${API}/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(name)}?alt=media&generation=${generation}`
   let res: Response
   try {

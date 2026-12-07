@@ -67,6 +67,10 @@ describe('parseGcsUrl', () => {
     expect(parseGcsUrl('gs://county-a/scans/2024/')).toEqual({ bucket: 'county-a', prefix: 'scans/2024/' })
   })
 
+  it('keeps line separators in an object name', () => {
+    expect(parseGcsUrl('gs://county-a/a\u2028b')).toEqual({ bucket: 'county-a', prefix: 'a\u2028b' })
+  })
+
   it('returns null for anything else, so the argument reads as a CID list file', () => {
     expect(parseGcsUrl('cids.txt')).toBeNull()
     expect(parseGcsUrl('s3://bucket')).toBeNull()
