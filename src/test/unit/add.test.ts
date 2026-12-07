@@ -1091,17 +1091,19 @@ describe('Add Command', () => {
         await runAdd({ ...auth, filePath: testFile, private: true })
 
         const { performUpload } = await import('../../common/upload-flow.js')
-        const getGrant = vi.mocked(performUpload).mock.calls[0]?.[3]?.getGrant
-        expect(getGrant).toBeTypeOf('function')
+        const transformSourceUrl = vi.mocked(performUpload).mock.calls[0]?.[3]?.transformSourceUrl
+        expect(transformSourceUrl).toBeTypeOf('function')
         const piece = CID.parse('bafkzcibcgmcfzo4vnay2rysh5udpp4ut7lprug3enpwikqvmnjgnekjjcnrwsjy')
-        expect(await getGrant?.(piece as never)).toMatch(/^FOC-Grant [A-Za-z0-9_-]+$/)
+        expect(await transformSourceUrl?.(`https://sp1.test/download/${piece}`, piece as never)).toMatch(
+          /^https:\/\/FOC%20Grant:[A-Za-z0-9_-]+@sp1\.test\/download\//
+        )
       })
 
-      it('passes no getGrant for an encrypted upload that is not private', async () => {
+      it('passes no transformSourceUrl for an encrypted upload that is not private', async () => {
         await runAdd({ ...auth, filePath: testFile, encrypt: true })
 
         const { performUpload } = await import('../../common/upload-flow.js')
-        expect(vi.mocked(performUpload).mock.calls[0]?.[3]).not.toHaveProperty('getGrant')
+        expect(vi.mocked(performUpload).mock.calls[0]?.[3]).not.toHaveProperty('transformSourceUrl')
       })
 
       it('refuses read in --data-set-metadata on a plain upload too', async () => {
@@ -1177,9 +1179,11 @@ describe('Add Command', () => {
         await runAdd({ ...session, filePath: testFile, private: true })
 
         const { performUpload } = await import('../../common/upload-flow.js')
-        const getGrant = vi.mocked(performUpload).mock.calls[0]?.[3]?.getGrant
+        const transformSourceUrl = vi.mocked(performUpload).mock.calls[0]?.[3]?.transformSourceUrl
         const piece = CID.parse('bafkzcibcgmcfzo4vnay2rysh5udpp4ut7lprug3enpwikqvmnjgnekjjcnrwsjy')
-        expect(await getGrant?.(piece as never)).toMatch(/^FOC-Grant [A-Za-z0-9_-]+$/)
+        expect(await transformSourceUrl?.(`https://sp1.test/download/${piece}`, piece as never)).toMatch(
+          /^https:\/\/FOC%20Grant:[A-Za-z0-9_-]+@sp1\.test\/download\//
+        )
       })
 
       it("reuses only the Grant's group key, and only when its data sets agree with the Grant", async () => {
