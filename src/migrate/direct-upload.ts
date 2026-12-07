@@ -556,11 +556,8 @@ export async function runDirectUpload(
           storedBytes += stored.size
           db.recordUploadParked(sub.subPieceCid, ctx.providerId, role, ctx.dataSetId)
           // Same fanout as the main loop, or a store that only lands on the last
-          // attempt leaves the secondaries without a copy. Flush check after, as
-          // in the main loop, so a long retry pass cannot age its own early
-          // re-stores past the GC window.
+          // attempt leaves the secondaries without a copy.
           queuePulls(sub.subPieceCid)
-          await maybeFlush(false)
         } catch (err) {
           if (err instanceof CommPMismatchError) {
             db.markUploadFailed(sub.subPieceCid, ctx.providerId, role, err.message)
