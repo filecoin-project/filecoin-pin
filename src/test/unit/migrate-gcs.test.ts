@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -9,6 +10,7 @@ import { createCarFromPath } from '../../core/unixfs/car-builder.js'
 import { MigrationDB } from '../../migrate/db.js'
 import {
   adcFetch,
+  carBytesBound,
   type GcsFetch,
   gcsSource,
   listGcsObjects,
@@ -116,6 +118,20 @@ describe('stageGcsObject', () => {
   })
   afterEach(async () => {
     await rm(dir, { recursive: true, force: true })
+  })
+
+  it('stages no more than the reservation bound for an object of the listed size', async () => {
+    for (const size of [0, 1, 2 ** 20, 2 ** 20 + 1, 3 * 2 ** 20 + 7]) {
+      let counted = 0
+      await stageGcsObject(
+        'gs://bk/x',
+        dir,
+        { onBytes: (d) => (counted += d) },
+        fakeBucket({ x: randomBytes(size) }),
+        'g1'
+      )
+      expect(counted).toBeLessThanOrEqual(carBytesBound(size))
+    }
   })
 
   it('imports an object to the same root CID `add` gives the same bytes', async () => {

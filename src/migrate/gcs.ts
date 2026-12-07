@@ -85,6 +85,9 @@ export async function listGcsObjects(
   return objects
 }
 
+/** Upper bound on an object's member CAR: header, plus a CID and length per 1 MiB leaf and a root link for each. */
+export const carBytesBound = (size: number): number => size + 128 * (Math.ceil(size / 2 ** 20) + 1)
+
 const noopSink = { write: async () => undefined, end: async () => undefined }
 
 /**
@@ -159,7 +162,7 @@ export function gcsSource(db: MigrationDB, fetchFn: GcsFetch): MemberSource {
       db.dropOrphanedSourcePieces()
       return db.pendingSources()
     },
-    size: (url) => db.sourceSize(url),
+    size: (url) => carBytesBound(db.sourceSize(url)),
     stage: (url, memberDir, opts) => stageGcsObject(url, memberDir, opts, fetchFn, db.sourceGeneration(url)),
     recordSuccess: (url, member) => db.recordSourceSuccess(url, member),
     recordFailure: (url, error, category) => db.recordSourceFailure(url, error, category),

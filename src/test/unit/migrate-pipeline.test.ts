@@ -15,7 +15,7 @@ import type { DirectUploadDeps, UploadContextLike } from '../../migrate/direct-u
 import { type GcsFetch, gcsSource, listGcsObjects } from '../../migrate/gcs.js'
 import { migrateIncomplete } from '../../migrate/migrate.js'
 import type { BinBuilder } from '../../migrate/pack-cars.js'
-import { type MigrateRunOptions, runMigrate, stagingBudget } from '../../migrate/run-migrate.js'
+import { type MemberSource, type MigrateRunOptions, runMigrate, stagingBudget } from '../../migrate/run-migrate.js'
 import { stageMember } from '../../migrate/verify-car.js'
 
 // Exercises the budget-clocked pipeline end to end with fake network edges:
@@ -752,6 +752,120 @@ describe('runMigrate pipeline', () => {
         h.deps
       )
       expect(summary.pieces).toMatchObject({ total: 6, succeeded: 6 })
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it('reserves CAR framing so workers that start at the download ceiling together still finish', async () => {
+    const reads: string[] = []
+    const bucketFetch: GcsFetch = async (url) => {
+      const name = decodeURIComponent(new URL(url).pathname.split('/o/')[1] ?? '')
+      reads.push(name)
+      return new Response(new Uint8Array(100_000).fill(name.charCodeAt(0)))
+    }
+    // Hard cap 200 KB: two 100 KB objects fill it exactly before CAR framing.
+    const h = await harness({ cids: [], budgetBytes: 300_000, packTargetBytes: 100_000 })
+    try {
+      h.db.addSources(['a', 'b'].map((n) => ({ url: `gs://bk/${n}`, size: 100_000, generation: '1', crc32c: n })))
+      const summary = await runMigrate(
+        h.db,
+        { ...h.options, concurrency: 2, gateways: [], source: gcsSource(h.db, bucketFetch) },
+        h.deps
+      )
+      expect(summary.pieces).toMatchObject({ total: 2, succeeded: 2, pending: 0 })
+      expect(reads.sort()).toEqual(['a', 'b'])
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it('records a real download error even when a sibling holds the budget over its ceiling', async () => {
+    const signal = () => {
+      let resolve: () => void = () => undefined
+      const promise = new Promise<void>((r) => {
+        resolve = r
+      })
+      return { promise, resolve }
+    }
+    const [bStarted, aReported, bReported, aOver, bDone] = [signal(), signal(), signal(), signal(), signal()]
+    const attempts = { a: 0, b: 0 }
+    const h = await harness({ cids: [], budgetBytes: 300_000, packTargetBytes: 100_000 })
+    // Hard cap 200 KB: `a` alone runs to 210 KB and holds it while `b` fails for an unrelated reason.
+    const source: MemberSource = {
+      pending: () => ['a', 'b'],
+      async stage(item, _dir, opts) {
+        attempts[item as 'a' | 'b']++
+        const onBytes = opts.onBytes ?? (() => undefined)
+        if (item === 'a') {
+          await bStarted.promise
+          onBytes(100_000)
+          aReported.resolve()
+          await bReported.promise
+          try {
+            onBytes(110_000)
+          } catch (err) {
+            aOver.resolve()
+            await bDone.promise
+            onBytes(-210_000)
+            throw err
+          }
+        }
+        if (attempts.b > 1) throw new Error('socket hang up')
+        bStarted.resolve()
+        await aReported.promise
+        onBytes(40_000)
+        bReported.resolve()
+        await aOver.promise
+        try {
+          onBytes(-40_000)
+        } finally {
+          bDone.resolve()
+        }
+        throw new Error('socket hang up')
+      },
+      recordSuccess: () => true,
+      recordFailure: (item, error, category) => failures.push({ item, error, category }),
+    }
+    const failures: Array<{ item: string; error: string; category: string }> = []
+    try {
+      await runMigrate(h.db, { ...h.options, concurrency: 2, source }, h.deps)
+      expect(failures).toContainEqual({ item: 'b', error: 'socket hang up', category: 'other' })
+      expect(attempts.b).toBe(1)
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it('frees a duplicate object before waking the workers parked behind it', async () => {
+    const same = new Uint8Array(143_000).fill(1)
+    const objects: Record<string, Uint8Array<ArrayBuffer>> = {
+      orig: same,
+      alias: same,
+      zfresh: new Uint8Array(143_000).fill(2),
+    }
+    const reads: string[] = []
+    const bucketFetch: GcsFetch = async (url) => {
+      const name = decodeURIComponent(new URL(url).pathname.split('/o/')[1] ?? '')
+      reads.push(name)
+      return new Response(objects[name] ?? null)
+    }
+    const listed = (names: string[]) =>
+      names.map((n) => ({ url: `gs://bk/${n}`, size: 143_000, generation: '1', crc32c: n }))
+    const h = await harness({ cids: [], budgetBytes: 300_000, packTargetBytes: 100_000 })
+    try {
+      const opts = { ...h.options, concurrency: 2, gateways: [], source: gcsSource(h.db, bucketFetch) }
+      h.db.addSources(listed(['orig']))
+      await runMigrate(h.db, opts, h.deps)
+      reads.length = 0
+      h.db.addSources(listed(['alias', 'zfresh']))
+      const summary = await runMigrate(h.db, opts, h.deps)
+      expect(reads).toEqual(['alias', 'zfresh'])
+      expect(summary.pieces).toMatchObject({ pending: 0, failed: 0 })
+      expect(migrateIncomplete(summary)).toBe(false)
     } finally {
       h.db.close()
       await rm(h.dir, { recursive: true, force: true })
