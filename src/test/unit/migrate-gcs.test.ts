@@ -607,17 +607,6 @@ describe('MigrationDB object sources', () => {
     db.close()
   })
 
-  it("lists only the objects recorded under the run's own --encrypt mode", () => {
-    const db = new MigrationDB(':memory:', 'test:0xabc')
-    db.addSources([{ url: 'gs://secret/a.bin', size: 10, generation: '1', crc32c: 'a' }], KEY_A)
-    db.addSources([{ url: 'gs://other/b.bin', size: 10, generation: '1', crc32c: 'b' }], KEY_B)
-    db.addSources([{ url: 'gs://public/c.bin', size: 10, generation: '1', crc32c: 'c' }])
-    expect(db.pendingSources()).toEqual(['gs://public/c.bin'])
-    expect(db.pendingSources(KEY_A)).toEqual(['gs://secret/a.bin'])
-    expect(db.pendingSources(KEY_B)).toEqual(['gs://other/b.bin'])
-    db.close()
-  })
-
   it('drops the old entry when an object is staged again under a new CID', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
     db.addSources([obj('a.pdf')], KEY_A)
@@ -737,21 +726,23 @@ describe('MigrationDB object sources', () => {
       /gs:\/\/b\/a\.pdf was migrated without --encrypt.*different --db/
     )
     expect(db.sources().map((s) => s.url)).toEqual(['gs://b/a.pdf'])
-    db.addSources([{ url: 'gs://other/x.pdf', size: 10, generation: '1', crc32c: 'x' }], KEY_A)
-    expect(() => db.addSources([{ url: 'gs://other/x.pdf', size: 10, generation: '1', crc32c: 'x' }])).toThrow(
-      /gs:\/\/other\/x\.pdf was migrated with --encrypt/
-    )
+    db.close()
+  })
+
+  it("refuses the other mode while a deleted object's staged member is left", () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.dropUnlistedSources(new Set(['gs://b/new.pdf']))
+    expect(() => db.addSources([obj('new.pdf')], KEY_A)).toThrow(/gs:\/\/b\/a\.pdf was migrated without --encrypt/)
+    expect(db.donePiecesFreeForPacking().map((p) => p.cid)).toEqual(['bafkreia'])
     db.close()
   })
 
   it('records the group key id each object was encrypted under', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
     db.addSources([obj('a.pdf')], KEY_A)
-    db.addSources([obj('b.pdf')])
-    expect(db.sources().map((s) => [s.url, s.groupKeyId])).toEqual([
-      ['gs://b/a.pdf', KEY_A],
-      ['gs://b/b.pdf', null],
-    ])
+    expect(db.sources().map((s) => [s.url, s.groupKeyId])).toEqual([['gs://b/a.pdf', KEY_A]])
     db.close()
   })
 

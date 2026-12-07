@@ -262,7 +262,7 @@ export function gcsSource(db: MigrationDB, fetchFn: GcsFetch, encryptTarget?: Wr
     pending: () => {
       // After the startup sweep, which can return an old version's piece to pending.
       db.dropOrphanedSourcePieces()
-      return db.pendingSources(encryptTarget?.ref.groupKeyId)
+      return db.pendingSources()
     },
     size: (url) => carBytesBound(db.sourceSize(url)),
     stage: (url, memberDir, opts) =>

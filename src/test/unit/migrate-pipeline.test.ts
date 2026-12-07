@@ -461,27 +461,6 @@ describe('runMigrate pipeline', () => {
     }
   }, 10_000)
 
-  it("never stages another source's unfinished --encrypt objects in a plain run", async () => {
-    const reads: string[] = []
-    const bucketFetch: GcsFetch = async (url) => {
-      reads.push(decodeURIComponent(new URL(url).pathname.split('/o/')[1] ?? ''))
-      return new Response(new Uint8Array(1200))
-    }
-    const h = await harness({ cids: [], budgetBytes: 100_000, packTargetBytes: 1000 })
-    try {
-      // An interrupted `migrate gs://secret --encrypt`, then `migrate gs://public` on the same db.
-      h.db.addSources([{ url: 'gs://secret/a.bin', size: 1200, generation: '1', crc32c: 'a' }], GROUP_KEY)
-      h.db.addSources([{ url: 'gs://public/b.bin', size: 1200, generation: '1', crc32c: 'b' }])
-      await runMigrate(h.db, { ...h.options, gateways: [], source: gcsSource(h.db, bucketFetch) }, h.deps)
-
-      expect(reads).toEqual(['b.bin'])
-      expect(h.db.sources().find((s) => s.url === 'gs://secret/a.bin')?.cid).toBeNull()
-    } finally {
-      h.db.close()
-      await rm(h.dir, { recursive: true, force: true })
-    }
-  }, 10_000)
-
   it('stages an encrypted object when its temporary copy and its CAR fit under the ceiling', async () => {
     // hardCap is 3000. The 1200-byte object peaks under it (temporary copy plus CAR), and the copy
     // is gone before packing, so only the CAR counts toward the solo-assembly reserve.
