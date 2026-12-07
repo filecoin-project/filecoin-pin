@@ -8,7 +8,7 @@ This page explains the pipeline and the guarantees behind it. `backup` and `migr
 
 ## Migrating a GCS bucket
 
-`filecoin-pin migrate gs://<bucket>[/<prefix>]` reads objects straight from a Google Cloud Storage bucket instead of a CID list. Each object is imported as one UnixFS file with the same settings as `add` (CIDv1, raw leaves), so the CID matches what `add` gives the same bytes, and then goes through the same pack, upload, and commit stages below. `--gateway` does not apply.
+`filecoin-pin migrate gs://<bucket>[/<prefix>]` reads objects straight from a Google Cloud Storage bucket instead of a CID list. Each object is imported as one UnixFS file with the same settings as `add` (CIDv1, raw leaves), so the CID matches what `add` gives the same bytes (`add` refuses a file that is itself a CAR; this imports it as a plain file), and then goes through the same pack, upload, and commit stages below. `--gateway` does not apply.
 
 Credentials come from [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials): run `gcloud auth application-default login`, or set `GOOGLE_APPLICATION_CREDENTIALS` to a service account key. Read access to the bucket (`roles/storage.objectViewer`) is enough. For a Requester Pays bucket, set a quota project (`gcloud auth application-default set-quota-project`, or `GOOGLE_CLOUD_QUOTA_PROJECT`) to bill the reads to. Objects encrypted with a customer-supplied key (CSEK) cannot be read.
 

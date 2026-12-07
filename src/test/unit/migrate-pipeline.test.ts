@@ -738,7 +738,7 @@ describe('runMigrate pipeline', () => {
   }, 10_000)
 
   it('releases the part of a reservation an object did not use', async () => {
-    // Listed at 90 KB, served as 10 KB: what GCS does when it strips an outer gzip layer.
+    // Listed at 90 KB, staged as 10 KB: a listing can overstate what the import writes.
     const bucketFetch: GcsFetch = async (url) =>
       new Response(new Uint8Array(10_000).fill(new URL(url).pathname.charCodeAt(new URL(url).pathname.length - 1)))
     const names = ['a', 'b', 'c', 'd', 'e', 'f']
