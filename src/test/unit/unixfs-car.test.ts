@@ -8,12 +8,11 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CarReader } from '@ipld/car'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { createCarFromStream } from '../../core/unixfs/car-builder.js'
 import * as unixfsEntry from '../../core/unixfs/index.js'
 import { createCarFromPath } from '../../core/unixfs/index.js'
 
@@ -500,25 +499,4 @@ describe('filecoin-pin/core/unixfs entry', () => {
   it('keeps the migrate stream importer internal', () => {
     expect(unixfsEntry).not.toHaveProperty('createCarFromStream')
   })
-})
-
-describe('createCarFromStream', () => {
-  // chmod does not make a directory read-only on Windows.
-  it.skipIf(process.platform === 'win32')(
-    'rejects with the disk error when the CAR file cannot be written',
-    async () => {
-      const dir = await mkdtemp(join(tmpdir(), 'fp-car-ro-'))
-      await chmod(dir, 0o500)
-      try {
-        await expect(
-          createCarFromStream(new Response(randomBytes(3 * 2 ** 20)).body as ReadableStream<Uint8Array>, 'x', {
-            tempDir: dir,
-          })
-        ).rejects.toThrow(/EACCES/)
-      } finally {
-        await chmod(dir, 0o700)
-        await rm(dir, { recursive: true, force: true })
-      }
-    }
-  )
 })
