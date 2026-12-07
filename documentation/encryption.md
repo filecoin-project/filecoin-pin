@@ -47,7 +47,7 @@ Filecoin Pin also uses [Private Data Set](glossary.md#private-data-set), [Encryp
 | | `add --encrypt` | `add --private` |
 | --- | --- | --- |
 | Encrypted on your machine | Yes | Yes (`--private` implies `--encrypt`) |
-| Who can download the ciphertext | Anyone, by its root CID, from gateways and providers | The Owner and Grant holders, from the provider's authenticated `/download/` path |
+| Who can download the ciphertext | Anyone, by its root CID, from gateways and providers | The Owner, Grant holders and Share Link holders, from the provider's authenticated `/download/` path |
 | Who can read the content | The Owner, Grant holders, Share Link holders | The same |
 | Kind of data set | [Public encrypted](#three-kinds-of-data-set) | [Private](glossary.md#private-data-set) |
 | How `get` finds it | [IPNI](glossary.md#ipni) and the Owner's data sets | The Owner's private data sets |
@@ -105,7 +105,7 @@ filecoin-pin login --group team/design                        # one group
 
 The Grant opens only with the session key it was made for, so it is not a secret on its own, but it does reveal public metadata (the Owner, the session address, the group key id, the group and the expiry). `login` saves it in `session.env` as `GROUP_KEY_ID` and `GROUP_KEY_GRANT`; the key it opens is never stored. `login` refuses a Grant wider than it asked for (another group, or more delegation than `--delegation-depth`). The CLI checks the Grant on import and every time it uses it: the signatures, that it was wrapped to this session key, the Owner (`WALLET_ADDRESS`), the network, the group key, and the expiry.
 
-Session-key mode needs the console, so it works on Mainnet and Calibration only. On devnet or a custom RPC, use owner mode.
+Session-key mode needs the console, which issues Grants on Mainnet and Calibration. On devnet, set `CONSOLE_URL` to a console you run; on a custom RPC, use owner mode.
 
 ### Where the Grant comes from
 
@@ -182,7 +182,7 @@ A single file's size is visible to within a few hundred bytes. The piece's `name
 - **Oldest valid group key wins.** When an Owner has several group keys, the CLI groups the live data sets by `foc/gkid`, skips a group key whose data sets disagree on `foc/kc`, are not `foc/enc: "1"`, or whose id is not canonical, and uses the one holding the lowest data set id. Public encrypted and private data sets count alike. A session key always writes under its Grants' group key, and refuses if that group key's data sets disagree with the Grant.
 - **`--no-ipfs` uploads can't be fetched by root CID.** They are not announced to IPNI and the provider doesn't build an `/ipfs` index for them. For an `--encrypt` upload, download the piece by its [Piece CID](glossary.md#piece-cid) from the provider's [`/public/<piece-cid>` endpoint](glossary.md#piece-retrieval) and run `decrypt` on it; for a `--private` one, use `get --piece`.
 - **A fresh upload may not be found right away.** cid.contact caches a miss for a while, so a `get` soon after upload can fail; try again later. See the [Content Routing FAQ](content-routing-faq.md#how-long-does-an-ipni-indexer-cache-results). A private upload is found through the Owner's data sets instead.
-- **Size.** One upload holds about 1 GiB; larger input is refused before it is encrypted.
+- **Size.** One upload holds up to about 63.5 GiB (the Synapse upload limit); larger input is refused before it is encrypted.
 - **Restrictions.**
   - `--private` refuses `--egress-provider beam`.
   - `--no-ipfs` refuses `--get-share-link` and `--get-share-link-restricted`.
@@ -191,7 +191,7 @@ A single file's size is visible to within a few hundred bytes. The piece's `name
 
 ## Sharing
 
-The CLI shares individual uploads with other suitably authorized session keys (via `login`) or with anyone on the Internet via Share Links.
+The CLI shares uploads with other suitably authorized session keys (via `login`) or with anyone on the Internet via Share Links.
 
 **Share Links and Access Keys:**
 
