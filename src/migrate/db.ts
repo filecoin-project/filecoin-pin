@@ -325,14 +325,15 @@ export class MigrationDB {
     })
   }
 
-  /** Unfinished bucket pieces no object maps to: nothing re-queues them, so they would fail every later run. */
-  dropOrphanedSourcePieces(): void {
+  /** Unfinished bucket pieces no object maps to (just `cid`, when given): nothing re-queues them, so they would fail every later run. */
+  dropOrphanedSourcePieces(cid: string | null = null): void {
     this.#db
       .prepare(
         `DELETE FROM pieces WHERE scope = ? AND gateway = 'gcs' AND status IN ('pending', 'failed', 'oversized')
+           AND (? IS NULL OR cid = ?)
            AND NOT EXISTS (SELECT 1 FROM sources o WHERE o.scope = pieces.scope AND o.cid = pieces.cid)`
       )
-      .run(this.scope)
+      .run(this.scope, cid, cid)
   }
 
   sourceSize(url: string): number {
@@ -365,6 +366,9 @@ export class MigrationDB {
    */
   recordSourceSuccess(url: string, member: StagedMemberInfo & { cid: string }): boolean {
     return this.#transaction(() => {
+      const previous = this.#db.prepare('SELECT cid FROM sources WHERE scope = ? AND url = ?').get(this.scope, url) as
+        | { cid: string | null }
+        | undefined
       this.addCids([member.cid])
       const { status } = this.#db
         .prepare('SELECT status FROM pieces WHERE scope = ? AND cid = ?')
@@ -377,7 +381,7 @@ export class MigrationDB {
            WHERE scope = ? AND url = ?`
         )
         .run(member.cid, new Date().toISOString(), this.scope, url)
-      this.dropOrphanedSourcePieces()
+      if (previous?.cid != null && previous.cid !== member.cid) this.dropOrphanedSourcePieces(previous.cid)
       return fresh
     })
   }

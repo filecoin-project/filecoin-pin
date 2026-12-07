@@ -458,6 +458,20 @@ describe('MigrationDB object sources', () => {
     db.close()
   })
 
+  it('sweeps only the replaced CID when an object imports, not the whole scope', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf'), obj('x.pdf')])
+    db.recordSourceSuccess('gs://b/x.pdf', { ...MEMBER, cid: 'bafkreix', url: 'gs://b/x.pdf' })
+    db.resetPieceToPending('bafkreix')
+    // x.pdf is deleted: its unfinished piece is an orphan the next listing sweeps.
+    db.dropUnlistedSources(new Set(['gs://b/a.pdf']))
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    expect(db.counts()).toMatchObject({ total: 2, pending: 1 })
+    db.addSources([obj('a.pdf')])
+    expect(db.counts()).toMatchObject({ total: 1, pending: 0 })
+    db.close()
+  })
+
   it('keeps the last imported CID until the new generation lands', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
     db.addSources([obj('a.pdf')])
