@@ -13,7 +13,7 @@ import { describe, expect, it } from 'vitest'
 import { MigrationDB } from '../../migrate/db.js'
 import type { DirectUploadDeps, UploadContextLike } from '../../migrate/direct-upload.js'
 import { type GcsFetch, gcsSource, listGcsObjects } from '../../migrate/gcs.js'
-import { migrateIncomplete } from '../../migrate/migrate.js'
+import { migrateIncomplete, resolveMigratePaths } from '../../migrate/migrate.js'
 import type { BinBuilder } from '../../migrate/pack-cars.js'
 import { type MemberSource, type MigrateRunOptions, runMigrate, stagingBudget } from '../../migrate/run-migrate.js'
 import { stageMember } from '../../migrate/verify-car.js'
@@ -867,6 +867,76 @@ describe('runMigrate pipeline', () => {
       expect(summary.pieces).toMatchObject({ pending: 0, failed: 0 })
       expect(migrateIncomplete(summary)).toBe(false)
     } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it("never stages, packs, uploads or commits another listing's leftovers", async () => {
+    const h = await harness({ cids: [], budgetBytes: 100_000, packTargetBytes: 1000 })
+    const owner = { network: 'calibration', owner: '0xabc' }
+    const dbPath = join(h.dir, 'migrate-gcs.db')
+    const a = resolveMigratePaths(h.dir, owner, dbPath, { bucket: 'a', prefix: '' })
+    const b = resolveMigratePaths(h.dir, owner, dbPath, { bucket: 'b', prefix: '' })
+    for (const d of [a.memberDir, a.carStore, b.memberDir, b.carStore]) await mkdir(d, { recursive: true })
+    const dbA = new MigrationDB(dbPath, a.dbScope)
+    const dbB = new MigrationDB(dbPath, b.dbScope)
+    // gs://a was interrupted with a staged member, a built piece, and a parked upload.
+    const staged = join(a.memberDir, 'a1.car')
+    await writeFile(staged, new Uint8Array(600))
+    const member = async (cid: string, memberCarPath: string) => ({
+      cid,
+      pieceCid: await cidFor(`piece-${cid}`),
+      rawSize: 600,
+      gateway: 'gcs',
+      url: `gs://a/${cid}`,
+      memberCarPath,
+      memberSha256: createHash('sha256').update(new Uint8Array(600)).digest('hex'),
+    })
+    dbA.addSources(['a1', 'a2', 'a3'].map((n) => ({ url: `gs://a/${n}`, size: 600, generation: '1', crc32c: n })))
+    dbA.recordSourceSuccess('gs://a/a1', await member('a1', staged))
+    const built: string[] = []
+    for (const n of ['a2', 'a3']) {
+      dbA.recordSourceSuccess(`gs://a/${n}`, await member(n, join(a.memberDir, `${n}.car`)))
+      const subPieceCid = await cidFor(`bin-${n}`)
+      const carPath = join(a.carStore, `${subPieceCid}.car`)
+      await writeFile(carPath, new Uint8Array(600))
+      dbA.recordBuiltSubPiece({
+        subPieceCid,
+        assembledCarLength: 600,
+        targetSizeBytes: 1000,
+        carPath,
+        assembledSha256: 'sha',
+        members: [{ cid: n, rawSize: 600, sha256: null }],
+      })
+      built.push(subPieceCid)
+    }
+    dbA.recordUploadParked(built[1] ?? '', 'p1', 'primary', '7')
+
+    const bucketFetch: GcsFetch = async (url) =>
+      new URL(url).pathname.endsWith('/o') ? Response.json({ items: [] }) : new Response(new Uint8Array(700).fill(7))
+    try {
+      dbB.addSources([{ url: 'gs://b/b1', size: 700, generation: '1', crc32c: 'b1' }])
+      const opts = {
+        ...h.options,
+        gateways: [],
+        memberDir: b.memberDir,
+        carStore: b.carStore,
+        stagingDir: b.stagingDir,
+      }
+      const summary = await runMigrate(dbB, { ...opts, source: gcsSource(dbB, bucketFetch) }, h.deps)
+      expect(summary.pieces).toMatchObject({ total: 1, succeeded: 1 })
+      expect(h.events.filter((e) => e.startsWith('store:'))).toHaveLength(1)
+      for (const sub of built) expect(h.events).not.toContain(`store:${sub}`)
+      expect(h.events.filter((e) => e.startsWith('commit:'))).toEqual(['commit:1'])
+      expect(dbA.donePiecesFreeForPacking().map((p) => p.cid)).toEqual(['a1'])
+      expect(dbA.subPiecesNeedingUpload('p1').map((s) => s.subPieceCid)).toEqual([built[0]])
+      expect(dbA.parkedUploads('p1').map((u) => u.subPieceCid)).toEqual([built[1]])
+      expect((await readdir(a.memberDir)).sort()).toEqual(['a1.car'])
+      expect((await readdir(a.carStore)).length).toBe(2)
+    } finally {
+      dbA.close()
+      dbB.close()
       h.db.close()
       await rm(h.dir, { recursive: true, force: true })
     }
