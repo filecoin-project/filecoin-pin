@@ -13,6 +13,7 @@
  * runners would race the same work items.
  */
 
+import { existsSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 
 export type PieceStatus = 'pending' | 'done' | 'failed' | 'oversized'
@@ -132,6 +133,20 @@ export class MigrationDB {
     // Foreign keys are enforced: node:sqlite opens with
     // enableForeignKeyConstraints = true (covered by a test).
     this.#migrate()
+  }
+
+  /** Whether any wallet or network has state for `source` (`gs://bucket/prefix`) in the DB at `path`. */
+  static hasSourceState(path: string, source: string): boolean {
+    if (!existsSync(path)) return false
+    const db = new MigrationDB(path, '')
+    try {
+      const suffix = `:${source}`
+      return (
+        db.#db.prepare('SELECT 1 FROM sources WHERE substr(scope, -length(?)) = ? LIMIT 1').get(suffix, suffix) != null
+      )
+    } finally {
+      db.close()
+    }
   }
 
   #migrate(): void {

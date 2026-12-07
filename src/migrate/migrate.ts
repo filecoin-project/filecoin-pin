@@ -222,6 +222,10 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     } else {
       gcsFetch = await adcFetch()
       objects = await listGcsObjects(gcs, gcsFetch)
+      const dbPath = (options.db as string | undefined) ?? join(getDataDirectory(), 'migrate', 'migrate-gcs.db')
+      if (objects.length === 0 && !MigrationDB.hasSourceState(dbPath, `gs://${gcs.bucket}/${gcs.prefix}`)) {
+        throw new Error(`no objects found under ${sourceArg}`)
+      }
     }
 
     spinner.start('Initializing Synapse SDK...')
