@@ -114,6 +114,36 @@ describe('listGcsObjects', () => {
     await expect(listGcsObjects({ bucket: 'bk', prefix: '' }, refused)).rejects.toThrow(/gs:\/\/bk.*403/)
   })
 
+  it('retries a listing page that failed with a server error', async () => {
+    const bucket = fakeBucket({ a: new Uint8Array(1), b: new Uint8Array(1), c: new Uint8Array(1) })
+    let calls = 0
+    const flaky: GcsFetch = async (url) => (++calls === 2 ? new Response('busy', { status: 503 }) : bucket(url))
+    vi.useFakeTimers()
+    try {
+      const listing = listGcsObjects({ bucket: 'bk', prefix: '' }, flaky)
+      await vi.runAllTimersAsync()
+      expect((await listing).map((o) => o.url)).toEqual(['gs://bk/a', 'gs://bk/b', 'gs://bk/c'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('names the bucket when the listing cannot connect', async () => {
+    const unreachable: GcsFetch = async () => {
+      throw new TypeError('fetch failed', { cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }) })
+    }
+    vi.useFakeTimers()
+    try {
+      const listing = expect(listGcsObjects({ bucket: 'bk', prefix: 'p/' }, unreachable)).rejects.toThrow(
+        /^listing gs:\/\/bk\/p\/ failed: ECONNRESET$/
+      )
+      await vi.runAllTimersAsync()
+      await listing
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('lists an object that has no crc32c, as CMEK-encrypted objects do', async () => {
     const bucket = fakeBucket({ 'cmek-1': new Uint8Array(4) })
     expect(await listGcsObjects({ bucket: 'bk', prefix: '' }, bucket)).toEqual([

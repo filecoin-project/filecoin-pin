@@ -49,6 +49,25 @@ async function errorMessage(res: Response): Promise<string> {
   return body.slice(0, 200)
 }
 
+const LIST_ATTEMPTS = 3
+
+/** One listing page, retried on 429, 5xx and network errors. */
+async function listPage(url: string, source: { bucket: string; prefix: string }, fetchFn: GcsFetch): Promise<Response> {
+  const where = `gs://${source.bucket}/${source.prefix}`
+  for (let attempt = 1; ; attempt++) {
+    const res = await fetchFn(url).catch((err: unknown) => {
+      if (attempt < LIST_ATTEMPTS) return null
+      throw new Error(`listing ${where} failed: ${rootCause(err)}`, { cause: err })
+    })
+    if (res?.ok) return res
+    if (res != null && (attempt === LIST_ATTEMPTS || (res.status !== 429 && res.status < 500))) {
+      throw new Error(`listing ${where} failed: HTTP ${res.status} ${await errorMessage(res)}`)
+    }
+    await res?.body?.cancel()
+    await new Promise((resolve) => setTimeout(resolve, attempt * 1000))
+  }
+}
+
 /** Every object under the prefix, following page tokens. */
 export async function listGcsObjects(
   source: { bucket: string; prefix: string },
@@ -62,12 +81,7 @@ export async function listGcsObjects(
       fields: 'items(name,size,generation,crc32c),nextPageToken',
     })
     if (pageToken != null) params.set('pageToken', pageToken)
-    const res = await fetchFn(`${API}/b/${encodeURIComponent(source.bucket)}/o?${params}`)
-    if (!res.ok) {
-      throw new Error(
-        `listing gs://${source.bucket}/${source.prefix} failed: HTTP ${res.status} ${await errorMessage(res)}`
-      )
-    }
+    const res = await listPage(`${API}/b/${encodeURIComponent(source.bucket)}/o?${params}`, source, fetchFn)
     const page = (await res.json()) as {
       items?: Array<{ name: string; size: string; generation: string; crc32c?: string }>
       nextPageToken?: string
