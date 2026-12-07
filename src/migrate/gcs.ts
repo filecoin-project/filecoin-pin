@@ -73,6 +73,8 @@ export async function listGcsObjects(
       nextPageToken?: string
     }
     for (const item of page.items ?? []) {
+      // A console "folder" is an empty object named `.../`; it holds no data to back up.
+      if (item.name.endsWith('/') && item.size === '0') continue
       objects.push({
         url: `gs://${source.bucket}/${item.name}`,
         size: Number(item.size),

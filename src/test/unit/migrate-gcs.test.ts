@@ -94,6 +94,12 @@ describe('listGcsObjects', () => {
     ])
   })
 
+  it('skips empty folder placeholders, which import under the upload floor', async () => {
+    const bucket = fakeBucket({ 'scans/': new Uint8Array(0), 'scans/a': new Uint8Array(1), empty: new Uint8Array(0) })
+    const objects = await listGcsObjects({ bucket: 'bk', prefix: '' }, bucket)
+    expect(objects.map((o) => o.url)).toEqual(['gs://bk/empty', 'gs://bk/scans/a'])
+  })
+
   it('reports the API error message, not the whole JSON body', async () => {
     const body = JSON.stringify({ error: { code: 403, message: 'no storage.objects.list access', errors: [{}] } })
     const refused: GcsFetch = async () => new Response(body, { status: 403 })
