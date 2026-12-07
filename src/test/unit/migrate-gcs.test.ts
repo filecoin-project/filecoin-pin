@@ -264,10 +264,33 @@ describe('rawGet', () => {
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     try {
-      const res = await rawGet(`http://127.0.0.1:${(server.address() as AddressInfo).port}/o/a?alt=media`, {}, 50)
-      await expect(res.arrayBuffer()).rejects.toThrow()
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/o/a?alt=media`
+      const dir = await mkdtemp(join(tmpdir(), 'fp-gcs-'))
+      await expect(stageGcsObject('gs://bk/a', dir, {}, () => rawGet(url, {}, 50), 'g1')).rejects.toMatchObject({
+        category: 'source_gateway_timeout',
+        message: expect.stringContaining('gs://bk/a'),
+      })
+      await rm(dir, { recursive: true, force: true })
     } finally {
       server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  it('records a reset in the middle of the body as a network failure', async () => {
+    const server = createServer((req, res) => {
+      res.write('partial')
+      setTimeout(() => req.socket.destroy(), 10)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/o/a?alt=media`
+      const dir = await mkdtemp(join(tmpdir(), 'fp-gcs-'))
+      await expect(stageGcsObject('gs://bk/a', dir, {}, () => rawGet(url, {}), 'g1')).rejects.toMatchObject({
+        category: 'source_gateway_network',
+      })
+      await rm(dir, { recursive: true, force: true })
+    } finally {
       server.close()
     }
   })

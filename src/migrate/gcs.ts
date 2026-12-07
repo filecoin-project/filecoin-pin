@@ -124,14 +124,19 @@ export async function stageGcsObject(
     counted += delta
     opts.onBytes?.(delta)
   }
-  const body = res.body.pipeThrough(
-    new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        count(chunk.length)
-        controller.enqueue(chunk)
-      },
-    })
-  )
+  const reader = res.body.getReader()
+  // Wrap network errors here, where they are told apart from local disk errors in the import.
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const next = await reader.read().catch((err: unknown) => {
+        throw new StagingError(`${url}: ${rootCause(err)}`, categoryForFetchError(err), { cause: err })
+      })
+      if (next.done) return controller.close()
+      count(next.value.length)
+      controller.enqueue(next.value)
+    },
+    cancel: (reason) => reader.cancel(reason),
+  })
   let carPath: string | undefined
   try {
     const car = await createCarFromStream(body, name, { tempDir: memberDir })
