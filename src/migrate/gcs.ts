@@ -163,7 +163,12 @@ async function encryptedObject(
         yield chunk
       }
     })()
-  ).finally(() => file.close())
+  )
+    .catch((err: unknown) => {
+      spoolKey.fill(0)
+      throw err
+    })
+    .finally(() => file.close())
   async function* spooled(): AsyncGenerator<Uint8Array> {
     const decipher = createDecipheriv('aes-256-ctr', spoolKey, iv)
     spoolKey.fill(0)
