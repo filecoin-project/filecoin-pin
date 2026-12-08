@@ -1,4 +1,4 @@
-import { decodeDelivery, encodeDelivery, publicKeyOf, verifyPresentation } from '@filoz/keysmith'
+import { decodeDelivery, encodeDelivery, openDelivery, publicKeyOf, verifyPresentation } from '@filoz/keysmith'
 import { CID } from 'multiformats/cid'
 import { recoverMessageAddress } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
@@ -30,6 +30,12 @@ import {
   SESSION_KEY,
   STRANGER_KEY,
 } from '../fixtures/group-key-grants.js'
+
+// The real openDelivery, watched: a test can see the key it unwrapped.
+vi.mock('@filoz/keysmith', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@filoz/keysmith')>()
+  return { ...actual, openDelivery: vi.fn(actual.openDelivery) }
+})
 
 // ownerAuthorizations reads the owner's data sets; nothing else here does.
 const { mockListDataSets } = vi.hoisted(() => ({ mockListDataSets: vi.fn() }))
@@ -151,6 +157,16 @@ describe('openGroupKeyGrant', () => {
 
   it('refuses a Grant for another network', async () => {
     await rejects(GOLDEN_GRANT, /another network \(chain id 314159, not 314\)/, { chainId: 314 })
+  })
+
+  it('zeroes the unwrapped key when it refuses a verified Grant', async () => {
+    vi.mocked(openDelivery).mockClear()
+    await expect(openGroupKeyGrant(GOLDEN_GRANT, { ...expected, now: PINNED_NOW, chainId: 314 })).rejects.toThrow(
+      GrantError
+    )
+    const key = (await vi.mocked(openDelivery).mock.results[0]?.value)?.key as Uint8Array | undefined
+    expect(key?.length).toBeGreaterThan(0)
+    expect(key?.every((byte) => byte === 0)).toBe(true)
   })
 
   it('opens a Grant for a group, not only the whole group key', async () => {
@@ -322,6 +338,13 @@ describe('group Grants', () => {
     expect(() => grantForPiece(grants, piece())).toThrow(/at the group key root/)
   })
 
+  it("quotes a group name from a piece's labels in the login it suggests", async () => {
+    const grants = await openAll('group:a')
+    expect(() => grantForPiece(grants, piece("c d;rm -rf x'y"))).toThrow(
+      /Run `filecoin-pin login --scopes \S+ --group 'c d;rm -rf x'\\''y'` for a Grant/
+    )
+  })
+
   it('decrypts with either of two disjoint group Grants', async () => {
     const resolver = grantKeyResolver(() => openAll('group:a', 'group:b'))
     expect(await resolver({ appMetadata: piece('a') } as never)).toHaveLength(32)
@@ -396,7 +419,7 @@ describe('ownerAuthorizations', () => {
     ]
     mockListDataSets.mockImplementation(async (_s, { filter }) => all.filter(filter))
     const signs = vi.spyOn(OWNER, 'signTypedData')
-    const authorizations = ownerAuthorizations(synapse, OWNER)
+    const authorizations = ownerAuthorizations(async () => synapse, OWNER)
 
     const headers = await authorizations(PIECE)
     expect(headers).toHaveLength(2)
@@ -432,18 +455,18 @@ describe('ownerAuthorizations', () => {
     ]
     mockListDataSets.mockImplementation(async (_s, { filter }) => all.filter(filter))
     const warn = vi.fn()
-    const headers = await ownerAuthorizations(synapse, OWNER, { warn } as never)(PIECE)
+    const headers = await ownerAuthorizations(async () => synapse, OWNER, { warn } as never)(PIECE)
     expect(headers).toHaveLength(1)
     expect(warn).toHaveBeenCalledTimes(2)
   })
 
   it('says so when none of its group keys can be read', async () => {
     mockListDataSets.mockResolvedValue([dataSet(1n, { read: 'restricted', 'foc/gkid': OTHER, 'foc/kc': 'nope' })])
-    await expect(ownerAuthorizations(synapse, OWNER)(PIECE)).rejects.toThrow(/has a group key it can read/)
+    await expect(ownerAuthorizations(async () => synapse, OWNER)(PIECE)).rejects.toThrow(/has a group key it can read/)
   })
 
   it('says so when the wallet has no private data sets', async () => {
     mockListDataSets.mockResolvedValue([])
-    await expect(ownerAuthorizations(synapse, OWNER)(PIECE)).rejects.toThrow(/has no private data sets/)
+    await expect(ownerAuthorizations(async () => synapse, OWNER)(PIECE)).rejects.toThrow(/has no private data sets/)
   })
 })
