@@ -286,13 +286,8 @@ export class MigrationDB {
 
   /** Throws if the scope was registered under another group key or the other `--encrypt` mode. */
   assertSourceMode(groupKeyId?: string): void {
-    // sources too: a db written before source_modes has rows and no mode.
     const other = this.#db
-      .prepare(
-        `SELECT group_key_id FROM (SELECT group_key_id FROM source_modes WHERE scope = ?1
-           UNION ALL SELECT group_key_id FROM sources WHERE scope = ?1)
-         WHERE group_key_id IS NOT ?2 LIMIT 1`
-      )
+      .prepare('SELECT group_key_id FROM source_modes WHERE scope = ? AND group_key_id IS NOT ?')
       .get(this.scope, groupKeyId ?? null) as { group_key_id: string | null } | undefined
     if (other != null) {
       const mode = (id: string | null): string =>
