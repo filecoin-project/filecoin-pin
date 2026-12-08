@@ -68,6 +68,8 @@ export interface MemberSource {
   pending(): string[]
   /** Bytes the item will stage, when the source knows it before downloading. */
   size?(item: string): number
+  /** Bytes of a temporary copy that sits on disk beside the staged item while it is built. */
+  tempSize?(item: string): number
   stage(item: string, memberDir: string, opts: VerifyCarOptions): Promise<StagedMember>
   /** False when the member's CID is already staged or stored; the caller drops the copy. */
   recordSuccess(item: string, member: StagedMember): boolean
@@ -482,7 +484,7 @@ export async function runMigrate(
           // pipeline is declared stuck.
           let overran = false
           const size = source.size?.(cid) ?? 0
-          const need = size + assemblyExtra(size)
+          const need = size + Math.max(assemblyExtra(size), source.tempSize?.(cid) ?? 0)
           if (need > budget.hardCap) {
             source.recordFailure(
               cid,

@@ -176,7 +176,12 @@ async function encryptedObject(
         yield chunk
       }
     })()
-  ).finally(() => file.close())
+  )
+    .catch((err: unknown) => {
+      spoolKey.fill(0)
+      throw err
+    })
+    .finally(() => file.close())
   async function* spooled(): AsyncGenerator<Uint8Array> {
     // A failed import may pull after its cleanup ran; nothing may open the spool then.
     signal.throwIfAborted()
@@ -294,6 +299,7 @@ export function gcsSource(db: MigrationDB, fetchFn: GcsFetch, encryptTarget?: Wr
       return db.pendingSources()
     },
     size: (url) => carBytesBound(db.sourceSize(url)),
+    ...(encryptTarget != null && { tempSize: (url: string) => db.sourceSize(url) }),
     stage: (url, memberDir, opts) =>
       stageGcsObject(url, memberDir, opts, fetchFn, db.sourceGeneration(url), encryptTarget),
     recordSuccess: (url, member) => db.recordSourceSuccess(url, member),
