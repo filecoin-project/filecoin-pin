@@ -13,7 +13,7 @@ import { join, posix } from 'node:path'
 import { Readable } from 'node:stream'
 import type { WriteTarget } from '@filoz/keysmith'
 import * as fee from 'filecoin-encryption-envelope'
-import { ENCRYPTED_FILE_NAME } from '../common/encryption.js'
+import { ENCRYPTED_FILE_NAME, wrapOverhead } from '../common/encryption.js'
 import { newPieceKey, type PieceKey } from '../common/group-key.js'
 import { CAR_CONTENT_TYPE } from '../common/unixfs-car-layout.js'
 import { EncryptInputError, emitStreamPayload, planStreamPayload } from '../common/unixfs-car-payload.js'
@@ -146,10 +146,10 @@ async function encryptedObject(
   generation: string,
   key: PieceKey,
   spool: string,
+  spoolKey: Buffer,
   count: (delta: number) => void
 ): Promise<ReadableStream<Uint8Array>> {
   // Unauthenticated, but emit re-hashes every leaf it reads against its CID, so the emitted bytes match the plan.
-  const spoolKey = randomBytes(32)
   const iv = randomBytes(16)
   const cipher = createCipheriv('aes-256-ctr', spoolKey, iv)
   const file = await open(spool, 'wx', 0o600)
@@ -163,12 +163,7 @@ async function encryptedObject(
         yield chunk
       }
     })()
-  )
-    .catch((err: unknown) => {
-      spoolKey.fill(0)
-      throw err
-    })
-    .finally(() => file.close())
+  ).finally(() => file.close())
   async function* spooled(): AsyncGenerator<Uint8Array> {
     const decipher = createDecipheriv('aes-256-ctr', spoolKey, iv)
     spoolKey.fill(0)
@@ -226,11 +221,12 @@ export async function stageGcsObject(
   })
   let carPath: string | undefined
   const spool = join(memberDir, `${randomUUID()}.spool`)
+  const spoolKey = randomBytes(32)
   try {
     const input =
       key == null
         ? await readObject(url, fetchFn, generation, count)
-        : (await encryptedObject(url, fetchFn, generation, key, spool, countSpool)).pipeThrough(counter)
+        : (await encryptedObject(url, fetchFn, generation, key, spool, spoolKey, countSpool)).pipeThrough(counter)
     const name = key == null ? (parseGcsUrl(url)?.prefix ?? '') : ENCRYPTED_FILE_NAME
     const car = await createCarFromStream(input, name, { tempDir: memberDir })
     carPath = car.carPath
@@ -259,6 +255,7 @@ export async function stageGcsObject(
     throw err
   } finally {
     key?.cek.fill(0)
+    spoolKey.fill(0)
   }
 }
 
@@ -270,7 +267,10 @@ export function gcsSource(db: MigrationDB, fetchFn: GcsFetch, encryptTarget?: Wr
       db.dropOrphanedSourcePieces()
       return db.pendingSources()
     },
-    size: (url) => carBytesBound(db.sourceSize(url)),
+    size: (url) => {
+      const car = carBytesBound(db.sourceSize(url))
+      return encryptTarget == null ? car : car + wrapOverhead(car)
+    },
     ...(encryptTarget != null && { tempSize: (url: string) => db.sourceSize(url) }),
     stage: async (url, memberDir, opts) => {
       db.assertSourceMode(encryptTarget?.ref.groupKeyId)
