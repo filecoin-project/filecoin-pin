@@ -288,7 +288,7 @@ describe('stageGcsObject with --encrypt', () => {
   it("restores an object encrypted under its source's group key with the owner wallet", async () => {
     const { groupKey: kk, descriptor } = await deriveGroupKey(OWNER, {
       owner: OWNER.address,
-      groupKeyId: sourceGroupKeyId('gs://bk/scans'),
+      groupKeyId: await sourceGroupKeyId(OWNER, OWNER.address, 'gs://bk/scans'),
     })
     const bytes = randomBytes(1024 * 1024 + 3)
     const member = await stageGcsObject(
