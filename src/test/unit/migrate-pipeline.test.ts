@@ -480,20 +480,45 @@ describe('runMigrate pipeline', () => {
     }
   }, 10_000)
 
-  it('counts the encrypted temporary copy in the download ceiling error', async () => {
-    // 1650 bytes (plus CAR framing) pass the up-front size check (hardCap 3000) but cannot stage alongside their encrypted copy.
+  it('fails an encrypted object before downloading it when it cannot fit beside its temporary copy', async () => {
+    // hardCap is 3000: 1650 bytes fit alone but not next to their encrypted copy.
     const { groupKey: kk, descriptor } = await deriveGroupKey(OWNER, { owner: OWNER.address, groupKeyId: GROUP_KEY })
-    const bucketFetch: GcsFetch = async () => new Response(new Uint8Array(1650))
+    let fetches = 0
+    const bucketFetch: GcsFetch = async () => {
+      fetches++
+      return new Response(new Uint8Array(1650))
+    }
     const h = await harness({ cids: [], budgetBytes: 4000, packTargetBytes: 1000 })
     try {
       h.db.addSources([{ url: 'gs://bk/a.bin', size: 1650, generation: '1', crc32c: 'a' }], GROUP_KEY)
       const source = gcsSource(h.db, bucketFetch, writeTarget(descriptor, kk))
       const summary = await runMigrate(h.db, { ...h.options, gateways: [], source }, h.deps)
 
-      const needed = Number(/needs at least ([\d.]+) KiB/.exec(summary.failures[0]?.error ?? '')?.[1]) * 1024
-      // The download is cut off as soon as it overruns, so this is a lower bound above the ceiling.
+      const needed = Number(/needs ([\d.]+) KiB of staging/.exec(summary.failures[0]?.error ?? '')?.[1]) * 1024
       expect(needed).toBeGreaterThan(3000)
       expect(summary.failures[0]?.error).toContain('raise --max-staged-bytes')
+      expect(fetches).toBe(0)
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it('stages two encrypted objects in turn when both temporary copies would not fit at once', async () => {
+    // hardCap is 250 KB: one 90 KB object peaks near 180 KB with its temporary copy, two at once near 360 KB.
+    const { groupKey: kk, descriptor } = await deriveGroupKey(OWNER, { owner: OWNER.address, groupKeyId: GROUP_KEY })
+    const bucketFetch: GcsFetch = async () => new Response(new Uint8Array(90_000))
+    const h = await harness({ cids: [], budgetBytes: 350_000, packTargetBytes: 100_000 })
+    try {
+      h.db.addSources(
+        ['a', 'b'].map((n) => ({ url: `gs://bk/${n}`, size: 90_000, generation: '1', crc32c: n })),
+        GROUP_KEY
+      )
+      const source = gcsSource(h.db, bucketFetch, writeTarget(descriptor, kk))
+      const summary = await runMigrate(h.db, { ...h.options, concurrency: 2, gateways: [], source }, h.deps)
+
+      expect(summary.failures).toEqual([])
+      expect(summary.pieces).toMatchObject({ total: 2, succeeded: 2 })
     } finally {
       h.db.close()
       await rm(h.dir, { recursive: true, force: true })
