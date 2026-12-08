@@ -218,6 +218,12 @@ export class MigrationDB {
         PRIMARY KEY (scope, url)
       );
       CREATE INDEX IF NOT EXISTS idx_sources_cid ON sources (scope, cid);
+      -- The mode a scope's objects were first registered in. Outlives its
+      -- sources rows: a replaced version's staged piece is on none of them.
+      CREATE TABLE IF NOT EXISTS source_modes (
+        scope        TEXT PRIMARY KEY,
+        group_key_id TEXT
+      );
       CREATE TABLE IF NOT EXISTS provider_windows (
         scope             TEXT NOT NULL,
         provider_id       TEXT NOT NULL,
@@ -278,16 +284,21 @@ export class MigrationDB {
       )
   }
 
-  /** Throws if the scope holds an object recorded under another group key or the other `--encrypt` mode. */
+  /** Throws if the scope was registered under another group key or the other `--encrypt` mode. */
   assertSourceMode(groupKeyId?: string): void {
+    // sources too: a db written before source_modes has rows and no mode.
     const other = this.#db
-      .prepare('SELECT url, group_key_id FROM sources WHERE scope = ? AND group_key_id IS NOT ? LIMIT 1')
-      .get(this.scope, groupKeyId ?? null) as { url: string; group_key_id: string | null } | undefined
+      .prepare(
+        `SELECT group_key_id FROM (SELECT group_key_id FROM source_modes WHERE scope = ?1
+           UNION ALL SELECT group_key_id FROM sources WHERE scope = ?1)
+         WHERE group_key_id IS NOT ?2 LIMIT 1`
+      )
+      .get(this.scope, groupKeyId ?? null) as { group_key_id: string | null } | undefined
     if (other != null) {
       const mode = (id: string | null): string =>
         id == null ? 'without --encrypt' : `with --encrypt under group key ${id}`
       throw new Error(
-        `${other.url} was migrated ${mode(other.group_key_id)} in ${this.path}, not ${mode(groupKeyId ?? null)}; re-run it that way`
+        `this source was migrated ${mode(other.group_key_id)} in ${this.path}, not ${mode(groupKeyId ?? null)}; re-run it that way`
       )
     }
   }
@@ -310,6 +321,11 @@ export class MigrationDB {
     )
     const now = new Date().toISOString()
     this.#transaction(() => {
+      if (objects.length > 0) {
+        this.#db
+          .prepare('INSERT OR IGNORE INTO source_modes (scope, group_key_id) VALUES (?, ?)')
+          .run(this.scope, groupKeyId ?? null)
+      }
       for (const o of objects) stmt.run(this.scope, o.url, o.size, o.generation, o.crc32c, groupKeyId ?? null, now)
       this.dropOrphanedSourcePieces()
     })

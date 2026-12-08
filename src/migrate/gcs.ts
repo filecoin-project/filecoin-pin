@@ -272,8 +272,10 @@ export function gcsSource(db: MigrationDB, fetchFn: GcsFetch, encryptTarget?: Wr
     },
     size: (url) => carBytesBound(db.sourceSize(url)),
     ...(encryptTarget != null && { tempSize: (url: string) => db.sourceSize(url) }),
-    stage: (url, memberDir, opts) =>
-      stageGcsObject(url, memberDir, opts, fetchFn, db.sourceGeneration(url), encryptTarget),
+    stage: async (url, memberDir, opts) => {
+      db.assertSourceMode(encryptTarget?.ref.groupKeyId)
+      return await stageGcsObject(url, memberDir, opts, fetchFn, db.sourceGeneration(url), encryptTarget)
+    },
     recordSuccess: (url, member) => db.recordSourceSuccess(url, member),
     recordFailure: (url, error, category) => db.recordSourceFailure(url, error, category),
   }

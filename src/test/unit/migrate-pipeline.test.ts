@@ -1055,7 +1055,7 @@ describe('runMigrate pipeline', () => {
         const countsA = dbA.counts()
         expect(() =>
           dbA.addSources([{ url: 'gs://a/a4', size: 600, generation: '1', crc32c: 'a4' }], GROUP_KEY)
-        ).toThrow(/gs:\/\/a\/a\d was migrated without --encrypt/)
+        ).toThrow(/source was migrated without --encrypt/)
         expect(dbA.counts()).toEqual(countsA)
 
         dbB.addSources([{ url: 'gs://b/b1', size: 700, generation: '1', crc32c: 'b1' }], target?.ref.groupKeyId)
