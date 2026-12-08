@@ -40,6 +40,10 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # Merge commits are skipped: neither a squash nor a rebase merge publishes them.
+        # One commit per call: commitlint 21 ignores --git-log-args with --from/--to.
         run: |
-          npx --yes -p @commitlint/cli@21.2.2 -p @commitlint/config-conventional@21.2.2 -- \
-            commitlint -x @commitlint/config-conventional --from "$BASE_SHA" --to "$HEAD_SHA" --verbose
+          git log --no-merges --format=%H "$BASE_SHA..$HEAD_SHA" | while read -r sha; do
+            git log -1 --format=%B "$sha" | npx --yes -p @commitlint/cli@21.2.2 -p @commitlint/config-conventional@21.2.2 -- \
+              commitlint -x @commitlint/config-conventional --verbose || exit 1
+          done
