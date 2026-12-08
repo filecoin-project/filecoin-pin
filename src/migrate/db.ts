@@ -278,6 +278,20 @@ export class MigrationDB {
       )
   }
 
+  /** Throws if the scope holds an object recorded under another group key or the other `--encrypt` mode. */
+  assertSourceMode(groupKeyId?: string): void {
+    const other = this.#db
+      .prepare('SELECT url, group_key_id FROM sources WHERE scope = ? AND group_key_id IS NOT ? LIMIT 1')
+      .get(this.scope, groupKeyId ?? null) as { url: string; group_key_id: string | null } | undefined
+    if (other != null) {
+      const mode = (id: string | null): string =>
+        id == null ? 'without --encrypt' : `with --encrypt under group key ${id}`
+      throw new Error(
+        `${other.url} was migrated ${mode(other.group_key_id)} in ${this.path}, not ${mode(groupKeyId ?? null)}; re-run it that way`
+      )
+    }
+  }
+
   /**
    * Register listed objects under `groupKeyId` (`--encrypt`) or none. Unchanged ones keep their CID;
    * a new generation re-queues the import. Throws, registering nothing, if the scope holds any object
@@ -287,16 +301,7 @@ export class MigrationDB {
     objects: Array<{ url: string; size: number; generation: string; crc32c: string | null }>,
     groupKeyId?: string
   ): void {
-    const other = this.#db
-      .prepare('SELECT url, group_key_id FROM sources WHERE scope = ? AND group_key_id IS NOT ? LIMIT 1')
-      .get(this.scope, groupKeyId ?? null) as { url: string; group_key_id: string | null } | undefined
-    if (other != null) {
-      const mode = (id: string | null): string =>
-        id == null ? 'without --encrypt' : `with --encrypt under group key ${id}`
-      throw new Error(
-        `${other.url} was migrated ${mode(other.group_key_id)} in ${this.path}, not ${mode(groupKeyId ?? null)}; re-run it that way, or pass a different --db to migrate it again`
-      )
-    }
+    this.assertSourceMode(groupKeyId)
     const stmt = this.#db.prepare(
       `INSERT INTO sources (scope, url, size, generation, crc32c, group_key_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(scope, url) DO UPDATE SET size = excluded.size, generation = excluded.generation,

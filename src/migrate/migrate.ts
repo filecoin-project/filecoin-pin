@@ -17,7 +17,7 @@ import { type Address, concat, type Hex, keccak256, slice, toHex } from 'viem'
 import { CliFatal, isCliFatal } from '../common/cli-errors.js'
 import { assertUploadFunds, rerunHint } from '../common/funds-preflight.js'
 import { type OwnerGroupKey, ownerGroupKey, ownerSigner } from '../common/group-key.js'
-import { assertExplicitDataSets, validatePaymentSetup } from '../common/upload-flow.js'
+import { assertExplicitDataSets, uploadExcludedKeys, validatePaymentSetup } from '../common/upload-flow.js'
 import { getDataDirectory } from '../config.js'
 import { DEFAULT_COPIES, IPFS_INDEXED_METADATA } from '../core/synapse/constants.js'
 import { APPLICATION_SOURCE, getClientAddress, initializeSynapse, isSessionKeyMode } from '../core/synapse/index.js'
@@ -172,7 +172,7 @@ export async function assertMigrateDataSets(
     synapse,
     dataSetIds,
     { ...groupKey?.dataSetMetadata, ...IPFS_INDEXED_METADATA },
-    [],
+    uploadExcludedKeys({ encrypted: groupKey != null, ipfsIndexing: true }),
     logger
   )
 }
@@ -345,6 +345,8 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     const db = new MigrationDB(dbPath, dbScope)
     try {
       db.addCids(cids)
+      // Before anything changes: a refused mode switch must leave the rows as they were.
+      db.assertSourceMode(groupKey?.target.ref.groupKeyId)
       if (gcs != null) db.dropUnlistedSources(new Set(objects.map((o) => o.url)))
       db.addSources(objects, groupKey?.target.ref.groupKeyId)
       cliLog.line(`Registered ${cids.length + objects.length} item(s) from ${sourceArg} (state: ${db.path})`)
