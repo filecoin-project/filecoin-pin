@@ -1,8 +1,6 @@
 import { mkdir, rm, writeFile } from 'node:fs/promises'
-import { Helia as HeliaClass } from '@helia/utils'
 import * as dagCbor from '@ipld/dag-cbor'
-import { MemoryDatastore } from 'datastore-core'
-import { createLibp2p } from 'libp2p'
+import { createHeliaLight } from 'helia/light'
 import { CID } from 'multiformats/cid'
 import * as raw from 'multiformats/codecs/raw'
 import { sha256 } from 'multiformats/hashes/sha2'
@@ -291,11 +289,9 @@ describe('FilecoinPinStore (Unit)', () => {
       mocks.createPinningHeliaNode.mockImplementationOnce(async ({ outputPath }: { outputPath: string }) => {
         carPath = outputPath
         const blockstore = new CARWritingBlockstore({ rootCID, outputPath, logger: createLogger({}) })
-        const libp2p = await createLibp2p({ transports: [], connectionEncrypters: [], streamMuxers: [] })
-        const helia = new HeliaClass({
-          libp2p,
+        const helia = createHeliaLight({
           blockstore,
-          datastore: new MemoryDatastore(),
+          codecs: [dagCbor],
           blockBrokers: [
             () => ({
               name: 'unavailable',
@@ -304,7 +300,6 @@ describe('FilecoinPinStore (Unit)', () => {
               },
             }),
           ],
-          routers: [],
         })
         await helia.start()
         await helia.blockstore.put(rootCID, rootBytes)
