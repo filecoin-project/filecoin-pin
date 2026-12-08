@@ -205,7 +205,7 @@ To share uploads with people who have no suitable wallet or Grant of their own, 
 - `get --share '<link>' [dir]` opens a Share Link from the CLI, with no wallet or login. For a restricted link it takes the Access Key from `SHARE_ACCESS_KEY` or `--access-key`. It opens encrypted uploads only: a link whose CID turns out to be plain content is refused.
 - Every link has its own key pair, so links are independent. A public encrypted upload's link never expires.
 
-**Share Links for private uploads.** A private upload is served only on the authenticated path, so its link also carries a claim for that one upload, whose bearer is the link's own key, and the provider to fetch it from (`s=` in the fragment, at most 8 `https` origins).
+**Share Links for private uploads.** A private upload is served only on the authenticated path, so its link also carries a claim for that one upload, whose bearer is the link's own key, and a hint of the providers that hold it (`s=` in the fragment, at most 8 `https` origins). `get --share` fetches from the sharer's own private data sets, as the chain lists them, and uses the hint only when that lookup fails or finds none.
 
 - With the Owner wallet, the Owner signs that claim directly, and the link expires after 30 days.
 - A session key delegates the claim from the Grant that covers the upload, so the link expires when that Grant does, and the Grant must allow delegation (not `--delegation-depth 0`).
@@ -270,7 +270,7 @@ A Grant's claim names what it covers: `groupKey` for the whole group key, or `gr
 Everything is in the URL fragment, so nothing reaches a server. Every value is base64url without padding, except `s`. Each link has its own key pair, T.
 
 - `d`: for a public encrypted upload, a Keysmith piece grant (a CBOR map): the upload's key wrapped to T. For a private upload, a Keysmith [Delivery](glossary.md#delivery) (a CBOR array): a claim chain ending in a `piece:<salt>` claim whose bearer is T, with the CID to fetch as its locator (the root CID, or the piece CID when the sharer passed `--piece`), and the piece's key wrapped to T.
-- `s` (private uploads only): the providers that hold the piece, as comma-separated, URI-encoded `https` origins, at most 8.
+- `s` (private uploads only): a hint of the providers that hold the piece, as comma-separated, URI-encoded `https` origins, at most 8. It is not signed, so `get --share` uses it only when the sharer's providers can't be looked up on chain.
 - `k`: T's private key as an [Access Key](glossary.md#access-key); left out of a restricted link, whose Access Key is sent separately.
 
 A reader of a private link signs a fresh read request with T for each fetch and presents it at `<provider>/download/<locator>`.
