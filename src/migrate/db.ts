@@ -218,8 +218,8 @@ export class MigrationDB {
         PRIMARY KEY (scope, url)
       );
       CREATE INDEX IF NOT EXISTS idx_sources_cid ON sources (scope, cid);
-      -- The mode a scope's objects were first registered in. Outlives its
-      -- sources rows: a replaced version's staged piece is on none of them.
+      -- The mode a scope's objects are registered in, fixed once one is staged.
+      -- Outlives its sources rows: a replaced version's staged piece is on none of them.
       CREATE TABLE IF NOT EXISTS source_modes (
         scope        TEXT PRIMARY KEY,
         group_key_id TEXT
@@ -284,11 +284,17 @@ export class MigrationDB {
       )
   }
 
-  /** Throws if the scope was registered under another group key or the other `--encrypt` mode. */
-  assertSourceMode(groupKeyId?: string): void {
+  /**
+   * Throws if the scope has staged work under another group key or the other `--encrypt` mode.
+   * `staging` also refuses a scope with nothing staged yet: the mode it was registered in is the one to stage in.
+   */
+  assertSourceMode(groupKeyId?: string, staging = false): void {
     const other = this.#db
-      .prepare('SELECT group_key_id FROM source_modes WHERE scope = ? AND group_key_id IS NOT ?')
-      .get(this.scope, groupKeyId ?? null) as { group_key_id: string | null } | undefined
+      .prepare(
+        `SELECT group_key_id FROM source_modes WHERE scope = ?1 AND group_key_id IS NOT ?2
+           AND (?3 OR EXISTS (SELECT 1 FROM pieces WHERE scope = ?1))`
+      )
+      .get(this.scope, groupKeyId ?? null, staging ? 1 : 0) as { group_key_id: string | null } | undefined
     if (other != null) {
       const mode = (id: string | null): string =>
         id == null ? 'without --encrypt' : `with --encrypt under group key ${id}`
@@ -318,7 +324,14 @@ export class MigrationDB {
     this.#transaction(() => {
       if (objects.length > 0) {
         this.#db
-          .prepare('INSERT OR IGNORE INTO source_modes (scope, group_key_id) VALUES (?, ?)')
+          .prepare(
+            `INSERT INTO source_modes (scope, group_key_id) VALUES (?, ?)
+             ON CONFLICT(scope) DO UPDATE SET group_key_id = excluded.group_key_id`
+          )
+          .run(this.scope, groupKeyId ?? null)
+        // Only a scope with nothing staged gets here in another mode.
+        this.#db
+          .prepare('UPDATE sources SET group_key_id = ?2 WHERE scope = ?1 AND group_key_id IS NOT ?2')
           .run(this.scope, groupKeyId ?? null)
       }
       for (const o of objects) stmt.run(this.scope, o.url, o.size, o.generation, o.crc32c, groupKeyId ?? null, now)

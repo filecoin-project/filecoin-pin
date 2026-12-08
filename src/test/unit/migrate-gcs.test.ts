@@ -750,11 +750,12 @@ describe('MigrationDB object sources', () => {
 
   it('refuses to switch an object between plain and encrypted, registering nothing', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
-    db.addSources([obj('a.pdf')])
+    db.addSources([obj('a.pdf'), obj('staged.pdf')])
+    db.recordSourceSuccess('gs://b/staged.pdf', { ...MEMBER, cid: 'bafkreis' })
     const refusal = /source was migrated without --encrypt.*re-run it that way$/
     expect(() => db.assertSourceMode(KEY_A)).toThrow(refusal)
     expect(() => db.addSources([obj('new.pdf'), obj('a.pdf')], KEY_A)).toThrow(refusal)
-    expect(db.sources().map((s) => s.url)).toEqual(['gs://b/a.pdf'])
+    expect(db.sources().map((s) => s.url)).toEqual(['gs://b/a.pdf', 'gs://b/staged.pdf'])
     db.close()
   })
 
@@ -790,6 +791,16 @@ describe('MigrationDB object sources', () => {
     db.close()
   })
 
+  it('lets a source switch mode while nothing of it is staged', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.addSources([obj('a.pdf'), obj('b.pdf')], KEY_A)
+    expect(db.sources().map((s) => s.groupKeyId)).toEqual([KEY_A, KEY_A])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    expect(() => db.addSources([obj('a.pdf')])).toThrow(/source was migrated with --encrypt/)
+    db.close()
+  })
+
   it('records the group key id each object was encrypted under', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
     db.addSources([obj('a.pdf')], KEY_A)
@@ -800,6 +811,7 @@ describe('MigrationDB object sources', () => {
   it('refuses to move an object to another group key', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
     db.addSources([obj('a.pdf')], KEY_A)
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
     expect(() => db.addSources([obj('a.pdf')], KEY_B)).toThrow(
       `source was migrated with --encrypt under group key ${KEY_A}`
     )
