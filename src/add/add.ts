@@ -56,7 +56,7 @@ import { DEFAULT_COPIES } from '../core/synapse/constants.js'
 import { getClientAddress, initializeSynapse, isSessionKeyMode } from '../core/synapse/index.js'
 import { cleanupTempCar, createCarFromPath } from '../core/unixfs/index.js'
 import { getNetworkSlug } from '../core/upload/index.js'
-import { NO_IPFS_SHARE, printShare, shareReminder, shareSender } from '../share/get-share-link.js'
+import { noIpfsShare, printShare, shareReminder, shareSender } from '../share/get-share-link.js'
 import { parseCLIAuth, parseContextSelectionOptions } from '../utils/cli-auth.js'
 import { cancel, createSpinner, formatFileSize, intro, outro } from '../utils/cli-helpers.js'
 import { log } from '../utils/cli-logger.js'
@@ -107,10 +107,10 @@ function describeSkipped(walk: { skippedSymlinks: string[]; skippedSpecial: stri
   return parts.length > 0 ? ` (${parts.join(', ')} skipped)` : ''
 }
 
-/** A provider's service URL from a copy's `<service>/piece/<cid>` retrieval URL. */
-function serviceUrlOf(retrievalUrl: string | undefined): string | undefined {
-  const service = retrievalUrl?.replace(/\/piece\/[^/]+$/, '')
-  return service === retrievalUrl ? undefined : service
+/** The PDP service URLs of the providers that took a copy. */
+async function copyServiceUrls(synapse: Synapse, copies: readonly { providerId: bigint }[]): Promise<string[]> {
+  const providers = await Promise.all(copies.map(({ providerId }) => synapse.providers.getProvider({ providerId })))
+  return providers.flatMap((provider) => provider?.pdp?.serviceURL ?? [])
 }
 
 /**
@@ -199,11 +199,6 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
   const ipfsIndexing = options.ipfs !== false
   // --private implies --encrypt: a private data set is always encrypted.
   const encrypt = options.encrypt === true || options.private === true
-  // Checked by keysmith's rules before any signature or upload.
-  if (options.group != null && !encrypt)
-    throw new Error('--group needs --encrypt or --private: a group names who can decrypt')
-  const group = options.group == null ? undefined : checkGroup(options.group)
-
   let tempCarPath: string | undefined
   let encryptDir: string | undefined
   // The envelope's header labels (public), kept for --get-share-link.
@@ -223,6 +218,10 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
   let groupKey: OwnerGroupKey | undefined
 
   try {
+    // Checked by keysmith's rules before any signature or upload.
+    if (options.group != null && !encrypt)
+      throw new Error('--group needs --encrypt or --private: a group names who can decrypt')
+    const group = options.group == null ? undefined : checkGroup(options.group)
     // --get-share-link*: at most one, only for an encrypted upload, and checked before uploading.
     if (options.getShareLink === true && options.getShareLinkRestricted === true) {
       throw new Error('Choose --get-share-link or --get-share-link-restricted, not both')
@@ -233,7 +232,10 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
     if (shareMode != null && !encrypt) {
       throw new Error('--get-share-link needs --encrypt: plain content is shared by its CID')
     }
-    if (shareMode != null && !ipfsIndexing) throw new Error(NO_IPFS_SHARE)
+    if (shareMode != null && !ipfsIndexing) throw new Error(noIpfsShare(options.private === true))
+    if (options.private === true && withCDN) {
+      throw new Error("--private can't be used with --egress-provider beam: FilBeam serves pieces publicly")
+    }
     assertNoReadMetadata(dataSetMetadata)
 
     // Validate path exists and is readable
@@ -465,8 +467,9 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
       await validatePaymentSetup(synapse, carSize, spinner)
     }
 
-    // Auto-skip IPNI on devnet (no IPNI infrastructure available) and when nothing is announced (--no-ipfs)
-    const skipIpniVerification = options.skipIpniVerification || !ipfsIndexing || synapse.chain.id === DEVNET_CHAIN_ID
+    // Auto-skip IPNI on devnet (no IPNI infrastructure available) and when nothing is announced (--no-ipfs).
+    const skipIpniVerification =
+      options.skipIpniVerification || !ipfsIndexing || options.private === true || synapse.chain.id === DEVNET_CHAIN_ID
 
     const uploadOptions: Parameters<typeof performUpload>[3] = {
       contextType: 'add',
@@ -507,6 +510,8 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
       failedAttempts: uploadResult.failedAttempts,
     }
 
+    // Without IPFS indexing a provider has no index from the root to the private piece, so it is read by piece.
+    const readByPiece = options.private === true && !ipfsIndexing ? ` --piece ${uploadResult.pieceCid}` : ''
     // The upload has succeeded, so a share that cannot be made only warns: get-share-link can retry it.
     let share: CreatedShare | undefined
     if (shareMode != null && encryptedLabels != null) {
@@ -520,13 +525,13 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
           ...(options.private === true && {
             private: {
               cid: rootCid.toString(),
-              providers: uploadResult.copies.flatMap((copy) => serviceUrlOf(copy.retrievalUrl) ?? []),
+              providers: await copyServiceUrls(synapse, uploadResult.copies),
               chainId: synapse.chain.id,
             },
           }),
         })
       } catch (error) {
-        const retry = `filecoin-pin get-share-link ${rootCid}${shareMode === 'restricted' ? ' --restricted' : ''}`
+        const retry = `filecoin-pin get-share-link ${rootCid}${readByPiece}${shareMode === 'restricted' ? ' --restricted' : ''}`
         log.warn(`No share link: ${error instanceof Error ? error.message : String(error)}. Run \`${retry}\` to retry.`)
       }
     }
@@ -541,7 +546,7 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
         ? {
             ...result,
             filePath: `${pieceMetadata?.[PIECE_METADATA_NAME_KEY] ?? ENCRYPTED_FILE_NAME} (the real name stays inside the ciphertext)`,
-            // A private piece is not served on /piece/: printing that URL would only lead to a 404.
+            // A private piece is not served on /public/: printing that URL would only lead to a 404.
             ...(options.private === true && { copies: result.copies.map((copy) => ({ ...copy, retrievalUrl: '' })) }),
           }
         : result,
@@ -560,8 +565,8 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
         )
       )
       if (options.private === true) {
-        // Not indexed anywhere: get finds it by its root among the owner's private data sets.
-        log.line(`  Read it back: filecoin-pin get ${result.rootCid}`)
+        // Not served on the public /ipfs path: get fetches it from /download on the owner's private data sets.
+        log.line(`  Read it back: filecoin-pin get ${result.rootCid}${readByPiece}`)
       }
       log.flush()
     }
@@ -585,7 +590,7 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
     } else {
       outro('Add completed successfully')
     }
-    if (share != null) printShare(share)
+    if (share != null) printShare(share, options.private === true)
 
     return result
   } catch (error) {

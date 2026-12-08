@@ -22,6 +22,7 @@ import { encryptPath } from '../../common/encryption.js'
 import { newPieceKey, ownerKeyResolver, type PieceKey } from '../../common/group-key.js'
 import {
   BODY_IDLE_TIMEOUT_MS,
+  checkFraming,
   DISCOVERY_TIMEOUT_MS,
   FETCH_CONCURRENCY,
   FetchFailedError,
@@ -36,7 +37,7 @@ import { type GetOptions, getToDirectory, NotEnoughSpaceError } from '../../comm
 import { createShare } from '../../common/share-link.js'
 import { CAR_CONTENT_TYPE, encodeVarint, isUnsafeName } from '../../common/unixfs-car-layout.js'
 import { createCarFromPath } from '../../core/unixfs/index.js'
-import { runGet } from '../../get/get.js'
+import { runGet, sharedProviders } from '../../get/get.js'
 import { groupKeyCommitment, makeGrant, SESSION_KEY } from '../fixtures/group-key-grants.js'
 
 // Lets a test act right after get claims its entry, before anything is written into it.
@@ -332,6 +333,58 @@ describe('get', () => {
       ).rejects.toThrow(/block \S+ is missing/)
     })
 
+    describe('a private piece that splits one block across CID versions', () => {
+      // The honest DAG under its CIDv1 keys, and another upload's root node filed under the
+      // CIDv0 key of the requested root: a reader that looked the root up by the header's
+      // form would decrypt bytes the walk never hashed.
+      async function splitPiece(headerRoot: (root: CID) => CID): Promise<{ root: CID; stored: Uint8Array }> {
+        // Over one leaf, so both roots are dag-pb and have a CIDv0 form.
+        await writeFile(join(dir, 'honest.txt'), randomBytes(1.5 * MiB))
+        await writeFile(join(dir, 'other.txt'), randomBytes(1.5 * MiB))
+        const honest = await encryptedUpload(join(dir, 'honest.txt'))
+        const other = await encryptedUpload(join(dir, 'other.txt'))
+        const [otherRoot, ...otherRest] = other.blocks
+        if (otherRoot == null) throw new Error('no root block')
+        const stored = await encodeCar(headerRoot(honest.root), [
+          ...honest.blocks,
+          { cid: honest.root.toV0(), bytes: otherRoot.bytes },
+          ...otherRest,
+        ])
+        return { root: honest.root, stored }
+      }
+      const privateGet = (root: CID, stored: Uint8Array) =>
+        get(root, fakeNetwork({}), [GOOD], undefined, {
+          download: { cid: root.toString(), authorizations: async () => ['FOC-Grant reaches'] },
+          fetch: servePiece(stored),
+        })
+
+      it('refuses a header root in the other CID version', async () => {
+        const { root, stored } = await splitPiece((r) => r.toV0())
+        await expect(privateGet(root, stored)).rejects.toThrow(/not rooted at the requested CID/)
+        expect(existsSync(outDir)).toBe(false)
+      })
+
+      it('still reads an honest piece asked for by its CIDv0 root', async () => {
+        await writeFile(join(dir, 'honest.txt'), randomBytes(1.5 * MiB))
+        const honest = await encryptedUpload(join(dir, 'honest.txt'))
+        const stored = await encodeCar(honest.root, honest.blocks)
+        await expect(privateGet(honest.root.toV0(), stored)).resolves.toMatchObject({ encrypted: true })
+      })
+
+      it('refuses a second section for a block already in the CAR', async () => {
+        const { root, stored } = await splitPiece((r) => r)
+        await expect(privateGet(root, stored)).rejects.toThrow(/appears twice in the CAR/)
+      })
+
+      it('refuses a section the DAG does not reach', async () => {
+        await writeFile(join(dir, 'honest.txt'), 'honest')
+        const honest = await encryptedUpload(join(dir, 'honest.txt'))
+        const stray = await block(0x55, new TextEncoder().encode('stray'))
+        const stored = await encodeCar(honest.root, [...honest.blocks, stray])
+        await expect(privateGet(honest.root, stored)).rejects.toThrow(/not part of the DAG/)
+      })
+    })
+
     it('decrypts an encrypted folder under its own name', async () => {
       const source = join(dir, 'photos')
       await mkdir(join(source, 'raw'), { recursive: true })
@@ -593,6 +646,8 @@ describe('get', () => {
         expect(String(input)).toBe(`${GOOD}/download/${PIECE}`)
         const authorization = new Headers(init?.headers).get('authorization') ?? ''
         seen.push(authorization)
+        // A signed request never follows a redirect to another host.
+        expect(init?.redirect).toBe('error')
         // The stored piece is served as raw bytes: no CAR content type, still verified against the root.
         return authorization === 'FOC-Grant reaches'
           ? new Response(new Uint8Array(upload.car), { status: 200 })
@@ -899,6 +954,38 @@ describe('get', () => {
       expect(await readFile(join(outDir, upload.root.toString()), 'utf8')).toBe('tiny')
     })
 
+    describe('with PRIVATE_KEY and an RPC that fails', () => {
+      const RPC_ERROR = 'HTTP request failed. URL: http://127.0.0.1:1/rpc/v1?apikey=secret'
+      beforeEach(async () => {
+        const { initializeSynapse } = await import('../../core/synapse/index.js')
+        vi.mocked(initializeSynapse).mockRejectedValue(new Error(RPC_ERROR))
+      })
+
+      it('still downloads a public CID through IPNI', async () => {
+        await writeFile(join(dir, 'tiny.txt'), 'tiny')
+        const upload = await plainUpload(join(dir, 'tiny.txt'))
+        vi.stubGlobal('fetch', fakeNetwork({ [GOOD]: serve(upload.car) }, ['/dns/good.example/https']).fetch)
+
+        await runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })
+
+        expect(await readFile(join(outDir, upload.root.toString()), 'utf8')).toBe('tiny')
+      })
+
+      it('with --piece, fails without printing the RPC URL', async () => {
+        await writeFile(join(dir, 'tiny.txt'), 'tiny')
+        const upload = await plainUpload(join(dir, 'tiny.txt'))
+        vi.stubGlobal('fetch', fakeNetwork({}).fetch)
+        const PIECE = 'bafkzcibcgmcfzo4vnay2rysh5udpp4ut7lprug3enpwikqvmnjgnekjjcnrwsjy'
+
+        const failure = await runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY, piece: PIECE }).catch(
+          (error: unknown) => error
+        )
+
+        expect(errorChain(failure)).toMatch(/lookup failed/)
+        expect(errorChain(failure)).not.toMatch(/127\.0\.0\.1|apikey/)
+      })
+    })
+
     describe('a private upload', () => {
       const PRIVATE = 'https://private.example'
       const restricted = async () => {
@@ -946,6 +1033,64 @@ describe('get', () => {
         expect(urls).toEqual([`${PRIVATE}/download/${upload.root}`])
         expect(signed).toEqual([upload.root.bytes])
         expect(await readFile(join(outDir, upload.root.toString()), 'utf8')).toBe('tiny')
+      })
+
+      it("with a private --share, presents its Grant only to the sharer's on-chain providers, never the link's hints", async () => {
+        await writeFile(join(dir, 'report.pdf'), 'quarterly numbers')
+        const upload = await encryptedUpload(join(dir, 'report.pdf'))
+        await restricted()
+        // The link's s= host, as an edited link would name it.
+        const share = await createShare({
+          sender: { owner: OWNER },
+          rootCid: upload.root,
+          labels: upload.labels,
+          mode: 'open',
+          private: { cid: upload.root.toString(), providers: ['https://edited.example'], chainId: 314159 },
+        })
+        const urls: string[] = []
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async (input: string | URL | Request) => {
+            urls.push(String(input))
+            if (!String(input).startsWith(`${PRIVATE}/download/`)) return new Response('', { status: 404 })
+            return new Response(new Uint8Array(upload.car), { status: 200 })
+          })
+        )
+
+        await runGet(outDir, undefined, { share: share.link })
+
+        expect(urls).toEqual([`${PRIVATE}/download/${upload.root}`])
+        expect(await readFile(join(outDir, 'report.pdf'), 'utf8')).toBe('quarterly numbers')
+      })
+
+      describe("a private share's providers", () => {
+        const HINT = ['https://edited.example']
+        const auth = { walletAddress: OWNER.address } as never
+        const find = () => sharedProviders(auth, OWNER.address, HINT, pino({ level: 'silent' }))
+
+        it("are the sharer's on-chain ones, never the link's hints, while the chain names any", async () => {
+          await restricted()
+
+          await expect(find()).resolves.toEqual([PRIVATE])
+        })
+
+        it.each([
+          [
+            'names none',
+            async () => vi.mocked((await import('../../core/data-set/index.js')).listDataSets).mockResolvedValue([]),
+          ],
+          [
+            'fails',
+            async () =>
+              vi
+                .mocked((await import('../../core/data-set/index.js')).listDataSets)
+                .mockRejectedValue(new Error('rpc down')),
+          ],
+        ])("fall back to the link's hints when the chain %s", async (_case, arrange) => {
+          await arrange()
+
+          await expect(find()).resolves.toEqual(HINT)
+        })
       })
 
       it('falls back to the public path when no private data set serves it', async () => {
@@ -1014,6 +1159,27 @@ describe('get', () => {
         walletAddress: OWNER.address,
         readOnly: true,
       })
+    })
+
+    it('with --share, refuses plain content at the link root and writes nothing', async () => {
+      await writeFile(join(dir, 'report.pdf'), 'quarterly numbers')
+      const upload = await encryptedUpload(join(dir, 'report.pdf'))
+      await writeFile(join(dir, 'tiny.txt'), 'tiny')
+      const plain = await plainUpload(join(dir, 'tiny.txt'))
+      vi.stubGlobal('fetch', fakeNetwork({ [GOOD]: serve(plain.car) }, ['/dns/good.example/https']).fetch)
+      const share = await createShare({
+        sender: { owner: OWNER },
+        rootCid: upload.root,
+        labels: upload.labels,
+        mode: 'open',
+      })
+      // The link's root is not covered by its share: swapped in transit for a plain upload's.
+      const swapped = share.link.replace(upload.root.toString(), plain.root.toString())
+
+      await expect(runGet(outDir, undefined, { share: swapped })).rejects.toThrow(
+        /plain content, not an encrypted upload/
+      )
+      expect(existsSync(outDir)).toBe(false)
     })
 
     it('with --share, takes the CID from the link: the lone argument is the output directory', async () => {
@@ -1467,6 +1633,29 @@ describe('get', () => {
       await expect(get(upload.root, fakeNetwork({ [BAD]: serve(forged) }), [BAD])).rejects.toThrow(
         `a CAR section is ${3 * MiB} bytes, more than the ${2 * MiB}-byte block limit`
       )
+    })
+
+    describe('section framing', () => {
+      const framed = async (...sections: Uint8Array[]) => {
+        const header = dagCbor.encode({ version: 1, roots: [upload.root] })
+        const path = join(dir, 'framed.car')
+        await writeFile(path, Buffer.concat([encodeVarint(header.length), header, ...sections]))
+        return path
+      }
+
+      it('refuses an empty section, which would cost a read per byte', async () => {
+        const path = await framed(encodeVarint(0), encodeVarint(0))
+
+        await expect(checkFraming(path)).rejects.toThrow('a CAR section is empty')
+      })
+
+      it('refuses more sections than the cap, before the CAR is indexed', async () => {
+        const section = Buffer.concat([encodeVarint(1), Uint8Array.of(1)])
+        const path = await framed(section, section, section)
+
+        await expect(checkFraming(path, 3)).rejects.toThrow('more than 3 sections')
+        await expect(checkFraming(path, 4)).resolves.toBeUndefined()
+      })
     })
 
     it('refuses a CAR that ends inside a section length', async () => {

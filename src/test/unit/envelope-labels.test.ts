@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { newSalt, type PieceMetadata, pieceMetadata } from '@filoz/keysmith'
 import { CarWriter } from '@ipld/car/writer'
 import * as dagPb from '@ipld/dag-pb'
@@ -6,9 +9,10 @@ import { UnixFS } from 'ipfs-unixfs'
 import { CID } from 'multiformats/cid'
 import * as raw from 'multiformats/codecs/raw'
 import { sha256 } from 'multiformats/hashes/sha2'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   EnvelopeLabelsError,
+  envelopeLabelsFromCar,
   NotEncryptedUploadError,
   privateEnvelopeLabels,
   readEnvelopeLabels,
@@ -221,6 +225,22 @@ describe('privateEnvelopeLabels', () => {
     expect(asked).toHaveLength(1)
   })
 
+  it('hashes at most one candidate in a tail that repeats the root CID', async () => {
+    const root = (await fileRoot(await rawCid(new Uint8Array([1])), 1)).cid
+    // Every match of the CID in the tail, and none preceded by the length of a section ending the tail.
+    const tail = new Uint8Array(128 * 1024)
+    for (let i = 0; i + root.bytes.length <= tail.length; i += root.bytes.length) tail.set(root.bytes, i)
+    const digest = vi.spyOn(sha256, 'digest')
+    try {
+      await expect(
+        privateEnvelopeLabels(root, async (range) => (range.startsWith('bytes=0-') ? new Uint8Array(16) : tail))
+      ).rejects.toThrow(/neither the first nor the last/)
+      expect(digest.mock.calls.length).toBeLessThanOrEqual(1)
+    } finally {
+      digest.mockRestore()
+    }
+  })
+
   it("refuses a piece whose first block is another upload's header", async () => {
     const leaf = await envelope(labels())
     const leafCid = await rawCid(leaf)
@@ -232,5 +252,22 @@ describe('privateEnvelopeLabels', () => {
       { cid: root.cid, bytes: root.bytes },
     ])
     await expect(privateEnvelopeLabels(root.cid, rangesOf(car, []))).rejects.toThrow(/neither the first nor the last/)
+  })
+})
+
+describe('envelopeLabelsFromCar', () => {
+  it('reads a CAR keyed by CIDv1 when the root is asked for in its CIDv0 form', async () => {
+    const mine = pieceMetadata({ owner: OWNER, groupKeyId: GROUP_KEY }, { salt: newSalt() })
+    const leaf = await envelope(mine)
+    const leafCid = await rawCid(leaf)
+    const root = await fileRoot(leafCid, leaf.length)
+    const dir = await mkdtemp(join(tmpdir(), 'filecoin-pin-labels-test-'))
+    try {
+      const carPath = join(dir, 'piece.car')
+      await writeFile(carPath, await carOf(root.cid, [{ cid: leafCid, bytes: leaf }, root]))
+      expect(await envelopeLabelsFromCar(carPath, root.cid.toV0())).toEqual(mine)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

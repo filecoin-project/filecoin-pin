@@ -13,9 +13,10 @@
  * together, comma-separated, in `GROUP_KEY_GRANT`. Keysmith's `pickGrant` chooses the narrowest
  * one that reaches what is read or written.
  *
- * Keysmith's `openDelivery` checks the signatures, the expiry, that the session key is the
- * bearer, and the unwrapped key against the commitment the owner signed. It does not know
- * which owner, group key or network to expect, so {@link openGroupKeyGrant} checks those.
+ * Keysmith's `openDelivery` checks the signatures, that the session key is the bearer, and the
+ * unwrapped key against the commitment the owner signed; it only reports whether the Grant has
+ * expired, and {@link precheckGroupKeyGrant} refuses an expired one. It does not know which
+ * owner, group key or network to expect, so {@link openGroupKeyGrant} checks those.
  */
 
 import {
@@ -53,6 +54,7 @@ import {
   NotOwnerError,
   type OwnerGroupKey,
   ownerKeyResolver,
+  shellArg,
 } from './group-key.js'
 
 /** Text prefix of a Grant: names what the blob is. Keysmith's CBOR carries its own version. */
@@ -242,23 +244,18 @@ export async function openGroupKeyGrant(rawText: string, expected: GrantExpectat
     throw new GrantError(`The Grant does not verify (${reason}); copy it again from the console.`)
   }
   const { claim, grant, key } = opened
-
-  if (!sameAddress(claim.owner, expected.walletAddress)) {
-    throw new GrantError(
-      `This Grant is from wallet ${claim.owner}, not ${expected.walletAddress}, which authorized this session key.`
-    )
-  }
-  if (expected.chainId != null && claim.chainId !== BigInt(expected.chainId)) {
-    throw new GrantError(`This Grant is for another network (chain id ${claim.chainId}, not ${expected.chainId}).`)
-  }
-  if (expected.groupKeyId != null && claim.groupKeyId !== expected.groupKeyId.toLowerCase()) {
-    throw new GrantError(`This Grant is for group key ${claim.groupKeyId}, but GROUP_KEY_ID is ${expected.groupKeyId}.`)
-  }
+  // The unwrapped key leaves only with a Grant that passes every check below.
   let group: string | undefined
-  if (claim.node.startsWith('group:')) group = claim.node.slice('group:'.length)
-  else if (claim.node !== 'groupKey') {
-    // A piece Grant opens one existing piece: it can neither write nor read a group.
-    throw new GrantError(`This Grant covers ${claim.node}, not a group key or a group, which login needs.`)
+  try {
+    checkGrantClaim(claim, expected)
+    if (claim.node.startsWith('group:')) group = claim.node.slice('group:'.length)
+    else if (claim.node !== 'groupKey') {
+      // A piece Grant opens one existing piece: it can neither write nor read a group.
+      throw new GrantError(`This Grant covers ${claim.node}, not a group key or a group, which login needs.`)
+    }
+  } catch (error) {
+    key.fill(0)
+    throw error
   }
   return {
     text,
@@ -272,6 +269,21 @@ export async function openGroupKeyGrant(rawText: string, expected: GrantExpectat
     commitment: `v2.${claim.groupKeyCommitment.slice(2)}`,
     grant,
     key,
+  }
+}
+
+/** That a verified Grant is from the expected owner, for the expected network and group key. */
+function checkGrantClaim(claim: VerifiedClaim, expected: GrantExpectations): void {
+  if (!sameAddress(claim.owner, expected.walletAddress)) {
+    throw new GrantError(
+      `This Grant is from wallet ${claim.owner}, not ${expected.walletAddress}, which authorized this session key.`
+    )
+  }
+  if (expected.chainId != null && claim.chainId !== BigInt(expected.chainId)) {
+    throw new GrantError(`This Grant is for another network (chain id ${claim.chainId}, not ${expected.chainId}).`)
+  }
+  if (expected.groupKeyId != null && claim.groupKeyId !== expected.groupKeyId.toLowerCase()) {
+    throw new GrantError(`This Grant is for group key ${claim.groupKeyId}, but GROUP_KEY_ID is ${expected.groupKeyId}.`)
   }
 }
 
@@ -346,14 +358,16 @@ export function grantAuthorizations(
   }
   const bearer = privateKeyToAccount(session.sessionKey)
   return async (cid) => {
-    chains ??= open()
+    // Parsed first: a bad CID must not leave `chains` rejecting with nobody awaiting it.
     const bytes = CID.parse(cid).bytes
+    chains ??= open()
     return Promise.all((await chains).map((chain) => authorizationHeader(bearer, chain, { pieceCid: bytes })))
   }
 }
 
-/** The command that asks for a Grant to `group`. */
-const groupLoginCommand = (group: string): string => `${GRANT_LOGIN_COMMAND} --group ${group}`
+/** The command that asks for a Grant to `group` (the whole group key without one), the group quoted for the shell. */
+export const groupLoginCommand = (group: string | undefined): string =>
+  group == null ? GRANT_LOGIN_COMMAND : `${GRANT_LOGIN_COMMAND} --group ${shellArg(group)}`
 
 /**
  * The Grant a session key writes `group` with (undefined: the Grant's own group): the narrowest
