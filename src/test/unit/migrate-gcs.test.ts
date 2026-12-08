@@ -732,9 +732,9 @@ describe('MigrationDB object sources', () => {
   it('refuses to switch an object between plain and encrypted, registering nothing', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
     db.addSources([obj('a.pdf')])
-    expect(() => db.addSources([obj('new.pdf'), obj('a.pdf')], KEY_A)).toThrow(
-      /gs:\/\/b\/a\.pdf was migrated without --encrypt.*different --db/
-    )
+    const refusal = /gs:\/\/b\/a\.pdf was migrated without --encrypt.*re-run it that way$/
+    expect(() => db.assertSourceMode(KEY_A)).toThrow(refusal)
+    expect(() => db.addSources([obj('new.pdf'), obj('a.pdf')], KEY_A)).toThrow(refusal)
     expect(db.sources().map((s) => s.url)).toEqual(['gs://b/a.pdf'])
     db.close()
   })

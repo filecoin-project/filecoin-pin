@@ -360,6 +360,8 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     const db = new MigrationDB(dbPath, dbScope)
     try {
       db.addCids(cids)
+      // Before anything changes: a refused mode switch must leave the rows as they were.
+      db.assertSourceMode(groupKey?.target.ref.groupKeyId)
       if (gcs != null) db.dropUnlistedSources(new Set(objects.map((o) => o.url)))
       db.addSources(objects, groupKey?.target.ref.groupKeyId)
       cliLog.line(`Registered ${cids.length + objects.length} item(s) from ${sourceArg} (state: ${db.path})`)
