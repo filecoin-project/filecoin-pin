@@ -17,7 +17,7 @@ import { CliFatal, isCliFatal } from '../common/cli-errors.js'
 import { assertUploadFunds, rerunHint } from '../common/funds-preflight.js'
 import { type OwnerGroupKey, ownerGroupKey, ownerSigner } from '../common/group-key.js'
 import { grantGroupKey, loadGroupKeyGrants } from '../common/group-key-grant.js'
-import { assertExplicitDataSets, validatePaymentSetup } from '../common/upload-flow.js'
+import { assertExplicitDataSets, uploadExcludedKeys, validatePaymentSetup } from '../common/upload-flow.js'
 import { getDataDirectory } from '../config.js'
 import { DEFAULT_COPIES, IPFS_INDEXED_METADATA } from '../core/synapse/constants.js'
 import {
@@ -187,7 +187,7 @@ export async function assertMigrateDataSets(
     synapse,
     dataSetIds,
     { ...groupKey?.dataSetMetadata, ...IPFS_INDEXED_METADATA },
-    [],
+    uploadExcludedKeys({ encrypted: groupKey != null, ipfsIndexing: true }),
     logger
   )
 }
