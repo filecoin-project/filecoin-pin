@@ -225,7 +225,7 @@ For detailed guides, see:
 filecoin-pin backup cids.txt --gateway https://your-gateway.example
 ```
 
-`filecoin-pin migrate` is the same command under its original name and takes the same arguments.
+`filecoin-pin migrate` runs the same command and takes the same arguments. Both names stay; the output says "Migrate" under either.
 
 - `--gateway` is required (there is no default); repeat it to try more gateways in order.
 - Each CID is downloaded once and verified block by block, then many CIDs are packed into ~1000 MiB pieces and committed in batches, so a large list does not mean one transaction per CID.

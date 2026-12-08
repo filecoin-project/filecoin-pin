@@ -1,5 +1,4 @@
 import { join } from 'node:path'
-import { Command } from 'commander'
 import { CID } from 'multiformats/cid'
 import { sha256 } from 'multiformats/hashes/sha2'
 import { describe, expect, it } from 'vitest'
@@ -27,6 +26,11 @@ describe('normalizeMigrateOptions', () => {
 
   it('requires at least one --gateway', () => {
     expect(() => normalizeMigrateOptions({})).toThrow(/--gateway/)
+  })
+
+  it('needs no --gateway for a gs:// source, and refuses one', () => {
+    expect(normalizeMigrateOptions({}, true).gateways).toEqual([])
+    expect(() => normalizeMigrateOptions({ gateway: ['https://gw.example'] }, true)).toThrow(/--gateway/)
   })
 
   it('rejects a --gateway that is not an http(s) URL', () => {
@@ -64,6 +68,7 @@ describe('normalizeMigrateOptions', () => {
 
 describe('resolveMigratePaths', () => {
   const scope = { network: 'calibration', owner: '0xABC' }
+  const bucketA = { bucket: 'county-a', prefix: '' }
 
   it('keeps one DB per data dir and stages files per network and owner', () => {
     const paths = resolveMigratePaths('/data/filecoin-pin', scope)
@@ -78,6 +83,24 @@ describe('resolveMigratePaths', () => {
     const b = resolveMigratePaths('/data', { ...scope, owner: '0xDEF' })
     expect(a.dbPath).toBe(b.dbPath)
     expect(a.stagingDir).not.toBe(b.stagingDir)
+  })
+
+  it('gives a gs:// source its own default DB and staging dirs', () => {
+    const cids = resolveMigratePaths('/data', scope)
+    const gcs = resolveMigratePaths('/data', scope, undefined, bucketA)
+    expect(gcs.dbPath).toBe(join('/data', 'migrate', 'migrate-gcs.db'))
+    expect(gcs.memberDir.startsWith(cids.memberDir)).toBe(false)
+    expect(gcs.carStore.startsWith(cids.carStore)).toBe(false)
+    expect(resolveMigratePaths('/data', scope, '/elsewhere/x.db', bucketA).dbPath).toBe('/elsewhere/x.db')
+  })
+
+  it('scopes state and staging per bucket and prefix so one listing never ships another', () => {
+    const a = resolveMigratePaths('/data', scope, undefined, bucketA)
+    const b = resolveMigratePaths('/data', scope, undefined, { bucket: 'county-b', prefix: '' })
+    const sub = resolveMigratePaths('/data', scope, undefined, { bucket: 'county-a', prefix: 'scans/' })
+    expect(new Set([a.dbScope, b.dbScope, sub.dbScope]).size).toBe(3)
+    expect(new Set([a.memberDir, b.memberDir, sub.memberDir]).size).toBe(3)
+    expect(resolveMigratePaths('/data', scope).dbScope).toBe('calibration:0xabc')
   })
 
   it('lets --db override the database path but keeps the staging dirs', () => {
@@ -117,10 +140,6 @@ describe('MIGRATE_DATA_SET_METADATA', () => {
 
 describe('migrateCommand', () => {
   it('answers to backup as well as migrate', () => {
-    const program = new Command().addCommand(migrateCommand)
-    const resolve = (name: string) => program.commands.find((c) => c.name() === name || c.aliases().includes(name))
-
-    expect(resolve('backup')).toBe(resolve('migrate'))
-    expect(resolve('backup')).toBe(migrateCommand)
+    expect(migrateCommand.aliases()).toContain('backup')
   })
 })
