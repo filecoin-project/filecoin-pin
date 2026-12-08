@@ -34,7 +34,10 @@ export const addCommand = new Command('add')
     '--get-share-link',
     'With --encrypt or --private: print a Share link that opens the upload on its own (see get-share-link)'
   )
-  .option('--get-share-link-restricted', 'With --encrypt: print a Share link and its Access key, to send separately')
+  .option(
+    '--get-share-link-restricted',
+    'With --encrypt or --private: print a Share link and its Access key, to send separately'
+  )
   .option(
     '--no-ipfs',
     'Do not index the upload in IPFS: use data sets without IPFS indexing (no IPNI announcement) and skip the IPNI wait'

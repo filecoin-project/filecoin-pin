@@ -41,6 +41,11 @@ export type OwnerSigner = TypedDataSigner & { address: Address }
 /** The `login` command that gives a session key a group key Grant. */
 export const GRANT_LOGIN_COMMAND = 'filecoin-pin login --scopes createDataSet,addPieces,encrypt'
 
+/** A group path as one shell word: keysmith allows spaces and other characters inside a group name. */
+export function shellArg(value: string): string {
+  return /^[\w./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`
+}
+
 export const OWNER_WALLET_REQUIRED = `Encrypted uploads need the owner wallet (set PRIVATE_KEY) or a session key with a group key Grant (run \`${GRANT_LOGIN_COMMAND}\`).`
 
 /** The signing wallet behind a Synapse client; undefined for a session key or a read-only client. */
@@ -171,8 +176,13 @@ export async function ownerGroupKey(
   }
   const ref = { owner: signer.address, groupKeyId: id }
   const keys = await deriveGroupKey(signer, ref, recorded == null ? {} : { commitment: recorded.commitment })
-  const target = writeTarget(keys.descriptor, keys.groupKey, group)
-  if (target.key !== keys.groupKey) keys.groupKey.fill(0)
+  let target: ReturnType<typeof writeTarget> | undefined
+  try {
+    target = writeTarget(keys.descriptor, keys.groupKey, group)
+  } finally {
+    // A group's target holds its own derived key; the group key itself is then no longer needed.
+    if (target?.key !== keys.groupKey) keys.groupKey.fill(0)
+  }
   return { target, dataSetMetadata: encryptedDataSetMetadata(ref, keys.commitment) }
 }
 
@@ -339,14 +349,16 @@ const OWNER_READ_CLAIM_SECONDS = 3600
  * group key its read-restricted data sets record (`foc/gkid`), a root claim for that whole group
  * key with itself as bearer, valid for an hour; each request is signed fresh. The caller presents the
  * headers in turn while the provider answers 403. One wallet signature per group key, on first use.
+ * `getSynapse` is called then too, so a failing RPC fails the fetch that needed it, nothing earlier.
  */
 export function ownerAuthorizations(
-  synapse: Synapse,
+  getSynapse: () => Promise<Synapse>,
   signer: OwnerSigner,
   logger?: Logger
 ): (cid: string) => Promise<string[]> {
   let chains: Promise<Awaited<ReturnType<typeof rootClaim>>['chain'][]> | undefined
   const issue = async () => {
+    const synapse = await getSynapse()
     const restricted = await listDataSets(synapse, {
       filter: (dataSet) =>
         dataSet.isLive &&
@@ -395,8 +407,9 @@ export function ownerAuthorizations(
     return issued
   }
   return async (cid) => {
-    chains ??= issue()
+    // Parsed first: a bad CID must not leave `chains` rejecting with nobody awaiting it.
     const bytes = CID.parse(cid).bytes
+    chains ??= issue()
     return Promise.all((await chains).map((chain) => authorizationHeader(signer, chain, { pieceCid: bytes })))
   }
 }
