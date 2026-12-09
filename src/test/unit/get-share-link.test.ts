@@ -3,6 +3,7 @@ import { bytesToHex } from 'viem'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fetchVerifiedCar } from '../../common/ipfs-car-fetch.js'
 import { parseShareLink, shareKey, shareKeyResolver } from '../../common/share-link.js'
+import { readOnlySynapse } from '../../get/get.js'
 import { readRange, runGetShareLink } from '../../share/get-share-link.js'
 import { GROUP_KEY, OWNER, OWNER_KEY } from '../fixtures/group-key-grants.js'
 
@@ -19,14 +20,18 @@ vi.mock('../../common/envelope-labels.js', async (importOriginal) => ({
 // The real fetch, watched: with no providers, none of the sharer's private uploads serves ROOT, so the link is for a public one
 vi.mock('../../common/ipfs-car-fetch.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../common/ipfs-car-fetch.js')>()
-  return { ...actual, ipniProviderUrls: async () => [], fetchVerifiedCar: vi.fn(actual.fetchVerifiedCar) }
+  return {
+    ...actual,
+    ipniProviderUrls: async () => [],
+    ownProviderUrls: async () => {
+      if (own.error != null) throw own.error
+      return own.providers
+    },
+    fetchVerifiedCar: vi.fn(actual.fetchVerifiedCar),
+  }
 })
 vi.mock('../../get/get.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../get/get.js')>()),
-  ownProviders: async () => {
-    if (own.error != null) throw own.error
-    return own.providers
-  },
   readOnlySynapse: vi.fn(async () => ({})),
 }))
 vi.mock('../../utils/cli-helpers.js', async (importOriginal) => ({
@@ -83,6 +88,7 @@ describe('runGetShareLink', () => {
   })
 
   it('prints no `get --share` instruction for a public upload', async () => {
+    vi.mocked(readOnlySynapse).mockClear()
     header.labels = pieceMetadata({ owner: OWNER.address, groupKeyId: GROUP_KEY }, { salt: newSalt() })
     const printed: string[] = []
     vi.spyOn(console, 'log').mockImplementation((line: string) => printed.push(line))
@@ -90,6 +96,8 @@ describe('runGetShareLink', () => {
     await runGetShareLink(ROOT, { privateKey: OWNER_KEY, network: 'calibration', viewer: 'https://viewer.test/' })
 
     expect(printed.join('\n')).not.toContain('The recipient opens it with')
+    // The private lookup and the envelope lookup share one read-only client.
+    expect(readOnlySynapse).toHaveBeenCalledTimes(1)
   })
 
   it("falls back to the whole piece, naming only the provider that served it, not the sharer's others", async () => {
