@@ -31,7 +31,7 @@ import {
   runDirectUpload,
 } from './direct-upload.js'
 import { failureCategoryOf, StagingError } from './gateway.js'
-import { type BinBuilder, runPackCars } from './pack-cars.js'
+import { type BinBuilder, MAX_UPLOAD_BYTES, runPackCars } from './pack-cars.js'
 import { type StagedMember, stageMember, type VerifyCarOptions } from './verify-car.js'
 
 export interface MigrateRunOptions {
@@ -483,6 +483,14 @@ export async function runMigrate(
           let overran = false
           const size = source.size?.(cid) ?? 0
           const need = size + assemblyExtra(size)
+          if (size > MAX_UPLOAD_BYTES) {
+            source.recordFailure(
+              cid,
+              `${formatFileSize(size)} exceeds the ${formatFileSize(MAX_UPLOAD_BYTES)} per-piece upload cap; not migrated`,
+              'oversized'
+            )
+            continue
+          }
           if (need > budget.hardCap) {
             source.recordFailure(
               cid,
