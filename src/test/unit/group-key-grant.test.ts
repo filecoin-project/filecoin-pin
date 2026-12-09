@@ -338,11 +338,9 @@ describe('group Grants', () => {
     expect(() => grantForPiece(grants, piece())).toThrow(/at the group key root/)
   })
 
-  it("quotes a group name from a piece's labels in the login it suggests", async () => {
+  it("refuses a piece whose group label breaks keysmith's name rules, before suggesting any login", async () => {
     const grants = await openAll('group:a')
-    expect(() => grantForPiece(grants, piece("c d;rm -rf x'y"))).toThrow(
-      /Run `filecoin-pin login --scopes \S+ --group 'c d;rm -rf x'\\''y'` for a Grant/
-    )
+    expect(() => grantForPiece(grants, piece("c d;rm -rf x'y"))).toThrow(/A group name is 1 to 32 of a-z/)
   })
 
   it('decrypts with either of two disjoint group Grants', async () => {
