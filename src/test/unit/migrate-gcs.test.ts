@@ -12,6 +12,7 @@ import {
   adcFetch,
   carBytesBound,
   type GcsFetch,
+  type GcsObject,
   gcsSource,
   listGcsObjects,
   parseGcsUrl,
@@ -46,10 +47,12 @@ function fakeBucket(objects: Record<string, Uint8Array<ArrayBuffer>>, pageSize =
       return bytes == null ? new Response('missing', { status: 404 }) : new Response(bytes)
     }
     const prefix = u.searchParams.get('prefix') ?? ''
-    const matching = names.filter((n) => n.startsWith(prefix))
+    const offset = u.searchParams.get('startOffset') ?? ''
+    const size = Number(u.searchParams.get('maxResults') ?? pageSize)
+    const matching = names.filter((n) => n.startsWith(prefix) && n >= offset)
     const start = Number(u.searchParams.get('pageToken') ?? 0)
-    const page = matching.slice(start, start + pageSize)
-    const next = start + pageSize < matching.length ? String(start + pageSize) : undefined
+    const page = matching.slice(start, start + size)
+    const next = start + size < matching.length ? String(start + size) : undefined
     return Response.json({
       items: page.map((name) => ({
         name,
@@ -60,6 +63,20 @@ function fakeBucket(objects: Record<string, Uint8Array<ArrayBuffer>>, pageSize =
       ...(next != null && { nextPageToken: next }),
     })
   }
+}
+
+async function listPages(source: { bucket: string; prefix: string }, fetchFn: GcsFetch, after?: string) {
+  const pages: GcsObject[][] = []
+  for await (const page of listGcsObjects(source, fetchFn, after)) pages.push(page)
+  return pages
+}
+const listAll = async (source: { bucket: string; prefix: string }, fetchFn: GcsFetch) =>
+  (await listPages(source, fetchFn)).flat()
+
+/** A complete listing of `objects`. */
+function list(db: MigrationDB, objects: Parameters<MigrationDB['addSources']>[0]): void {
+  db.addSources(objects)
+  db.finishListing()
 }
 
 describe('parseGcsUrl', () => {
@@ -87,7 +104,7 @@ describe('listGcsObjects', () => {
       'a/3': enc.encode('333'),
       b: enc.encode('x'),
     })
-    const objects = await listGcsObjects({ bucket: 'bk', prefix: 'a/' }, bucket)
+    const objects = await listAll({ bucket: 'bk', prefix: 'a/' }, bucket)
     expect(objects).toEqual([
       { url: 'gs://bk/a/1', size: 1, generation: 'gen-a/1', crc32c: 'crc-a/1' },
       { url: 'gs://bk/a/2', size: 2, generation: 'gen-a/2', crc32c: 'crc-a/2' },
@@ -97,21 +114,34 @@ describe('listGcsObjects', () => {
 
   it('skips empty folder placeholders, which import under the upload floor', async () => {
     const bucket = fakeBucket({ 'scans/': new Uint8Array(0), 'scans/a': new Uint8Array(1), empty: new Uint8Array(0) })
-    const objects = await listGcsObjects({ bucket: 'bk', prefix: '' }, bucket)
+    const objects = await listAll({ bucket: 'bk', prefix: '' }, bucket)
     expect(objects.map((o) => o.url)).toEqual(['gs://bk/empty', 'gs://bk/scans/a'])
+  })
+
+  it('resumes at the given object without asking for the pages before it', async () => {
+    const one = new Uint8Array(1)
+    const bucket = fakeBucket({ a: one, b: one, c: one, d: one, e: one })
+    const offsets: Array<string | null> = []
+    const counted: GcsFetch = (url) => {
+      offsets.push(new URL(url).searchParams.get('startOffset'))
+      return bucket(url)
+    }
+    const pages = await listPages({ bucket: 'bk', prefix: '' }, counted, 'gs://bk/c')
+    expect(pages.map((page) => page.map((o) => o.url))).toEqual([['gs://bk/c', 'gs://bk/d'], ['gs://bk/e']])
+    expect(offsets).toEqual(['c', 'c'])
   })
 
   it('reports the API error message, not the whole JSON body', async () => {
     const body = JSON.stringify({ error: { code: 403, message: 'no storage.objects.list access', errors: [{}] } })
     const refused: GcsFetch = async () => new Response(body, { status: 403 })
-    await expect(listGcsObjects({ bucket: 'bk', prefix: '' }, refused)).rejects.toThrow(
+    await expect(listAll({ bucket: 'bk', prefix: '' }, refused)).rejects.toThrow(
       /^listing gs:\/\/bk\/ failed: HTTP 403 no storage.objects.list access$/
     )
   })
 
   it('names the bucket when the listing is refused', async () => {
     const refused: GcsFetch = async () => new Response('denied', { status: 403 })
-    await expect(listGcsObjects({ bucket: 'bk', prefix: '' }, refused)).rejects.toThrow(/gs:\/\/bk.*403/)
+    await expect(listAll({ bucket: 'bk', prefix: '' }, refused)).rejects.toThrow(/gs:\/\/bk.*403/)
   })
 
   it('retries a listing page that failed with a server error', async () => {
@@ -120,7 +150,7 @@ describe('listGcsObjects', () => {
     const flaky: GcsFetch = async (url) => (++calls === 2 ? new Response('busy', { status: 503 }) : bucket(url))
     vi.useFakeTimers()
     try {
-      const listing = listGcsObjects({ bucket: 'bk', prefix: '' }, flaky)
+      const listing = listAll({ bucket: 'bk', prefix: '' }, flaky)
       await vi.runAllTimersAsync()
       expect((await listing).map((o) => o.url)).toEqual(['gs://bk/a', 'gs://bk/b', 'gs://bk/c'])
     } finally {
@@ -134,7 +164,7 @@ describe('listGcsObjects', () => {
       calls++
       return new Response('no', { status })
     }
-    await expect(listGcsObjects({ bucket: 'bk', prefix: '' }, refused)).rejects.toThrow(new RegExp(`HTTP ${status}`))
+    await expect(listAll({ bucket: 'bk', prefix: '' }, refused)).rejects.toThrow(new RegExp(`HTTP ${status}`))
     expect(calls).toBe(1)
   })
 
@@ -145,7 +175,7 @@ describe('listGcsObjects', () => {
       ++calls === 1 ? new Response('slow', { status: 408, headers: { 'retry-after': '7' } }) : bucket(url)
     vi.useFakeTimers()
     try {
-      const listing = listGcsObjects({ bucket: 'bk', prefix: '' }, slow)
+      const listing = listAll({ bucket: 'bk', prefix: '' }, slow)
       await vi.advanceTimersByTimeAsync(6999)
       expect(calls).toBe(1)
       await vi.advanceTimersByTimeAsync(1)
@@ -161,7 +191,7 @@ describe('listGcsObjects', () => {
     }
     vi.useFakeTimers()
     try {
-      const listing = expect(listGcsObjects({ bucket: 'bk', prefix: 'p/' }, unreachable)).rejects.toThrow(
+      const listing = expect(listAll({ bucket: 'bk', prefix: 'p/' }, unreachable)).rejects.toThrow(
         /^listing gs:\/\/bk\/p\/ failed: ECONNRESET$/
       )
       await vi.runAllTimersAsync()
@@ -173,7 +203,7 @@ describe('listGcsObjects', () => {
 
   it('lists an object that has no crc32c, as CMEK-encrypted objects do', async () => {
     const bucket = fakeBucket({ 'cmek-1': new Uint8Array(4) })
-    expect(await listGcsObjects({ bucket: 'bk', prefix: '' }, bucket)).toEqual([
+    expect(await listAll({ bucket: 'bk', prefix: '' }, bucket)).toEqual([
       { url: 'gs://bk/cmek-1', size: 4, generation: 'gen-cmek-1', crc32c: null },
     ])
   })
@@ -468,9 +498,9 @@ describe('MigrationDB object sources', () => {
 
   it('forgets a never-imported object the bucket no longer lists', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
-    db.addSources([obj('gone.pdf'), obj('kept.pdf'), obj('done.pdf')])
+    list(db, [obj('gone.pdf'), obj('kept.pdf'), obj('done.pdf')])
     db.recordSourceSuccess('gs://b/done.pdf', { ...MEMBER, cid: 'bafkreia' })
-    db.dropUnlistedSources(new Set(['gs://b/kept.pdf']))
+    list(db, [obj('kept.pdf')])
     expect(db.sources().map((s) => s.url)).toEqual(['gs://b/done.pdf', 'gs://b/kept.pdf'])
     db.close()
   })
@@ -517,11 +547,11 @@ describe('MigrationDB object sources', () => {
 
   it('sweeps only the replaced CID when an object imports, not the whole scope', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
-    db.addSources([obj('a.pdf'), obj('x.pdf')])
+    list(db, [obj('a.pdf'), obj('x.pdf')])
     db.recordSourceSuccess('gs://b/x.pdf', { ...MEMBER, cid: 'bafkreix', url: 'gs://b/x.pdf' })
     db.resetPieceToPending('bafkreix')
     // x.pdf is deleted: its unfinished piece is an orphan the next listing sweeps.
-    db.dropUnlistedSources(new Set(['gs://b/a.pdf']))
+    list(db, [obj('a.pdf')])
     db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
     expect(db.counts()).toMatchObject({ total: 2, pending: 1 })
     db.addSources([obj('a.pdf')])
@@ -545,10 +575,10 @@ describe('MigrationDB object sources', () => {
 
   it('keeps the imported version of a changed object the bucket then deleted', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
-    db.addSources([obj('a.pdf')])
+    list(db, [obj('a.pdf')])
     db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
-    db.addSources([obj('a.pdf', 'gen-new')])
-    db.dropUnlistedSources(new Set())
+    list(db, [obj('a.pdf', 'gen-new')])
+    list(db, [])
     expect(db.pendingSources()).toEqual([])
     expect(db.sources()[0]).toMatchObject({ cid: 'bafkreia', generation: 'gen-a.pdf' })
     db.close()
@@ -556,12 +586,13 @@ describe('MigrationDB object sources', () => {
 
   it('forgets a deleted object whose import never finished', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
-    db.addSources([obj('a.pdf')])
+    list(db, [obj('a.pdf')])
     db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
     db.resetPieceToPending('bafkreia')
-    db.dropUnlistedSources(new Set())
-    db.addSources([])
+    list(db, [])
     expect(db.sources()).toEqual([])
+    // The run's first read of pending work sweeps the piece nothing maps to.
+    expect(gcsSource(db, fakeBucket({})).pending()).toEqual([])
     expect(db.counts()).toMatchObject({ total: 0 })
     db.close()
   })

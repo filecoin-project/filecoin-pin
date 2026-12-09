@@ -32,7 +32,7 @@ import { log as cliLog } from '../utils/cli-logger.js'
 import { chainSupportsFilbeam, printEgressNotice } from '../utils/cli-options-egress.js'
 import { MigrationDB } from './db.js'
 import { DEFAULT_ASSUMED_WINDOW_MS } from './gc-window.js'
-import { adcFetch, type GcsFetch, type GcsObject, gcsSource, listGcsObjects, parseGcsUrl } from './gcs.js'
+import { adcFetch, type GcsFetch, gcsHasObjects, gcsSource, listGcsObjects, parseGcsUrl } from './gcs.js'
 import { DEFAULT_PACK_TARGET_BYTES, MAX_UPLOAD_BYTES, MIN_UPLOAD_BYTES } from './pack-cars.js'
 import { type MigrateSummary, runMigrate } from './run-migrate.js'
 import { parseCidList } from './util.js'
@@ -155,11 +155,20 @@ export function resolveMigratePaths(
   }
 }
 
-/** Register a bucket listing. An empty one still reconciles, and fails only when nothing is left to resume. */
-export function registerListing(db: MigrationDB, sourceArg: string, objects: GcsObject[]): void {
-  db.dropUnlistedSources(new Set(objects.map((o) => o.url)))
-  db.addSources(objects)
-  if (db.sources().length === 0) throw new Error(`no objects found under ${sourceArg}`)
+/**
+ * List the bucket into the DB page by page, resuming an interrupted listing, and reconcile once it
+ * completes. Fails only when nothing is left to resume. Returns how many objects are registered.
+ */
+export async function registerListing(
+  db: MigrationDB,
+  sourceArg: string,
+  gcs: GcsScope,
+  fetchFn: GcsFetch
+): Promise<number> {
+  for await (const page of listGcsObjects(gcs, fetchFn, db.listingCursor())) db.addSources(page)
+  const registered = db.finishListing()
+  if (registered === 0) throw new Error(`no objects found under ${sourceArg}`)
+  return registered
 }
 
 /**
@@ -223,15 +232,13 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
 
     // Read the source before any Synapse work so a bad path or missing credentials fail fast.
     let cids: string[] = []
-    let objects: GcsObject[] = []
     let gcsFetch: GcsFetch | null = null
     if (gcs == null) {
       cids = await readCids(sourceArg)
     } else {
       gcsFetch = await adcFetch()
-      objects = await listGcsObjects(gcs, gcsFetch)
       const dbPath = migrateDbPath(getDataDirectory(), options.db as string | undefined, true)
-      if (objects.length === 0 && !MigrationDB.hasSourceState(dbPath, gcsSourceKey(gcs))) {
+      if (!(await gcsHasObjects(gcs, gcsFetch)) && !MigrationDB.hasSourceState(dbPath, gcsSourceKey(gcs))) {
         throw new Error(`no objects found under ${sourceArg}`)
       }
     }
@@ -291,8 +298,8 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     const db = new MigrationDB(dbPath, dbScope)
     try {
       db.addCids(cids)
-      if (gcs != null) registerListing(db, sourceArg, objects)
-      cliLog.line(`Registered ${cids.length + objects.length} item(s) from ${sourceArg} (state: ${db.path})`)
+      const objects = gcs != null && gcsFetch != null ? await registerListing(db, sourceArg, gcs, gcsFetch) : 0
+      cliLog.line(`Registered ${cids.length + objects} item(s) from ${sourceArg} (state: ${db.path})`)
       cliLog.flush()
 
       const summary = await runMigrate(db, {

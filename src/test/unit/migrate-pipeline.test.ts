@@ -665,7 +665,7 @@ describe('runMigrate pipeline', () => {
     const h = await harness({ cids: [], budgetBytes: 100_000, packTargetBytes: 1000 })
     try {
       const run = async () => {
-        h.db.addSources(await listGcsObjects({ bucket: 'bk', prefix: '' }, bucketFetch))
+        for await (const page of listGcsObjects({ bucket: 'bk', prefix: '' }, bucketFetch)) h.db.addSources(page)
         return runMigrate(h.db, { ...h.options, gateways: [], source: gcsSource(h.db, bucketFetch) }, h.deps)
       }
       const first = await run()

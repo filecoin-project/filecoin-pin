@@ -76,37 +76,46 @@ async function listPage(url: string, source: { bucket: string; prefix: string },
   }
 }
 
-/** Every object under the prefix, following page tokens. */
-export async function listGcsObjects(
+/** Listing pages under the prefix, in name order. `after` is the url of an object to resume at. */
+export async function* listGcsObjects(
   source: { bucket: string; prefix: string },
-  fetchFn: GcsFetch
-): Promise<GcsObject[]> {
-  const objects: GcsObject[] = []
+  fetchFn: GcsFetch,
+  after: string | null = null
+): AsyncGenerator<GcsObject[]> {
+  const root = `gs://${source.bucket}/`
   let pageToken: string | undefined
   do {
     const params = new URLSearchParams({
       prefix: source.prefix,
       fields: 'items(name,size,generation,crc32c),nextPageToken',
     })
+    // Not a saved page token: GCS does not promise one stays valid.
+    if (after != null) params.set('startOffset', after.slice(root.length))
     if (pageToken != null) params.set('pageToken', pageToken)
     const res = await listPage(`${API}/b/${encodeURIComponent(source.bucket)}/o?${params}`, source, fetchFn)
     const page = (await res.json()) as {
       items?: Array<{ name: string; size: string; generation: string; crc32c?: string }>
       nextPageToken?: string
     }
-    for (const item of page.items ?? []) {
+    yield (page.items ?? [])
       // A console "folder" is an empty object named `.../`; it holds no data to back up.
-      if (item.name.endsWith('/') && item.size === '0') continue
-      objects.push({
-        url: `gs://${source.bucket}/${item.name}`,
+      .filter((item) => !(item.name.endsWith('/') && item.size === '0'))
+      .map((item) => ({
+        url: `${root}${item.name}`,
         size: Number(item.size),
         generation: item.generation,
         crc32c: item.crc32c ?? null,
-      })
-    }
+      }))
     pageToken = page.nextPageToken
   } while (pageToken != null)
-  return objects
+}
+
+/** Whether the prefix lists anything, in one small request. */
+export async function gcsHasObjects(source: { bucket: string; prefix: string }, fetchFn: GcsFetch): Promise<boolean> {
+  const params = new URLSearchParams({ prefix: source.prefix, fields: 'items(name),nextPageToken', maxResults: '1' })
+  const res = await listPage(`${API}/b/${encodeURIComponent(source.bucket)}/o?${params}`, source, fetchFn)
+  const page = (await res.json()) as { items?: unknown[]; nextPageToken?: string }
+  return (page.items?.length ?? 0) > 0 || page.nextPageToken != null
 }
 
 /** Upper bound on an object's member CAR: header, plus a CID and length per 1 MiB leaf and a root link for each. */
