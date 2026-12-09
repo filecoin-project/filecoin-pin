@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { readdirSync, statSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,9 +12,10 @@ import { sha256 } from 'multiformats/hashes/sha2'
 import { describe, expect, it } from 'vitest'
 import { MigrationDB } from '../../migrate/db.js'
 import type { DirectUploadDeps, UploadContextLike } from '../../migrate/direct-upload.js'
-import { migrateIncomplete } from '../../migrate/migrate.js'
-import type { BinBuilder } from '../../migrate/pack-cars.js'
-import { type MigrateRunOptions, runMigrate, stagingBudget } from '../../migrate/run-migrate.js'
+import { type GcsFetch, gcsSource, listGcsObjects } from '../../migrate/gcs.js'
+import { migrateIncomplete, resolveMigratePaths } from '../../migrate/migrate.js'
+import { type BinBuilder, MAX_UPLOAD_BYTES } from '../../migrate/pack-cars.js'
+import { type MemberSource, type MigrateRunOptions, runMigrate, stagingBudget } from '../../migrate/run-migrate.js'
 import { stageMember } from '../../migrate/verify-car.js'
 
 // Exercises the budget-clocked pipeline end to end with fake network edges:
@@ -159,7 +161,8 @@ async function harness(config: HarnessOptions) {
 
 async function dirBytes(dir: string): Promise<number> {
   let total = 0
-  for (const entry of await readdir(dir)) total += (await stat(join(dir, entry))).size
+  // A concurrent stager may unlink a temp CAR between readdir and stat.
+  for (const entry of await readdir(dir)) total += (await stat(join(dir, entry)).catch(() => null))?.size ?? 0
   return total
 }
 
@@ -453,6 +456,31 @@ describe('runMigrate pipeline', () => {
     }
   }, 10_000)
 
+  it('marks an object over the upload cap oversized without downloading it', async () => {
+    let fetched = false
+    const bucketFetch: GcsFetch = async () => {
+      fetched = true
+      return new Response(new Uint8Array(10))
+    }
+    const h = await harness({ cids: [], budgetBytes: 100_000, packTargetBytes: 1000 })
+    try {
+      h.db.addSources([{ url: 'gs://bk/huge.bin', size: MAX_UPLOAD_BYTES + 1, generation: '1', crc32c: 'h' }])
+      const summary = await runMigrate(
+        h.db,
+        { ...h.options, gateways: [], source: gcsSource(h.db, bucketFetch) },
+        h.deps
+      )
+
+      expect(fetched).toBe(false)
+      expect(summary.failures).toEqual([
+        { cid: 'gs://bk/huge.bin', error: expect.stringContaining('upload cap'), category: 'oversized' },
+      ])
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
   it('fails a member that cannot fit alongside its own solo CAR', async () => {
     // Over the pack target it ships solo: 2500 staged plus 2500 assembled exceeds the 4000 budget.
     const cids = [{ cid: await cidFor('big'), rawSize: 2500 }]
@@ -615,6 +643,329 @@ describe('runMigrate pipeline', () => {
       await rm(h.dir, { recursive: true, force: true })
     }
   })
+
+  it('imports bucket objects and skips them on the next daily run', async () => {
+    const enc = new TextEncoder()
+    const objects: Record<string, Uint8Array<ArrayBuffer>> = {
+      'a.pdf': enc.encode('a'.repeat(700)),
+      'b.tiff': enc.encode('b'.repeat(900)),
+      'copy-of-a.pdf': enc.encode('a'.repeat(700)),
+    }
+    const reads: string[] = []
+    const bucketFetch: GcsFetch = async (url) => {
+      const name = decodeURIComponent(new URL(url).pathname.split('/o/')[1] ?? '')
+      if (name === '') {
+        return Response.json({
+          items: Object.keys(objects).map((n) => ({ name: n, size: '1', generation: '1', crc32c: `crc-${n}` })),
+        })
+      }
+      reads.push(name)
+      return new Response(objects[name] ?? null)
+    }
+    const h = await harness({ cids: [], budgetBytes: 100_000, packTargetBytes: 1000 })
+    try {
+      const run = async () => {
+        h.db.addSources(await listGcsObjects({ bucket: 'bk', prefix: '' }, bucketFetch))
+        return runMigrate(h.db, { ...h.options, gateways: [], source: gcsSource(h.db, bucketFetch) }, h.deps)
+      }
+      const first = await run()
+      expect(first.pieces).toMatchObject({ total: 2, succeeded: 2, failed: 0, pending: 0 })
+      expect(migrateIncomplete(first)).toBe(false)
+      const manifest = h.db.sources()
+      expect(manifest.map((s) => s.url)).toEqual(['gs://bk/a.pdf', 'gs://bk/b.tiff', 'gs://bk/copy-of-a.pdf'])
+      // Same content, same CID: one piece row, both names in the manifest.
+      expect(manifest[2]?.cid).toBe(manifest[0]?.cid)
+      expect(await readdir(h.options.memberDir)).toEqual([])
+
+      reads.length = 0
+      h.events.length = 0
+      await run()
+      expect(reads).toEqual([])
+      expect(h.events.filter((e) => e.startsWith('store:'))).toEqual([])
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps concurrent bucket imports inside the budget while they stream', async () => {
+    const names = ['a', 'b', 'c', 'd', 'e', 'f']
+    let fetches = 0
+    const bucketFetch: GcsFetch = async (url) => {
+      const name = decodeURIComponent(new URL(url).pathname.split('/o/')[1] ?? '')
+      let sent = 0
+      fetches++
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            await new Promise((resolve) => setTimeout(resolve, 1))
+            if (sent === 9) return controller.close()
+            sent++
+            controller.enqueue(new Uint8Array(10_000).fill(name.charCodeAt(0) + sent))
+          },
+        })
+      )
+    }
+    // Hard cap 200 KB; six 90 KB objects on four workers would stage 360 KB if counted after import.
+    const h = await harness({ cids: [], budgetBytes: 300_000, packTargetBytes: 100_000 })
+    const memberBytes = (): number =>
+      readdirSync(h.options.memberDir).reduce(
+        (n, f) => n + (statSync(join(h.options.memberDir, f), { throwIfNoEntry: false })?.size ?? 0),
+        0
+      )
+    let peak = 0
+    const source = gcsSource(h.db, bucketFetch)
+    const recordSuccess: typeof source.recordSuccess = (url, member) => {
+      peak = Math.max(peak, memberBytes())
+      return h.db.recordSourceSuccess(url, member)
+    }
+    try {
+      h.db.addSources(names.map((n) => ({ url: `gs://bk/${n}`, size: 90_000, generation: '1', crc32c: n })))
+      const summary = await runMigrate(
+        h.db,
+        { ...h.options, gateways: [], source: { ...source, recordSuccess } },
+        h.deps
+      )
+      expect(summary.pieces).toMatchObject({ total: 6, succeeded: 6 })
+      expect(peak).toBeLessThanOrEqual(200_000)
+      expect(fetches).toBe(6)
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it('fails an object larger than the download ceiling without reading it, and imports the rest', async () => {
+    const reads: string[] = []
+    const bucketFetch: GcsFetch = async (url) => {
+      reads.push(decodeURIComponent(new URL(url).pathname.split('/o/')[1] ?? ''))
+      return new Response(new Uint8Array(1000))
+    }
+    // Hard cap 200 KB.
+    const h = await harness({ cids: [], budgetBytes: 300_000, packTargetBytes: 100_000 })
+    try {
+      h.db.addSources([
+        { url: 'gs://bk/huge', size: 250_000, generation: '1', crc32c: 'h' },
+        { url: 'gs://bk/small', size: 1000, generation: '1', crc32c: 's' },
+      ])
+      const summary = await runMigrate(
+        h.db,
+        { ...h.options, concurrency: 1, gateways: [], source: gcsSource(h.db, bucketFetch) },
+        h.deps
+      )
+      expect(reads).toEqual(['small'])
+      expect(summary.failures).toEqual([expect.objectContaining({ cid: 'gs://bk/huge', category: 'staging_budget' })])
+      expect(summary.pieces).toMatchObject({ succeeded: 1 })
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it('releases the part of a reservation an object did not use', async () => {
+    // Listed at 90 KB, staged as 10 KB: a listing can overstate what the import writes.
+    const bucketFetch: GcsFetch = async (url) =>
+      new Response(new Uint8Array(10_000).fill(new URL(url).pathname.charCodeAt(new URL(url).pathname.length - 1)))
+    const names = ['a', 'b', 'c', 'd', 'e', 'f']
+    // Hard cap 200 KB: leaking 80 KB per object would block the third.
+    const h = await harness({ cids: [], budgetBytes: 300_000, packTargetBytes: 100_000 })
+    try {
+      h.db.addSources(names.map((n) => ({ url: `gs://bk/${n}`, size: 90_000, generation: '1', crc32c: n })))
+      const summary = await runMigrate(
+        h.db,
+        { ...h.options, concurrency: 1, gateways: [], source: gcsSource(h.db, bucketFetch) },
+        h.deps
+      )
+      expect(summary.pieces).toMatchObject({ total: 6, succeeded: 6 })
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it('reserves CAR framing so workers that start at the download ceiling together still finish', async () => {
+    const reads: string[] = []
+    const bucketFetch: GcsFetch = async (url) => {
+      const name = decodeURIComponent(new URL(url).pathname.split('/o/')[1] ?? '')
+      reads.push(name)
+      return new Response(new Uint8Array(100_000).fill(name.charCodeAt(0)))
+    }
+    // Hard cap 200 KB: two 100 KB objects fill it exactly before CAR framing.
+    const h = await harness({ cids: [], budgetBytes: 300_000, packTargetBytes: 100_000 })
+    try {
+      h.db.addSources(['a', 'b'].map((n) => ({ url: `gs://bk/${n}`, size: 100_000, generation: '1', crc32c: n })))
+      const summary = await runMigrate(
+        h.db,
+        { ...h.options, concurrency: 2, gateways: [], source: gcsSource(h.db, bucketFetch) },
+        h.deps
+      )
+      expect(summary.pieces).toMatchObject({ total: 2, succeeded: 2, pending: 0 })
+      expect(reads.sort()).toEqual(['a', 'b'])
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it('records a real download error even when a sibling holds the budget over its ceiling', async () => {
+    const signal = () => {
+      let resolve: () => void = () => undefined
+      const promise = new Promise<void>((r) => {
+        resolve = r
+      })
+      return { promise, resolve }
+    }
+    const [bStarted, aReported, bReported, aOver, bDone] = [signal(), signal(), signal(), signal(), signal()]
+    const attempts = { a: 0, b: 0 }
+    const h = await harness({ cids: [], budgetBytes: 300_000, packTargetBytes: 100_000 })
+    // Hard cap 200 KB: `a` alone runs to 210 KB and holds it while `b` fails for an unrelated reason.
+    const source: MemberSource = {
+      pending: () => ['a', 'b'],
+      async stage(item, _dir, opts) {
+        attempts[item as 'a' | 'b']++
+        const onBytes = opts.onBytes ?? (() => undefined)
+        if (item === 'a') {
+          await bStarted.promise
+          onBytes(100_000)
+          aReported.resolve()
+          await bReported.promise
+          try {
+            onBytes(110_000)
+          } catch (err) {
+            aOver.resolve()
+            await bDone.promise
+            onBytes(-210_000)
+            throw err
+          }
+        }
+        if (attempts.b > 1) throw new Error('socket hang up')
+        bStarted.resolve()
+        await aReported.promise
+        onBytes(40_000)
+        bReported.resolve()
+        await aOver.promise
+        try {
+          onBytes(-40_000)
+        } finally {
+          bDone.resolve()
+        }
+        throw new Error('socket hang up')
+      },
+      recordSuccess: () => true,
+      recordFailure: (item, error, category) => failures.push({ item, error, category }),
+    }
+    const failures: Array<{ item: string; error: string; category: string }> = []
+    try {
+      await runMigrate(h.db, { ...h.options, concurrency: 2, source }, h.deps)
+      expect(failures).toContainEqual({ item: 'b', error: 'socket hang up', category: 'other' })
+      expect(attempts.b).toBe(1)
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it('frees a duplicate object before waking the workers parked behind it', async () => {
+    const same = new Uint8Array(143_000).fill(1)
+    const objects: Record<string, Uint8Array<ArrayBuffer>> = {
+      orig: same,
+      alias: same,
+      zfresh: new Uint8Array(143_000).fill(2),
+    }
+    const reads: string[] = []
+    const bucketFetch: GcsFetch = async (url) => {
+      const name = decodeURIComponent(new URL(url).pathname.split('/o/')[1] ?? '')
+      reads.push(name)
+      return new Response(objects[name] ?? null)
+    }
+    const listed = (names: string[]) =>
+      names.map((n) => ({ url: `gs://bk/${n}`, size: 143_000, generation: '1', crc32c: n }))
+    const h = await harness({ cids: [], budgetBytes: 300_000, packTargetBytes: 100_000 })
+    try {
+      const opts = { ...h.options, concurrency: 2, gateways: [], source: gcsSource(h.db, bucketFetch) }
+      h.db.addSources(listed(['orig']))
+      await runMigrate(h.db, opts, h.deps)
+      reads.length = 0
+      h.db.addSources(listed(['alias', 'zfresh']))
+      const summary = await runMigrate(h.db, opts, h.deps)
+      expect(reads).toEqual(['alias', 'zfresh'])
+      expect(summary.pieces).toMatchObject({ pending: 0, failed: 0 })
+      expect(migrateIncomplete(summary)).toBe(false)
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it("never stages, packs, uploads or commits another listing's leftovers", async () => {
+    const h = await harness({ cids: [], budgetBytes: 100_000, packTargetBytes: 1000 })
+    const owner = { network: 'calibration', owner: '0xabc' }
+    const dbPath = join(h.dir, 'migrate-gcs.db')
+    const a = resolveMigratePaths(h.dir, owner, dbPath, { bucket: 'a', prefix: '' })
+    const b = resolveMigratePaths(h.dir, owner, dbPath, { bucket: 'b', prefix: '' })
+    for (const d of [a.memberDir, a.carStore, b.memberDir, b.carStore]) await mkdir(d, { recursive: true })
+    const dbA = new MigrationDB(dbPath, a.dbScope)
+    const dbB = new MigrationDB(dbPath, b.dbScope)
+    // gs://a was interrupted with a staged member, a built piece, and a parked upload.
+    const staged = join(a.memberDir, 'a1.car')
+    await writeFile(staged, new Uint8Array(600))
+    const member = async (cid: string, memberCarPath: string) => ({
+      cid,
+      pieceCid: await cidFor(`piece-${cid}`),
+      rawSize: 600,
+      gateway: 'gcs',
+      url: `gs://a/${cid}`,
+      memberCarPath,
+      memberSha256: createHash('sha256').update(new Uint8Array(600)).digest('hex'),
+    })
+    dbA.addSources(['a1', 'a2', 'a3'].map((n) => ({ url: `gs://a/${n}`, size: 600, generation: '1', crc32c: n })))
+    dbA.recordSourceSuccess('gs://a/a1', await member('a1', staged))
+    const built: string[] = []
+    for (const n of ['a2', 'a3']) {
+      dbA.recordSourceSuccess(`gs://a/${n}`, await member(n, join(a.memberDir, `${n}.car`)))
+      const subPieceCid = await cidFor(`bin-${n}`)
+      const carPath = join(a.carStore, `${subPieceCid}.car`)
+      await writeFile(carPath, new Uint8Array(600))
+      dbA.recordBuiltSubPiece({
+        subPieceCid,
+        assembledCarLength: 600,
+        targetSizeBytes: 1000,
+        carPath,
+        assembledSha256: 'sha',
+        members: [{ cid: n, rawSize: 600, sha256: null }],
+      })
+      built.push(subPieceCid)
+    }
+    dbA.recordUploadParked(built[1] ?? '', 'p1', 'primary', '7')
+
+    const bucketFetch: GcsFetch = async (url) =>
+      new URL(url).pathname.endsWith('/o') ? Response.json({ items: [] }) : new Response(new Uint8Array(700).fill(7))
+    try {
+      dbB.addSources([{ url: 'gs://b/b1', size: 700, generation: '1', crc32c: 'b1' }])
+      const opts = {
+        ...h.options,
+        gateways: [],
+        memberDir: b.memberDir,
+        carStore: b.carStore,
+        stagingDir: b.stagingDir,
+      }
+      const summary = await runMigrate(dbB, { ...opts, source: gcsSource(dbB, bucketFetch) }, h.deps)
+      expect(summary.pieces).toMatchObject({ total: 1, succeeded: 1 })
+      expect(h.events.filter((e) => e.startsWith('store:'))).toHaveLength(1)
+      for (const sub of built) expect(h.events).not.toContain(`store:${sub}`)
+      expect(h.events.filter((e) => e.startsWith('commit:'))).toEqual(['commit:1'])
+      expect(dbA.donePiecesFreeForPacking().map((p) => p.cid)).toEqual(['a1'])
+      expect(dbA.subPiecesNeedingUpload('p1').map((s) => s.subPieceCid)).toEqual([built[0]])
+      expect(dbA.parkedUploads('p1').map((u) => u.subPieceCid)).toEqual([built[1]])
+      expect((await readdir(a.memberDir)).sort()).toEqual(['a1.car'])
+      expect((await readdir(a.carStore)).length).toBe(2)
+    } finally {
+      dbA.close()
+      dbB.close()
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
 
   it('reuses members already staged on disk when resuming', async () => {
     const staged = await cidFor('already-staged')

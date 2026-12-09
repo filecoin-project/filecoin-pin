@@ -28,7 +28,7 @@ export const addCommand = new Command('add')
   )
   .option(
     '--group <path>',
-    'With --encrypt or --private: write under this group (a/b/c) of the group key, so Grants for that group (or one above it) can read it. A session key needs a Grant that covers it (login --group). Group names are public in the envelope.'
+    'With --encrypt or --private: write under this group (a/b/c: up to 8 names of 1-32 lowercase a-z, 0-9, ".", "_" or "-") of the group key, so Grants for that group (or one above it) can read it. A session key needs a Grant that covers it (login --group). Group names are public in the envelope.'
   )
   .option(
     '--get-share-link',

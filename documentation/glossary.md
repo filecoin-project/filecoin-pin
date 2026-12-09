@@ -202,7 +202,7 @@ Data Set metadata is stored and remains queryable on-chain. Piece metadata (`ipf
 
 ## Member CAR
 
-A single source [CID](#cid)'s verified [CAR](#car), downloaded from a trustless gateway by the `backup` (`migrate`) command and staged on disk. Members are bin-packed into one multi-root CAR that becomes a [Piece](#piece); the member file is deleted once the packed piece records it. See [How backup and migrate work](migrate.md).
+A single source [CID](#cid)'s verified [CAR](#car), downloaded from a trustless gateway or built from one bucket object by the `backup` (`migrate`) command, and staged on disk. Members are bin-packed into one multi-root CAR that becomes a [Piece](#piece); the member file is deleted once the packed piece records it. See [How backup and migrate work](migrate.md).
 
 ## Owner
 

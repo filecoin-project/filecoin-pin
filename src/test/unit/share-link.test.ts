@@ -3,6 +3,7 @@ import {
   decodeDelivery,
   decodeGrant,
   deriveGroupKey,
+  encodeDelivery,
   keyForEnvelope,
   newSalt,
   type PieceMetadata,
@@ -21,6 +22,7 @@ import {
   MAX_SHARE_PROVIDERS,
   parseAccessKey,
   parseShareLink,
+  ShareLinkError,
   type ShareSender,
   shareDownload,
   shareKey,
@@ -381,6 +383,27 @@ describe('share links for private uploads', () => {
     )
   })
 
+  it('delegates from a whole-key Grant when a narrower group Grant allows no delegation', async () => {
+    const open = (node: string, maxDepth: number) =>
+      makeGrant({ node, maxDepth }).then((text) =>
+        openGroupKeyGrant(text, {
+          sessionKey: SESSION_KEY,
+          walletAddress: OWNER.address,
+          chainId: CALIBRATION_CHAIN_ID,
+        })
+      )
+    const labels = labelsFor(newSalt(), 'team')
+    const share = await createShare({
+      sender: { grants: [await open('group:team', 0), await open('groupKey', 1)], sessionKey: SESSION_KEY },
+      rootCid: ROOT,
+      labels,
+      mode: 'open',
+      viewer: VIEWER,
+      private: target,
+    })
+    expect(decodeDelivery(parseShareLink(share.link).payload).chain.links).toHaveLength(2)
+  })
+
   it('names the login without --group for a whole group key Grant that allows no delegation', async () => {
     const refused = createShare({
       sender: await groupSender('groupKey', 0),
@@ -413,6 +436,41 @@ describe('share links for private uploads', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  /** A private share's parsed link, its Delivery rewritten by `edit`. */
+  const editedShare = async (edit: (link: { signature: string; pieceCid?: Uint8Array }) => void) => {
+    const share = await createShare({
+      sender: { owner: OWNER },
+      rootCid: ROOT,
+      labels: labelsFor(),
+      mode: 'open',
+      viewer: VIEWER,
+      private: target,
+    })
+    const parsed = parseShareLink(share.link)
+    const { chain, grant } = decodeDelivery(parsed.payload)
+    const last = chain.links.at(-1)
+    if (last == null) throw new Error('no link')
+    edit(last)
+    return { parsed: { ...parsed, payload: encodeDelivery(chain, grant) }, T: shareKey(parsed, undefined) }
+  }
+
+  it('refuses a Delivery with a tampered signature, before any download', async () => {
+    const { parsed, T } = await editedShare((l) => {
+      l.signature = `${l.signature.slice(0, 10)}${l.signature[10] === '0' ? '1' : '0'}${l.signature.slice(11)}`
+    })
+    await expect(shareDownload(parsed, T)).rejects.toThrow(/Share link is damaged \(its claim chain does not verify/)
+    await expect(shareOwner(parsed, T)).rejects.toThrow(ShareLinkError)
+  })
+
+  it('names a malformed locator as a damaged link', async () => {
+    const { parsed, T } = await editedShare((l) => {
+      l.pieceCid = new Uint8Array([1, 2, 3])
+    })
+    await expect(shareDownload(parsed, T)).rejects.toThrow(
+      /Share link is damaged \(its locator is not a CID\); copy it again/
+    )
   })
 
   const withHints = (...hints: string[]) =>
