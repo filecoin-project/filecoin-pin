@@ -165,7 +165,9 @@ export async function registerListing(
   gcs: GcsScope,
   fetchFn: GcsFetch
 ): Promise<number> {
-  for await (const page of listGcsObjects(gcs, fetchFn, db.listingCursor())) db.addSources(page)
+  const cursor = db.listingCursor()
+  if (cursor != null) cliLog.line(`Resuming the interrupted listing of ${sourceArg} at ${cursor}`)
+  for await (const page of listGcsObjects(gcs, fetchFn, cursor)) db.addSources(page)
   const registered = db.finishListing()
   if (registered === 0) throw new Error(`no objects found under ${sourceArg}`)
   return registered
