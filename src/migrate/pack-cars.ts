@@ -332,11 +332,11 @@ export async function runPackCars(
       // Nothing else is coming to share a piece with them, and a piece under
       // the floor is rejected at store time.
       log.message(
-        `! ${p.cid} (${p.rawSize} bytes) is under the ${MIN_UPLOAD_BYTES}-byte upload floor and nothing is left to pack it with; not migrated`
+        `! ${p.cid} (${p.rawSize} bytes) is under the ${MIN_UPLOAD_BYTES}-byte upload floor and nothing is left to pack it with; not backed up`
       )
       db.recordPieceFailure(
         p.cid,
-        `piece would be ${p.rawSize} bytes, under the ${MIN_UPLOAD_BYTES}-byte upload minimum; migrate it in a list with other CIDs`,
+        `piece would be ${p.rawSize} bytes, under the ${MIN_UPLOAD_BYTES}-byte upload minimum; back it up in a list with other CIDs`,
         'other'
       )
       const memberPath = memberPaths.get(p.cid)
@@ -351,7 +351,7 @@ export async function runPackCars(
   const overCap: string[] = []
   for (const p of solo) {
     if (p.rawSize > MAX_UPLOAD_BYTES) {
-      log.message(`! ${p.cid} (${p.rawSize} bytes) exceeds the ${MAX_UPLOAD_BYTES}-byte upload cap; not migrated`)
+      log.message(`! ${p.cid} (${p.rawSize} bytes) exceeds the ${MAX_UPLOAD_BYTES}-byte upload cap; not backed up`)
       overCap.push(p.cid)
       db.markOversized([p.cid])
       const memberPath = memberPaths.get(p.cid)

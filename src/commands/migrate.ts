@@ -3,8 +3,8 @@ import { migrateIncomplete, runMigrateFromCli } from '../migrate/migrate.js'
 import { addAuthOptions, addContextSelectionOptions } from '../utils/cli-options.js'
 import { EGRESS_PROVIDERS } from '../utils/cli-options-egress.js'
 
-export const migrateCommand = new Command('migrate')
-  .alias('backup')
+export const migrateCommand = new Command('backup')
+  .alias('migrate')
   .description(
     'Back up or migrate IPFS content to Filecoin from a CID list or a GCS bucket, packing items into batched pieces'
   )

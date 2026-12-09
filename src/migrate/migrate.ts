@@ -209,7 +209,7 @@ async function readCids(cidListFile: string): Promise<string[]> {
  * the command UI layer and command files only own exit-code handling.
  */
 export async function runMigrateFromCli(sourceArg: string, options: Record<string, unknown>): Promise<MigrateSummary> {
-  intro(pc.bold('Filecoin Pin Migrate'))
+  intro(pc.bold('Filecoin Pin Backup'))
   const spinner = createSpinner()
 
   const logger = pino({ level: process.env.LOG_LEVEL || 'silent' })
@@ -257,7 +257,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     if (isSessionKeyMode(synapse)) {
       // A session key cannot deposit, so check the account can pay before
       // any download happens and point at the console when it cannot.
-      spinner.start('Checking the account can pay for this migration...')
+      spinner.start('Checking the account can pay for this backup...')
       await assertUploadFunds(
         synapse,
         packTargetBytes,
@@ -271,7 +271,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
         rerunHint(),
         spinner
       )
-      spinner.stop(`${pc.green('✓')} Account can pay for this migration`)
+      spinner.stop(`${pc.green('✓')} Account can pay for this backup`)
     } else {
       spinner.start('Checking payment setup...')
       await validatePaymentSetup(synapse, packTargetBytes, spinner)
@@ -316,9 +316,9 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
       printSummary(summary)
 
       if (migrateIncomplete(summary)) {
-        outro('Migrate finished with unmigrated CIDs; see the summary above')
+        outro('Backup finished with CIDs not backed up; see the summary above')
       } else {
-        outro('Migrate completed successfully')
+        outro('Backup completed successfully')
       }
       return summary
     } finally {
@@ -327,13 +327,13 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
   } catch (error) {
     if (isCliFatal(error)) {
       spinner.stop()
-      logger.error({ event: 'migrate.failed', error }, 'Migrate failed')
+      logger.error({ event: 'migrate.failed', error }, 'Backup failed')
       throw error
     }
     const msg = error instanceof Error ? error.message : 'Unknown error'
-    spinner.stop(`${pc.red('✗')} Migrate failed: ${msg}`)
-    logger.error({ event: 'migrate.failed', error }, 'Migrate failed')
-    cancel('Migrate failed')
+    spinner.stop(`${pc.red('✗')} Backup failed: ${msg}`)
+    logger.error({ event: 'migrate.failed', error }, 'Backup failed')
+    cancel('Backup failed')
     throw new CliFatal(msg, { cause: error instanceof Error ? error : undefined })
   }
 }
@@ -346,7 +346,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
  */
 function printSummary(summary: MigrateSummary): void {
   cliLog.line('')
-  cliLog.line(pc.bold('Migration summary'))
+  cliLog.line(pc.bold('Backup summary'))
   const p = summary.pieces
   cliLog.line(
     `CIDs: ${p.total} total, ${pc.green(String(p.succeeded))} downloaded, ${p.failed} failed, ` +

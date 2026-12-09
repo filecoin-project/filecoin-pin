@@ -141,8 +141,9 @@ describe('MIGRATE_DATA_SET_METADATA', () => {
 })
 
 describe('migrateCommand', () => {
-  it('answers to backup as well as migrate', () => {
-    expect(migrateCommand.aliases()).toContain('backup')
+  it('is named backup and answers to migrate', () => {
+    expect(migrateCommand.name()).toBe('backup')
+    expect(migrateCommand.aliases()).toContain('migrate')
   })
 })
 

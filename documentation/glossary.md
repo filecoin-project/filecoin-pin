@@ -164,7 +164,7 @@ This is the primary smart contract used when interacting with the warm storage f
 
 ## GC Window
 
-The time a [Service Provider](#service-provider)'s [Curio](#curio) instance keeps a [Parked Piece](#parked-piece) before garbage-collecting it (roughly 2 hours by default, provider-configurable, not discoverable on chain). The `migrate` command schedules its batched `addPieces` commits to land before its per-provider estimate of this window expires, and lowers the estimate when it observes a GC rejection.
+The time a [Service Provider](#service-provider)'s [Curio](#curio) instance keeps a [Parked Piece](#parked-piece) before garbage-collecting it (roughly 2 hours by default, provider-configurable, not discoverable on chain). The `backup` command schedules its batched `addPieces` commits to land before its per-provider estimate of this window expires, and lowers the estimate when it observes a GC rejection.
 
 ## IPFS Root CID
 
@@ -197,7 +197,7 @@ Data Set metadata is stored and remains queryable on-chain. Piece metadata (`ipf
 
 ## Member CAR
 
-A single source [CID](#cid)'s verified [CAR](#car), downloaded from a trustless gateway or built from one bucket object by the `backup` (`migrate`) command, and staged on disk. Members are bin-packed into one multi-root CAR that becomes a [Piece](#piece); the member file is deleted once the packed piece records it. See [How backup and migrate work](migrate.md).
+A single source [CID](#cid)'s verified [CAR](#car), downloaded from a trustless gateway or built from one bucket object by the `backup` (`migrate`) command, and staged on disk. Members are bin-packed into one multi-root CAR that becomes a [Piece](#piece); the member file is deleted once the packed piece records it. See [How backup works](backup.md).
 
 ## Owner
 
