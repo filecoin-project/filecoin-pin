@@ -486,7 +486,7 @@ export async function runMigrate(
           if (size > MAX_UPLOAD_BYTES) {
             source.recordFailure(
               cid,
-              `${formatFileSize(size)} exceeds the per-piece upload cap; not migrated`,
+              `${formatFileSize(size)} exceeds the ${formatFileSize(MAX_UPLOAD_BYTES)} per-piece upload cap; not migrated`,
               'oversized'
             )
             continue
