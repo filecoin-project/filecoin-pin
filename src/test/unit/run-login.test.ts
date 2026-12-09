@@ -897,12 +897,13 @@ describe('runLogin', () => {
       )
     })
 
-    it('quotes a group path with spaces in the resume hint, so it copies as one argument', async () => {
+    it("refuses a group path outside keysmith's name rules before any login", async () => {
       savedKey()
 
-      await runLogin({ group: "photos 2026/it's", wait: false }, silentStdin(false))
-
-      expect(output()).toContain(`rerun \`filecoin-pin login --group 'photos 2026/it'\\''s'\` to check it`)
+      await expect(runLogin({ group: "photos 2026/it's", wait: false }, silentStdin(false))).rejects.toThrow(
+        /Invalid group "photos 2026\/it's": A group name is 1 to 32 of a-z/
+      )
+      expect(vi.mocked(openBrowser)).not.toHaveBeenCalled()
     })
 
     it('login --grant before the authorization was seen resumes the wait on the saved network, then imports', async () => {
