@@ -210,7 +210,9 @@ async function saveGrant(
 ): Promise<SavedSession> {
   let saved: Awaited<ReturnType<typeof savedGrants>>
   try {
-    saved = await savedGrants(session, chainId)
+    // The Grants on disk now, not the snapshot's: another login may have saved one since it was read.
+    const onDisk = readSessionFile(path)?.groupKeyGrant
+    saved = await savedGrants(onDisk === undefined ? session : { ...session, groupKeyGrant: onDisk }, chainId)
   } finally {
     // Only the Grant's text is saved: its key is not needed, whatever happens.
     opened.key.fill(0)
