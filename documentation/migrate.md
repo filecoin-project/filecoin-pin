@@ -57,7 +57,7 @@ Two runs against the same `migrate.db` at the same time are not supported.
 
 ## Data sets and cost
 
-Migrate writes into its own [data sets](glossary.md#data-set), tagged with `migrate: true` [metadata](glossary.md#metadata), separate from the data sets `add` and `import` use. Pass `--data-set-id` to target an existing one instead.
+Migrate writes into its own [data sets](glossary.md#data-set), tagged with `migrate: true` [metadata](glossary.md#metadata), separate from the data sets `add` and `import` use. Pass `--data-set-id` to target an existing one instead. Migrate uploads are plain, so `--data-set-id` must name a public data set: an encrypted or [private](glossary.md#private-data-set) one is refused before anything is downloaded.
 
 Egress defaults to `none` for migrate: bulk archives will not pay [FilBeam](glossary.md#filbeam-egress) CDN lockup unless you ask for it with `--egress-provider beam`. Storage costs are the same as any other upload; run `filecoin-pin payments status` before a large migration.
 
