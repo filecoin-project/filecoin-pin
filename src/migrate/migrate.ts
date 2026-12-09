@@ -117,6 +117,14 @@ export function normalizeMigrateOptions(options: Record<string, unknown>, gcs = 
   }
 }
 
+type GcsScope = { bucket: string; prefix: string }
+
+const gcsSourceKey = (gcs: GcsScope): string => `gs://${gcs.bucket}/${gcs.prefix}`
+
+function migrateDbPath(dataDir: string, dbFlag: string | undefined, gcs: boolean): string {
+  return dbFlag ?? join(dataDir, 'migrate', gcs ? 'migrate-gcs.db' : 'migrate.db')
+}
+
 /**
  * Resolve the migrate state paths under the platform data directory:
  * `<dataDir>/migrate/migrate.db` (unless `--db` overrides it), and per
@@ -130,16 +138,16 @@ export function resolveMigratePaths(
   dataDir: string,
   scope: { network: string; owner: string },
   dbFlag?: string,
-  gcs?: { bucket: string; prefix: string } | null
+  gcs?: GcsScope | null
 ): { migrateDir: string; dbPath: string; dbScope: string; stagingDir: string; memberDir: string; carStore: string } {
   const migrateDir = join(dataDir, 'migrate')
   const owner = scope.owner.toLowerCase()
-  const source = gcs == null ? null : `gs://${gcs.bucket}/${gcs.prefix}`
+  const source = gcs == null ? null : gcsSourceKey(gcs)
   const sourceDir = source == null ? '' : join('gcs', createHash('sha256').update(source).digest('hex').slice(0, 16))
   const stagingDir = join(migrateDir, scope.network, owner, sourceDir)
   return {
     migrateDir,
-    dbPath: dbFlag ?? join(migrateDir, gcs == null ? 'migrate.db' : 'migrate-gcs.db'),
+    dbPath: migrateDbPath(dataDir, dbFlag, gcs != null),
     dbScope: source == null ? `${scope.network}:${owner}` : `${scope.network}:${owner}:${source}`,
     stagingDir,
     memberDir: join(stagingDir, 'members'),
@@ -222,8 +230,8 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     } else {
       gcsFetch = await adcFetch()
       objects = await listGcsObjects(gcs, gcsFetch)
-      const dbPath = (options.db as string | undefined) ?? join(getDataDirectory(), 'migrate', 'migrate-gcs.db')
-      if (objects.length === 0 && !MigrationDB.hasSourceState(dbPath, `gs://${gcs.bucket}/${gcs.prefix}`)) {
+      const dbPath = migrateDbPath(getDataDirectory(), options.db as string | undefined, true)
+      if (objects.length === 0 && !MigrationDB.hasSourceState(dbPath, gcsSourceKey(gcs))) {
         throw new Error(`no objects found under ${sourceArg}`)
       }
     }
