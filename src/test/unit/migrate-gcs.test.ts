@@ -128,6 +128,33 @@ describe('listGcsObjects', () => {
     }
   })
 
+  it.each([403, 404])('fails a %i listing on the first attempt', async (status) => {
+    let calls = 0
+    const refused: GcsFetch = async () => {
+      calls++
+      return new Response('no', { status })
+    }
+    await expect(listGcsObjects({ bucket: 'bk', prefix: '' }, refused)).rejects.toThrow(new RegExp(`HTTP ${status}`))
+    expect(calls).toBe(1)
+  })
+
+  it('retries a 408 and waits the Retry-After it was given', async () => {
+    const bucket = fakeBucket({ a: new Uint8Array(1) })
+    let calls = 0
+    const slow: GcsFetch = async (url) =>
+      ++calls === 1 ? new Response('slow', { status: 408, headers: { 'retry-after': '7' } }) : bucket(url)
+    vi.useFakeTimers()
+    try {
+      const listing = listGcsObjects({ bucket: 'bk', prefix: '' }, slow)
+      await vi.advanceTimersByTimeAsync(6999)
+      expect(calls).toBe(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect((await listing).map((o) => o.url)).toEqual(['gs://bk/a'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('names the bucket when the listing cannot connect', async () => {
     const unreachable: GcsFetch = async () => {
       throw new TypeError('fetch failed', { cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }) })

@@ -49,9 +49,16 @@ async function errorMessage(res: Response): Promise<string> {
   return body.slice(0, 200)
 }
 
-const LIST_ATTEMPTS = 3
+const LIST_ATTEMPTS = 5
 
-/** One listing page, retried on 429, 5xx and network errors. */
+/** Retry-After when GCS sends one, else 1s, 2s, 4s, 8s with jitter. */
+function listRetryDelayMs(attempt: number, res: Response | null): number {
+  const retryAfter = Number(res?.headers.get('retry-after'))
+  if (Number.isFinite(retryAfter) && retryAfter > 0) return retryAfter * 1000
+  return 2 ** (attempt - 1) * 1000 * (0.5 + Math.random() / 2)
+}
+
+/** One listing page, retried on 408, 429, 5xx and network errors. */
 async function listPage(url: string, source: { bucket: string; prefix: string }, fetchFn: GcsFetch): Promise<Response> {
   const where = `gs://${source.bucket}/${source.prefix}`
   for (let attempt = 1; ; attempt++) {
@@ -60,11 +67,12 @@ async function listPage(url: string, source: { bucket: string; prefix: string },
       throw new Error(`listing ${where} failed: ${rootCause(err)}`, { cause: err })
     })
     if (res?.ok) return res
-    if (res != null && (attempt === LIST_ATTEMPTS || (res.status !== 429 && res.status < 500))) {
+    const retryable = res == null || res.status === 408 || res.status === 429 || res.status >= 500
+    if (res != null && (attempt === LIST_ATTEMPTS || !retryable)) {
       throw new Error(`listing ${where} failed: HTTP ${res.status} ${await errorMessage(res)}`)
     }
     await res?.body?.cancel()
-    await new Promise((resolve) => setTimeout(resolve, attempt * 1000))
+    await new Promise((resolve) => setTimeout(resolve, listRetryDelayMs(attempt, res)))
   }
 }
 
