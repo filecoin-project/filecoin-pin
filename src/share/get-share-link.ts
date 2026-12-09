@@ -68,7 +68,7 @@ async function findPrivateUpload(
   logger: Logger,
   synapse: ReadOnlySynapse
 ): Promise<{ labels: PieceMetadata; providers: string[]; target: string } | undefined> {
-  const authorizations = privateAccessOf(auth, address, logger, chainId, synapse)
+  const authorizations = privateAccessOf(auth, address, logger, { chainId, synapse })
   if (authorizations == null) throw new Error(SHARE_NEEDS_CREDENTIALS)
   // What the link will ask for, and what is read here: the piece if named, else the root.
   const target = piece ?? cid.toString()
@@ -244,13 +244,13 @@ export async function runGetShareLink(cidArg: string, options: GetShareLinkOptio
     const logger = getCLILogger()
 
     spinner.start('Reading the envelope header...')
-    // `--rpc-url` leaves the network to be probed.
     // One read-only client for the whole run, made when first needed.
     let client: ReturnType<typeof readOnlySynapse> | undefined
     const synapse: ReadOnlySynapse = () => {
       client ??= readOnlySynapse(auth, address, logger)
       return client
     }
+    // `--rpc-url` leaves the network to be probed.
     const chainId =
       auth.chain?.id ??
       (

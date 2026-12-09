@@ -88,7 +88,6 @@ describe('runGetShareLink', () => {
   })
 
   it('prints no `get --share` instruction for a public upload', async () => {
-    vi.mocked(readOnlySynapse).mockClear()
     header.labels = pieceMetadata({ owner: OWNER.address, groupKeyId: GROUP_KEY }, { salt: newSalt() })
     const printed: string[] = []
     vi.spyOn(console, 'log').mockImplementation((line: string) => printed.push(line))
@@ -96,7 +95,15 @@ describe('runGetShareLink', () => {
     await runGetShareLink(ROOT, { privateKey: OWNER_KEY, network: 'calibration', viewer: 'https://viewer.test/' })
 
     expect(printed.join('\n')).not.toContain('The recipient opens it with')
-    // The private lookup and the envelope lookup share one read-only client.
+  })
+
+  it('reuses one read-only client for the private lookup and the envelope lookup', async () => {
+    vi.mocked(readOnlySynapse).mockClear()
+    header.labels = pieceMetadata({ owner: OWNER.address, groupKeyId: GROUP_KEY }, { salt: newSalt() })
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+
+    await runGetShareLink(ROOT, { privateKey: OWNER_KEY, network: 'calibration', viewer: 'https://viewer.test/' })
+
     expect(readOnlySynapse).toHaveBeenCalledTimes(1)
   })
 

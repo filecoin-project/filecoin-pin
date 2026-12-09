@@ -270,6 +270,11 @@ export async function runGet(
   }
 }
 
+interface PrivateAccessOptions {
+  chainId?: number | undefined
+  synapse?: () => ReturnType<typeof readOnlySynapse>
+}
+
 /**
  * How these credentials fetch a private upload: the owner wallet authorizes itself, a session key
  * presents its Grants. Undefined for credentials that can do neither. Nothing is read from the chain
@@ -279,8 +284,7 @@ export function privateAccessOf(
   auth: SynapseSetupConfig,
   address: Address,
   logger: Logger,
-  chainId = auth.chain?.id,
-  synapse = () => readOnlySynapse(auth, address, logger)
+  { chainId = auth.chain?.id, synapse = () => readOnlySynapse(auth, address, logger) }: PrivateAccessOptions = {}
 ): Authorizations | undefined {
   if ('privateKey' in auth && auth.privateKey != null) {
     return ownerAuthorizations(synapse, privateKeyToAccount(auth.privateKey), logger)
