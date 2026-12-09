@@ -19,12 +19,12 @@ This guide explains how encrypted uploads work in Filecoin Pin: who can read the
 
 ## Overview
 
-`filecoin-pin add <path> --encrypt` encrypts a file or folder on your machine before anything is uploaded. Only ciphertext leaves the machine. The result is an [Encrypted Upload](glossary.md#encrypted-upload). `add <path> --private` does the same and stores the ciphertext on a [Private Data Set](glossary.md#private-data-set), whose providers serve it only to readers the Owner authorized.
+`filecoin-pin add <path> --encrypt` encrypts a file or folder on your machine before anything is uploaded. Only ciphertext leaves the machine. The result is an [Encrypted Upload](glossary.md#encrypted-upload). `add <path> --private` does the same and stores the ciphertext on a [Private Data Set](glossary.md#private-data-set), which readers the Owner authorized fetch from the provider's authenticated path.
 
 What encryption gives you:
 
 - Only the [Owner](glossary.md#owner) wallet, [Session Keys](glossary.md#session-key) the Owner gave a [Grant](glossary.md#grant), and holders of a [Share Link](glossary.md#share-link) for one upload can read the content.
-- The encrypted bytes are stored and proven like any other upload. With `--encrypt` they stay public: [standard IPFS tooling](glossary.md#standard-ipfs-tooling) and gateways can fetch them by their [Encrypted Root CID](glossary.md#encrypted-root-cid), and reading them needs the key. With `--private`, providers serve them only on the authenticated path, so a stranger can't download even the ciphertext.
+- The encrypted bytes are stored and proven like any other upload. With `--encrypt` they stay public: [standard IPFS tooling](glossary.md#standard-ipfs-tooling) and gateways can fetch them by their [Encrypted Root CID](glossary.md#encrypted-root-cid), and reading them needs the key. With `--private` they are stored on a read-restricted data set and read back through the provider's authenticated path.
 
 What it does not give you:
 
@@ -47,16 +47,16 @@ Filecoin Pin also uses [Private Data Set](glossary.md#private-data-set), [Encryp
 | | `add --encrypt` | `add --private` |
 | --- | --- | --- |
 | Encrypted on your machine | Yes | Yes (`--private` implies `--encrypt`) |
-| Who can download the ciphertext | Anyone, by its root CID, from gateways and providers | The Owner, Grant holders and Share Link holders, from the provider's authenticated `/download/` path |
+| How the ciphertext is read | By anyone, by its root CID, from gateways and providers | By the Owner, Grant holders and Share Link holders, from the provider's authenticated `/download/` path |
 | Who can read the content | The Owner, Grant holders, Share Link holders | The same |
 | Kind of data set | [Public encrypted](#three-kinds-of-data-set) | [Private](glossary.md#private-data-set) |
 | How `get` finds it | [IPNI](glossary.md#ipni) and the Owner's data sets | The Owner's private data sets |
 | [FilBeam](glossary.md#filbeam-egress) (`--egress-provider beam`) | Allowed | Refused: FilBeam serves pieces publicly |
 | Share Links | Never expire | Expire (see [Sharing](#sharing)) |
 
-Choose `--private` when even the ciphertext should not be downloadable by strangers. Both modes use the same keys, Grants and envelope format.
+Choose `--private` for a read-restricted data set, read through the authenticated path by the readers you authorize. Both modes use the same keys, Grants and envelope format.
 
-`add --private` skips the IPNI wait, prints no `/public/<piece-cid>` retrieval URL (a private piece is not served there), and prints the `get` command that reads the upload back.
+`add --private` skips the IPNI wait, prints no `/public/<piece-cid>` retrieval URL (a private upload is read with `get`), and prints the `get` command that reads the upload back.
 
 ## Three kinds of data set
 
@@ -205,7 +205,7 @@ To share uploads with people who have no suitable wallet or Grant of their own, 
 - `get --share '<link>' [dir]` opens a Share Link from the CLI, with no wallet or login. For a restricted link it takes the Access Key from `SHARE_ACCESS_KEY` or `--access-key`. It opens encrypted uploads only: a link whose CID turns out to be plain content is refused.
 - Every link has its own key pair, so links are independent. A public encrypted upload's link never expires.
 
-**Share Links for private uploads.** A private upload is served only on the authenticated path, so its link also carries a claim for that one upload, whose bearer is the link's own key, and a hint of the providers that hold it (`s=` in the fragment, at most 8 `https` origins). `get --share` fetches from the sharer's own private data sets, as the chain lists them, and uses the hint only when that lookup fails or finds none.
+**Share Links for private uploads.** A private upload is read through the authenticated path, so its link also carries a claim for that one upload, whose bearer is the link's own key, and a hint of the providers that hold it (`s=` in the fragment, at most 8 `https` origins). `get --share` fetches from the sharer's own private data sets, as the chain lists them, and uses the hint only when that lookup fails or finds none.
 
 - With the Owner wallet, the Owner signs that claim directly, and the link expires after 30 days.
 - A session key delegates the claim from the Grant that covers the upload, so the link expires when that Grant does, and the Grant must allow delegation (not `--delegation-depth 0`).

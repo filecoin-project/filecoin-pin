@@ -28,7 +28,7 @@ See the [README](../README.md#get) for details.
 
 ## Private uploads
 
-An upload made with `filecoin-pin add --private` is stored on a [Private Data Set](glossary.md#private-data-set). Its provider serves it only on the authenticated `/download/<cid>` path, to requests signed by the owner wallet, by a session key presenting a [Grant](glossary.md#grant) that covers it, or by the key of a private [Share Link](glossary.md#share-link). Gateways, inbrowser.link, `/ipfs` and `/public/<piece-cid>` don't serve it, and `get` does not look it up through IPNI.
+An upload made with `filecoin-pin add --private` is stored on a [Private Data Set](glossary.md#private-data-set). Its provider serves it on the authenticated `/download/<cid>` path, to requests signed by the owner wallet, by a session key presenting a [Grant](glossary.md#grant) that covers it, or by the key of a private [Share Link](glossary.md#share-link). Read it with `get` rather than gateways, inbrowser.link, `/ipfs` or `/public/<piece-cid>`; `get` does not look it up through IPNI.
 
 ```
 filecoin-pin get <root-cid> [output-dir]
