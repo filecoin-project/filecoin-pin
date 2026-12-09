@@ -319,7 +319,7 @@ describe('FilecoinPinStore (Unit)', () => {
 
       const finalPin = await pinStore.get(testUser, pinId)
       expect(finalPin?.status).toBe('failed')
-      expect(finalPin?.info?.error).toMatch(/^Failed to fetch DAG: /)
+      expect(finalPin?.info?.error).toMatch(/^Failed to fetch DAG: Failed to load block for /)
       expect(mocks.uploadToSynapse).not.toHaveBeenCalled()
       expect(mocks.unlink).toHaveBeenCalledWith(carPath)
     })
@@ -331,7 +331,7 @@ describe('FilecoinPinStore (Unit)', () => {
 
       const finalPin = await pinStore.get(testUser, pinId)
       expect(finalPin?.status).toBe('failed')
-      expect(finalPin?.info?.error).toMatch(/^Failed to fetch DAG: /)
+      expect(finalPin?.info?.error).toMatch(/^Failed to fetch DAG: Failed to load block for /)
     })
   })
 

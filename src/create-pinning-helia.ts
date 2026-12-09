@@ -1,10 +1,11 @@
 import { noise } from '@chainsafe/libp2p-noise'
 import { yamux } from '@chainsafe/libp2p-yamux'
 import { withBitswap } from '@helia/bitswap'
-import { type HeliaWithLibp2p, withLibp2pLight } from '@helia/libp2p/light'
+import type { Helia } from '@helia/interface'
+import { withLibp2pLight } from '@helia/libp2p/light'
 import * as dagCbor from '@ipld/dag-cbor'
 import * as dagJson from '@ipld/dag-json'
-import { type Identify, identify } from '@libp2p/identify'
+import { identify } from '@libp2p/identify'
 import { tcp } from '@libp2p/tcp'
 import { multiaddr } from '@multiformats/multiaddr'
 import { createHeliaLight } from 'helia/light'
@@ -30,7 +31,7 @@ export interface PinningHeliaOptions {
  * This combines the server and CAR Helia functionality into one instance
  */
 export async function createPinningHeliaNode(options: PinningHeliaOptions): Promise<{
-  helia: HeliaWithLibp2p<{ identify: Identify }>
+  helia: Helia
   blockstore: CARWritingBlockstore
 }> {
   const { logger, rootCID, outputPath, origins = [] } = options
@@ -63,9 +64,7 @@ export async function createPinningHeliaNode(options: PinningHeliaOptions): Prom
     logger.warn({ cid: data.cid.toString() }, 'Block not found during fetch')
   })
 
-  // The light entry points skip the default libp2p config, which loads
-  // @libp2p/webrtc and its node-datachannel native module. Codecs and
-  // hashers are the ones createHelia adds.
+  // light entry points skip @libp2p/webrtc (node-datachannel); codecs/hashers match createHelia
   const helia = withBitswap(
     withLibp2pLight(
       createHeliaLight({ blockstore: carBlockstore, codecs: [dagCbor, dagJson, json], hashers: [sha512] }),
