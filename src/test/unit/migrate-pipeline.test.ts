@@ -15,7 +15,7 @@ import { MigrationDB } from '../../migrate/db.js'
 import type { DirectUploadDeps, UploadContextLike } from '../../migrate/direct-upload.js'
 import { type GcsFetch, gcsSource, listGcsObjects } from '../../migrate/gcs.js'
 import { migrateIncomplete, resolveMigratePaths } from '../../migrate/migrate.js'
-import type { BinBuilder } from '../../migrate/pack-cars.js'
+import { type BinBuilder, MAX_UPLOAD_BYTES } from '../../migrate/pack-cars.js'
 import { type MemberSource, type MigrateRunOptions, runMigrate, stagingBudget } from '../../migrate/run-migrate.js'
 import { stageMember } from '../../migrate/verify-car.js'
 import { GROUP_KEY, OWNER } from '../fixtures/group-key-grants.js'
@@ -519,6 +519,31 @@ describe('runMigrate pipeline', () => {
 
       expect(summary.failures).toEqual([])
       expect(summary.pieces).toMatchObject({ total: 2, succeeded: 2 })
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it('marks an object over the upload cap oversized without downloading it', async () => {
+    let fetched = false
+    const bucketFetch: GcsFetch = async () => {
+      fetched = true
+      return new Response(new Uint8Array(10))
+    }
+    const h = await harness({ cids: [], budgetBytes: 100_000, packTargetBytes: 1000 })
+    try {
+      h.db.addSources([{ url: 'gs://bk/huge.bin', size: MAX_UPLOAD_BYTES + 1, generation: '1', crc32c: 'h' }])
+      const summary = await runMigrate(
+        h.db,
+        { ...h.options, gateways: [], source: gcsSource(h.db, bucketFetch) },
+        h.deps
+      )
+
+      expect(fetched).toBe(false)
+      expect(summary.failures).toEqual([
+        { cid: 'gs://bk/huge.bin', error: expect.stringContaining('upload cap'), category: 'oversized' },
+      ])
     } finally {
       h.db.close()
       await rm(h.dir, { recursive: true, force: true })
@@ -1085,6 +1110,58 @@ describe('runMigrate pipeline', () => {
     },
     10_000
   )
+
+  it('lets a download inside its reservation finish while a pack runs past the cap', async () => {
+    const reads = new Map<string, number>()
+    const bucketFetch: GcsFetch = async (url) => {
+      const name = decodeURIComponent(new URL(url).pathname.split('/o/')[1] ?? '')
+      reads.set(name, (reads.get(name) ?? 0) + 1)
+      let sent = 0
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            await new Promise((resolve) => setTimeout(resolve, 1))
+            if (sent === 10) return controller.close()
+            sent++
+            controller.enqueue(new Uint8Array(3_000).fill(Number(name.slice(1)) * 10 + sent))
+          },
+        })
+      )
+    }
+    const names = Array.from({ length: 40 }, (_, i) => `o${String(i).padStart(2, '0')}`)
+    const h = await harness({ cids: [], budgetBytes: 400_000, packTargetBytes: 100_000 })
+    try {
+      h.db.addSources(names.map((n) => ({ url: `gs://bk/${n}`, size: 30_000, generation: '1', crc32c: n })))
+      const summary = await runMigrate(
+        h.db,
+        { ...h.options, concurrency: 8, gateways: [], source: gcsSource(h.db, bucketFetch) },
+        h.deps
+      )
+      expect(summary.pieces).toMatchObject({ total: 40, succeeded: 40 })
+      expect([...reads.entries()].filter(([, n]) => n > 1)).toEqual([])
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  it('still stops an object that streams past its listed size and over the cap', async () => {
+    // Listed at 1 KB, streams 250 KB against a 200 KB hard cap.
+    const bucketFetch: GcsFetch = async () => new Response(new Uint8Array(250_000))
+    const h = await harness({ cids: [], budgetBytes: 300_000, packTargetBytes: 100_000 })
+    try {
+      h.db.addSources([{ url: 'gs://bk/grew', size: 1000, generation: '1', crc32c: 'g' }])
+      const summary = await runMigrate(
+        h.db,
+        { ...h.options, concurrency: 1, gateways: [], source: gcsSource(h.db, bucketFetch) },
+        h.deps
+      )
+      expect(summary.failures).toEqual([expect.objectContaining({ cid: 'gs://bk/grew', category: 'staging_budget' })])
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
 
   it('reuses members already staged on disk when resuming', async () => {
     const staged = await cidFor('already-staged')

@@ -3,6 +3,7 @@ import {
   decodeDelivery,
   decodeGrant,
   deriveGroupKey,
+  encodeDelivery,
   keyForEnvelope,
   newSalt,
   type PieceMetadata,
@@ -18,8 +19,10 @@ import {
   accessKeyText,
   createShare,
   formatShareLink,
+  MAX_SHARE_PROVIDERS,
   parseAccessKey,
   parseShareLink,
+  ShareLinkError,
   type ShareSender,
   shareDownload,
   shareKey,
@@ -89,6 +92,30 @@ describe('share link text', () => {
     expect(() => parseShareLink(`${VIEWER}#v2/${ROOT}&d=gw`)).toThrow(/Not a v1 Share link/)
     // Password shares are not part of v1.
     expect(() => parseShareLink(`${link}&p=pw1.AAECAwQFBgcICQoLDA0ODw`)).toThrow(/unexpected part "p"/)
+  })
+})
+
+describe('formatShareLink providers', () => {
+  it('drops hints parseShareLink refuses, de-duplicates and caps, so its own link always parses', () => {
+    const good = Array.from({ length: MAX_SHARE_PROVIDERS + 2 }, (_, i) => `https://sp${i}.test`)
+    const link = formatShareLink(VIEWER, ROOT, new Uint8Array([0x83]), undefined, [
+      'http://plain.test',
+      'https://sp0.test/pdp',
+      'https://sp0.test?x=1',
+      'not a url',
+      'http://localhost:5711',
+      'https://sp0.test/',
+      ...good,
+    ])
+
+    expect(parseShareLink(link).providers).toEqual(['http://localhost:5711', ...good.slice(0, MAX_SHARE_PROVIDERS - 1)])
+  })
+
+  it('omits s= when no provider remains', () => {
+    const link = formatShareLink(VIEWER, ROOT, new Uint8Array([0x83]), undefined, ['http://plain.test'])
+
+    expect(link).not.toContain('&s=')
+    expect(parseShareLink(link).providers).toBeUndefined()
   })
 })
 
@@ -352,8 +379,44 @@ describe('share links for private uploads', () => {
         private: target,
       })
     ).rejects.toThrow(
-      /allows no delegation, so it cannot share a private upload: run `filecoin-pin login --group team`/
+      /allows no delegation, so it cannot share a private upload: run `filecoin-pin login --scopes \S+ --group team`/
     )
+  })
+
+  it('delegates from a whole-key Grant when a narrower group Grant allows no delegation', async () => {
+    const open = (node: string, maxDepth: number) =>
+      makeGrant({ node, maxDepth }).then((text) =>
+        openGroupKeyGrant(text, {
+          sessionKey: SESSION_KEY,
+          walletAddress: OWNER.address,
+          chainId: CALIBRATION_CHAIN_ID,
+        })
+      )
+    const labels = labelsFor(newSalt(), 'team')
+    const share = await createShare({
+      sender: { grants: [await open('group:team', 0), await open('groupKey', 1)], sessionKey: SESSION_KEY },
+      rootCid: ROOT,
+      labels,
+      mode: 'open',
+      viewer: VIEWER,
+      private: target,
+    })
+    expect(decodeDelivery(parseShareLink(share.link).payload).chain.links).toHaveLength(2)
+  })
+
+  it('names the login without --group for a whole group key Grant that allows no delegation', async () => {
+    const refused = createShare({
+      sender: await groupSender('groupKey', 0),
+      rootCid: ROOT,
+      labels: labelsFor(newSalt(), 'team'),
+      mode: 'open',
+      viewer: VIEWER,
+      private: target,
+    })
+    await expect(refused).rejects.toThrow(
+      /Grant for the group key allows no delegation.*run `filecoin-pin login --scopes \S+`/
+    )
+    await expect(refused).rejects.not.toThrow(/--group/)
   })
 
   it('refuses a private share once its claim has expired', async () => {
@@ -375,9 +438,66 @@ describe('share links for private uploads', () => {
     }
   })
 
-  it('refuses a provider in s that is not an http(s) URL', () => {
-    const share = `${VIEWER}#v1/${ROOT}&d=gwECAw&s=${encodeURIComponent('javascript:alert(1)')}`
-    expect(() => parseShareLink(share)).toThrow(/not an http\(s\) URL/)
+  /** A private share's parsed link, its Delivery rewritten by `edit`. */
+  const editedShare = async (edit: (link: { signature: string; pieceCid?: Uint8Array }) => void) => {
+    const share = await createShare({
+      sender: { owner: OWNER },
+      rootCid: ROOT,
+      labels: labelsFor(),
+      mode: 'open',
+      viewer: VIEWER,
+      private: target,
+    })
+    const parsed = parseShareLink(share.link)
+    const { chain, grant } = decodeDelivery(parsed.payload)
+    const last = chain.links.at(-1)
+    if (last == null) throw new Error('no link')
+    edit(last)
+    return { parsed: { ...parsed, payload: encodeDelivery(chain, grant) }, T: shareKey(parsed, undefined) }
+  }
+
+  it('refuses a Delivery with a tampered signature, before any download', async () => {
+    const { parsed, T } = await editedShare((l) => {
+      l.signature = `${l.signature.slice(0, 10)}${l.signature[10] === '0' ? '1' : '0'}${l.signature.slice(11)}`
+    })
+    await expect(shareDownload(parsed, T)).rejects.toThrow(/Share link is damaged \(its claim chain does not verify/)
+    await expect(shareOwner(parsed, T)).rejects.toThrow(ShareLinkError)
+  })
+
+  it('names a malformed locator as a damaged link', async () => {
+    const { parsed, T } = await editedShare((l) => {
+      l.pieceCid = new Uint8Array([1, 2, 3])
+    })
+    await expect(shareDownload(parsed, T)).rejects.toThrow(
+      /Share link is damaged \(its locator is not a CID\); copy it again/
+    )
+  })
+
+  const withHints = (...hints: string[]) =>
+    `${VIEWER}#v1/${ROOT}&d=gwECAw&s=${hints.map((h) => encodeURIComponent(h)).join(',')}`
+
+  it.each([
+    ['javascript:alert(1)', /not an https URL/],
+    ['http://sp1.test', /not an https URL/],
+    ['https://user:pw@sp1.test', /more than a host/],
+    ['https://sp1.test/curio', /more than a host/],
+    ['http://169.254.169.254/latest/meta-data/#', /not an https URL/],
+    ['https://sp1.test/latest/meta-data/#', /more than a host/],
+    ['https://sp1.test/?q=', /more than a host/],
+    ['https://sp1.test#x', /more than a host/],
+  ])('refuses the provider hint %s', (hint, message) => {
+    expect(() => parseShareLink(withHints(hint))).toThrow(message)
+  })
+
+  it('keeps each provider hint as its bare origin, http only on loopback', () => {
+    const parsed = parseShareLink(withHints('https://sp1.test/', 'http://localhost:5711', 'http://127.0.0.1:8080'))
+    expect(parsed.providers).toEqual(['https://sp1.test', 'http://localhost:5711', 'http://127.0.0.1:8080'])
+  })
+
+  it(`refuses more than ${MAX_SHARE_PROVIDERS} provider hints`, () => {
+    const hints = Array.from({ length: MAX_SHARE_PROVIDERS + 1 }, (_, i) => `https://sp${i}.test`)
+    expect(() => parseShareLink(withHints(...hints.slice(0, -1)))).not.toThrow()
+    expect(() => parseShareLink(withHints(...hints))).toThrow(/more than 8 providers/)
   })
 
   it("a public upload's share has no download: it is fetched on the open path", async () => {

@@ -46,6 +46,7 @@ import {
   encodeGrant,
   type Grant,
   grantDescriptor,
+  inspectDelivery,
   keyForEnvelope,
   type PieceMetadata,
   pieceNode,
@@ -60,7 +61,7 @@ import { CID } from 'multiformats/cid'
 import { type Address, bytesToHex, getAddress, type Hex, hexToBytes } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { format1Message, KeyAccessError, type OwnerSigner } from './group-key.js'
-import { GRANT_PREFIX, grantForPiece, type OpenedGrant } from './group-key-grant.js'
+import { GRANT_PREFIX, grantForPiece, groupLoginCommand, type OpenedGrant } from './group-key-grant.js'
 import type { Authorizations } from './ipfs-car-fetch.js'
 
 /** The v1 Share link viewer the links open in (FilOzone/synapse-sdk#1036). */
@@ -122,12 +123,35 @@ export function formatShareLink(
 ): string {
   const base = viewer.split('#')[0] ?? viewer
   let fragment = `v1/${rootCid.toString()}&d=${b64(payload)}`
-  if (providers != null && providers.length > 0) fragment += `&s=${providers.map(encodeURIComponent).join(',')}`
+  // Only hints `parseShareLink` would accept, so a link is never minted that its own reader refuses.
+  const hints = new Set<string>()
+  for (const provider of providers ?? []) {
+    try {
+      hints.add(providerUrl(provider))
+    } catch {
+      // Dropped: a plain-http, pathed or unparsable URL would make the whole link unreadable.
+    }
+  }
+  const kept = [...hints].slice(0, MAX_SHARE_PROVIDERS)
+  if (kept.length > 0) fragment += `&s=${kept.map(encodeURIComponent).join(',')}`
   if (accessKey != null) fragment += `&k=${accessKeyText(accessKey)}`
   return `${base}#${fragment}`
 }
 
-/** A provider's service URL from a link's `s`: http(s) only, no credentials, no trailing slash. */
+/** Most providers a link's `s` may name, as the viewer allows. */
+export const MAX_SHARE_PROVIDERS = 8
+
+const isLoopback = (hostname: string): boolean =>
+  hostname === 'localhost' ||
+  hostname.endsWith('.localhost') ||
+  hostname === '[::1]' ||
+  /^127\.\d+\.\d+\.\d+$/.test(hostname)
+
+/**
+ * A provider's origin from a link's `s`. The link is not signed, and the reader sends it signed
+ * read requests, so it must name a bare origin: https (http only on loopback, as on a devnet), no
+ * credentials, and no path, query or fragment that could steer the `/download/<cid>` request elsewhere.
+ */
 function providerUrl(text: string): string {
   let url: URL
   try {
@@ -135,10 +159,21 @@ function providerUrl(text: string): string {
   } catch {
     throw new ShareLinkError('The Share link names a provider that is not a URL; copy it again')
   }
-  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username !== '' || url.password !== '') {
-    throw new ShareLinkError('The Share link names a provider that is not an http(s) URL; copy it again')
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopback(url.hostname))) {
+    throw new ShareLinkError('The Share link names a provider that is not an https URL; copy it again')
   }
-  return url.toString().replace(/\/+$/, '')
+  if (url.username !== '' || url.password !== '' || url.pathname !== '/' || url.search !== '' || url.hash !== '') {
+    throw new ShareLinkError('The Share link names a provider with more than a host; copy it again')
+  }
+  return url.origin
+}
+
+function shareProviders(s: string): string[] {
+  const hints = s.split(',')
+  if (hints.length > MAX_SHARE_PROVIDERS) {
+    throw new ShareLinkError(`The Share link names more than ${MAX_SHARE_PROVIDERS} providers; copy it again`)
+  }
+  return hints.map(providerUrl)
 }
 
 /** Read a Share link, refusing an Access key or a Grant pasted in its place with a clear error. */
@@ -173,7 +208,7 @@ export function parseShareLink(text: string): ParsedShare {
   return {
     rootCid,
     payload: unb64(d, 'The share'),
-    ...(s != null && s !== '' && { providers: s.split(',').map(providerUrl) }),
+    ...(s != null && s !== '' && { providers: shareProviders(s) }),
     ...(k != null && { accessKey: parseAccessKey(k) }),
   }
 }
@@ -310,10 +345,19 @@ async function privateClaim(
   }
   if (sender.sessionKey == null)
     throw new ShareLinkError('A private upload is shared from the session key that bears its Grant')
-  const picked = grantForPiece(sender.grants, labels)
-  if ((picked.chain.links.at(-1)?.maxDepth ?? 0) < 1) {
+  const canDelegate = (g: OpenedGrant) => (g.chain.links.at(-1)?.maxDepth ?? 0) >= 1
+  let picked = grantForPiece(sender.grants, labels)
+  if (!canDelegate(picked)) {
+    // A narrower Grant that can't delegate must not hide a wider one that can.
+    try {
+      picked = grantForPiece(sender.grants.filter(canDelegate), labels)
+    } catch {
+      // None delegates and reaches the piece: refuse below, naming the narrowest one.
+    }
+  }
+  if (!canDelegate(picked)) {
     throw new ShareLinkError(
-      `This session key's Grant for ${picked.group == null ? 'the group key' : `group ${picked.group}`} allows no delegation, so it cannot share a private upload: run \`filecoin-pin login --group ${picked.group ?? '<group>'}\` without --delegation-depth 0 for one that does`
+      `This session key's Grant for ${picked.group == null ? 'the group key' : `group ${picked.group}`} allows no delegation, so it cannot share a private upload: run \`${groupLoginCommand(picked.group)}\` without --delegation-depth 0 for one that does`
     )
   }
   const { chain, nodeKey } = await delegateClaim(privateKeyToAccount(sender.sessionKey), picked.chain, {
@@ -351,10 +395,9 @@ async function openPayload(share: ParsedShare, T: Hex): Promise<{ key: Uint8Arra
       throw new ShareLinkError(format1Message(error) ?? 'The Access key does not open this share')
     }
   }
-  // Not keysmith's openDelivery: verifying a chain that narrows a group to a piece needs the piece's
-  // labels, which a recipient reads only from the piece it is about to fetch. The recipient doesn't need
-  // the verification: the chain is presented, and the gate verifies it against the piece's real labels;
-  // the key is checked by keyForEnvelope (owner, group key, salt) and by FEE's authentication.
+  // Not keysmith's openDelivery, which needs the piece's labels, read only from the piece about to be
+  // fetched. inspectDelivery needs none: it verifies every signature up front. The gate still verifies
+  // the chain against the piece's real labels; the key is checked by keyForEnvelope and FEE's authentication.
   let chain: ClaimChain
   let grant: Grant
   try {
@@ -371,6 +414,13 @@ async function openPayload(share: ParsedShare, T: Hex): Promise<{ key: Uint8Arra
   // The link's expiry is the chain's, which its sender set.
   if (chain.expires <= Math.floor(Date.now() / 1000)) {
     throw new ShareLinkError(`This share expired at ${new Date(chain.expires * 1000).toISOString()}`)
+  }
+  try {
+    await inspectDelivery(bearer, share.payload)
+  } catch (error) {
+    throw new ShareLinkError(
+      `The Share link is damaged (its claim chain does not verify: ${error instanceof Error ? error.message : String(error)}); copy it again`
+    )
   }
   try {
     return { key: await unwrapWith(T, grant), grant, chain }
@@ -393,8 +443,14 @@ export async function shareDownload(
   const locator = chain.links.at(-1)?.pieceCid
   if (locator == null) throw new ShareLinkError('This private share names nothing to fetch; ask for a new link')
   const bearer = privateKeyToAccount(T)
+  let cid: string
+  try {
+    cid = CID.decode(locator).toString()
+  } catch {
+    throw new ShareLinkError('The Share link is damaged (its locator is not a CID); copy it again')
+  }
   return {
-    cid: CID.decode(locator).toString(),
+    cid,
     // Signed over the CID in the URL, as the provider checks.
     authorizations: async (cid) => [await authorizationHeader(bearer, chain, { pieceCid: CID.parse(cid).bytes })],
   }

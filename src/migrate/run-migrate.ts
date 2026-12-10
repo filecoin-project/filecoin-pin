@@ -31,7 +31,7 @@ import {
   runDirectUpload,
 } from './direct-upload.js'
 import { failureCategoryOf, StagingError } from './gateway.js'
-import { type BinBuilder, runPackCars } from './pack-cars.js'
+import { type BinBuilder, MAX_UPLOAD_BYTES, runPackCars } from './pack-cars.js'
 import { type StagedMember, stageMember, type VerifyCarOptions } from './verify-car.js'
 
 export interface MigrateRunOptions {
@@ -106,8 +106,8 @@ class PipelineStuckError extends Error {
  * The staged-byte counter and its wait queue. Downloads gate on
  * `waitToStart`; eviction and member deletion call `free`, which wakes
  * waiters. The assembly reservation is implicit in the thresholds: new
- * downloads need `2x packTarget` of headroom and running downloads abort at
- * `total - packTarget`, so one pack assembly always fits under `total`.
+ * downloads need `2x packTarget` of headroom and a running download that has written past its own
+ * reservation aborts at `total - packTarget`, so one pack assembly always fits under `total`.
  */
 class StagingBudget {
   used = 0
@@ -190,7 +190,7 @@ class StagingBudget {
  * whose member file is missing or truncated go back to `pending`, and the
  * budget counter starts from what is actually still on disk.
  */
-async function sha256File(filePath: string): Promise<string> {
+export async function sha256File(filePath: string): Promise<string> {
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(filePath)) {
     hash.update(chunk as Uint8Array)
@@ -485,6 +485,14 @@ export async function runMigrate(
           let overran = false
           const size = source.size?.(cid) ?? 0
           const need = size + Math.max(assemblyExtra(size), source.tempSize?.(cid) ?? 0)
+          if (size > MAX_UPLOAD_BYTES) {
+            source.recordFailure(
+              cid,
+              `${formatFileSize(size)} exceeds the ${formatFileSize(MAX_UPLOAD_BYTES)} per-piece upload cap; not migrated`,
+              'oversized'
+            )
+            continue
+          }
           if (need > budget.hardCap) {
             source.recordFailure(
               cid,
@@ -515,8 +523,8 @@ export async function runMigrate(
               peak = Math.max(peak, written + temp + reserve)
               budget.reserved += reserve - reservedHere
               reservedHere = reserve
-              // A refund never throws: it would replace the stager's real error.
-              if (delta > 0 && budget.used + budget.reserved > budget.hardCap) {
+              // A refund never throws, and bytes inside the object's own reservation never overran.
+              if (delta > 0 && written + temp + reserve > need && budget.used + budget.reserved > budget.hardCap) {
                 throw new StagingError(
                   `staging budget exhausted while downloading ${cid}; retrying once space frees`,
                   'staging_budget'

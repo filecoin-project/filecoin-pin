@@ -23,6 +23,7 @@ import {
   NoProviderError,
   ownProviderUrls,
   type ProviderSource,
+  reasonOf,
 } from '../common/ipfs-car-fetch.js'
 import { type GetOptions, type GetResult, getToDirectory } from '../common/ipfs-get.js'
 import {
@@ -64,6 +65,27 @@ export async function ownProviders(
   restricted = false
 ): Promise<string[]> {
   return ownProviderUrls(await readOnlySynapse(auth, address, logger), logger, restricted)
+}
+
+/**
+ * Where a private share's Grant is presented: the sharer's own read-restricted data sets, as the
+ * chain names them. The link's `s=` hints are unsigned, so they are used only when the chain
+ * lookup fails or finds none; otherwise an edited link would get a live Grant sent to its host.
+ */
+export async function sharedProviders(
+  auth: SynapseSetupConfig,
+  sharer: Address | undefined,
+  hints: string[],
+  logger: Logger
+): Promise<string[]> {
+  if (sharer == null) return hints
+  try {
+    const own = await ownProviders(auth, sharer, logger, true)
+    if (own.length > 0) return own
+  } catch (error) {
+    logger.debug({ reason: reasonOf(error) }, 'Sharer lookup failed; using the Share link providers')
+  }
+  return hints
 }
 
 export interface GetCommandOptions extends CLIAuthOptions {
@@ -153,7 +175,7 @@ export async function runGet(
         throw new Error(`Not a piece CID: ${piece}`)
       }
     }
-    const privateAccess = share == null && address != null ? await privateAccessOf(auth, address, logger) : undefined
+    const privateAccess = share == null && address != null ? privateAccessOf(auth, address, logger) : undefined
     if (piece != null && privateAccess == null) {
       throw new Error(
         '--piece needs the owner wallet (PRIVATE_KEY) or a session key holding a group key Grant (`filecoin-pin login --group <group>`)'
@@ -171,6 +193,7 @@ export async function runGet(
         tempDir: workDir,
         logger,
         onClaim,
+        ...(share != null && { encryptedOnly: true }),
         ...(download != null && { download }),
       })
 
@@ -178,18 +201,20 @@ export async function runGet(
     // Why the private path failed, when it got as far as a provider: shown only if the public path fails too.
     let privateFailure: string | undefined
     if (shared != null) {
-      // A private share is served only on the gated path: by the providers the link names, then the
-      // sharer's own read-restricted data sets. Never public, so there is nothing to fall back to.
-      const sources: ProviderSource[] = [{ name: 'Share link', find: async () => share?.providers ?? [] }]
-      if (sharer != null) {
-        sources.push({ name: "Sharer's private data set", find: () => ownProviders(auth, sharer, logger, true) })
-      }
+      // A private share is served only on the gated path, by the sharer's own read-restricted data
+      // sets (the link's providers only as a fallback). Never public, so there is no public fallback.
+      const sources: ProviderSource[] = [
+        {
+          name: "Sharer's private data set",
+          find: () => sharedProviders(auth, sharer, share?.providers ?? [], logger),
+        },
+      ]
       spinner.start('Downloading the shared private upload...')
       result = await fetchFrom(sources, shared)
       spinner.stop()
     } else if (privateAccess != null && address != null) {
-      // A private upload is not indexed anywhere: only its own gated data sets serve it, at
-      // /download/<root> (or /download/<piece> with --piece), each request signed over that CID.
+      // A private upload is not served on the public /ipfs path: only its own gated data sets serve
+      // it, at /download/<root> (or /download/<piece> with --piece), each request signed over that CID.
       spinner.start('Looking among your private uploads...')
       try {
         result = await fetchFrom(
@@ -245,21 +270,27 @@ export async function runGet(
   }
 }
 
+interface PrivateAccessOptions {
+  chainId?: number | undefined
+  synapse?: () => ReturnType<typeof readOnlySynapse>
+}
+
 /**
  * How these credentials fetch a private upload: the owner wallet authorizes itself, a session key
- * presents its Grants. Undefined for credentials that can do neither.
+ * presents its Grants. Undefined for credentials that can do neither. Nothing is read from the chain
+ * until a private provider is asked, so an RPC that fails only fails the private attempt.
  */
-async function privateAccessOf(
+export function privateAccessOf(
   auth: SynapseSetupConfig,
   address: Address,
-  logger: Logger
-): Promise<Authorizations | undefined> {
+  logger: Logger,
+  { chainId = auth.chain?.id, synapse = () => readOnlySynapse(auth, address, logger) }: PrivateAccessOptions = {}
+): Authorizations | undefined {
   if ('privateKey' in auth && auth.privateKey != null) {
-    const synapse = await readOnlySynapse(auth, address, logger)
     return ownerAuthorizations(synapse, privateKeyToAccount(auth.privateKey), logger)
   }
   if ('sessionKey' in auth && auth.sessionKey != null) {
-    return grantAuthorizations({ sessionKey: auth.sessionKey, walletAddress: auth.walletAddress }, auth.chain?.id)
+    return grantAuthorizations({ sessionKey: auth.sessionKey, walletAddress: auth.walletAddress }, chainId)
   }
   return undefined
 }

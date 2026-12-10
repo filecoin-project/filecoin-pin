@@ -121,6 +121,12 @@ vi.mock('../../core/synapse/index.js', () => ({
         upload: vi.fn(),
         findDataSets: mockFindDataSets,
       },
+      providers: {
+        getProvider: vi.fn(async ({ providerId }: { providerId: bigint }) => ({
+          id: providerId,
+          pdp: { serviceURL: `https://sp${providerId}.test` },
+        })),
+      },
     }
   }),
 }))
@@ -1025,6 +1031,25 @@ describe('Add Command', () => {
         })
       })
 
+      it('skips the IPNI wait, as private pieces are not announced in a form it reads', async () => {
+        await runAdd({ ...auth, filePath: testFile, private: true })
+
+        const { performUpload } = await import('../../common/upload-flow.js')
+        expect(vi.mocked(performUpload).mock.calls[0]?.[3]).toMatchObject({ skipIpniVerification: true })
+      })
+
+      it('with --no-ipfs, prints the get command that reads it back by its piece', async () => {
+        const { log } = await import('../../utils/cli-logger.js')
+        const lines = vi.spyOn(log, 'line')
+
+        const result = await runAdd({ ...auth, filePath: testFile, private: true, ipfs: false })
+
+        expect('pieceCid' in result && result.pieceCid).toBeTruthy()
+        expect(lines.mock.calls.map(([text]) => String(text))).toContain(
+          `  Read it back: filecoin-pin get ${result.rootCid} --piece ${'pieceCid' in result ? result.pieceCid : ''}`
+        )
+      })
+
       it('with --no-ipfs, requires read=restricted but not withIPFSIndexing', async () => {
         await runAdd({ ...auth, filePath: testFile, private: true, ipfs: false })
 
@@ -1035,17 +1060,17 @@ describe('Add Command', () => {
         expect(targetOptions?.requiredMetadata).toMatchObject({ 'foc/enc': '1', read: 'restricted' })
       })
 
-      it.each([[{ dataSetMetadata: { read: 'restricted' } }, /--data-set-metadata cannot set read/]])(
-        'refuses %o before signing or uploading',
-        async (flags, message) => {
-          const signTypedData = vi.spyOn(OWNER, 'signTypedData')
-          const { performUpload, resolveUploadTargets } = await import('../../common/upload-flow.js')
-          await expect(runAdd({ ...auth, filePath: testFile, private: true, ...flags })).rejects.toThrow(message)
-          expect(signTypedData).not.toHaveBeenCalled()
-          expect(resolveUploadTargets).not.toHaveBeenCalled()
-          expect(performUpload).not.toHaveBeenCalled()
-        }
-      )
+      it.each([
+        [{ dataSetMetadata: { read: 'restricted' } }, /--data-set-metadata cannot set read/],
+        [{ egressProvider: 'beam' as const }, /--private can't be used with --egress-provider beam/],
+      ])('refuses %o before signing or uploading', async (flags, message) => {
+        const signTypedData = vi.spyOn(OWNER, 'signTypedData')
+        const { performUpload, resolveUploadTargets } = await import('../../common/upload-flow.js')
+        await expect(runAdd({ ...auth, filePath: testFile, private: true, ...flags })).rejects.toThrow(message)
+        expect(signTypedData).not.toHaveBeenCalled()
+        expect(resolveUploadTargets).not.toHaveBeenCalled()
+        expect(performUpload).not.toHaveBeenCalled()
+      })
 
       it('with --get-share-link, prints a link that carries the right to fetch it, and its providers', async () => {
         const PIECE = 'bafkzcibcgmcfzo4vnay2rysh5udpp4ut7lprug3enpwikqvmnjgnekjjcnrwsjy'
@@ -1059,7 +1084,8 @@ describe('Add Command', () => {
               dataSetId: 123n,
               pieceId: 789n,
               role: 'primary',
-              retrievalUrl: `https://sp1.test/piece/${PIECE}`,
+              // The Synapse 3.1 shape: the provider's service URL is not parsed from it.
+              retrievalUrl: `https://sp1.test/public/${PIECE}`,
               isNewDataSet: false,
             },
           ],
@@ -1077,6 +1103,7 @@ describe('Add Command', () => {
         const link = printed.mock.calls.map(([text]) => String(text)).find((text) => text.includes('#v1/'))
         const share = parseShareLink(link?.split('\n').at(-1) ?? '')
         expect(share.providers).toEqual(['https://sp1.test'])
+        expect(printed.mock.calls.flat().join('\n')).toContain('opens it with: filecoin-pin get --share <link>')
         // A Delivery (a CBOR array), whose final claim names the piece and is borne by the link's key.
         const { chain } = decodeDelivery(share.payload)
         const final = chain.links.at(-1)
@@ -1223,6 +1250,19 @@ describe('Add Command', () => {
         expect(packed).toBeUndefined()
         expect(vi.mocked(performUpload)).not.toHaveBeenCalled()
       })
+    })
+
+    it.each([
+      [{ group: 'team' }, /✗\S* Add failed: --group needs --encrypt or --private/],
+      [{ encrypt: true, group: ' bad' }, /✗\S* Add failed: \S/],
+    ])('prints why --group is refused: %o', async (flags, message) => {
+      await expect(runAdd({ ...auth, filePath: testFile, ...flags })).rejects.toThrow()
+
+      const { createSpinner } = await import('../../utils/cli-helpers.js')
+      const stops = vi.mocked(createSpinner).mock.results[0]?.value.stop.mock.calls.flat()
+      expect(stops).toContainEqual(expect.stringMatching(message))
+      const { performUpload } = await import('../../common/upload-flow.js')
+      expect(vi.mocked(performUpload)).not.toHaveBeenCalled()
     })
 
     it('with view-only credentials, fails before packing or uploading', async () => {

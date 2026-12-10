@@ -1,12 +1,14 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { createWriteStream, existsSync } from 'node:fs'
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import { deriveGroupKey, writeTarget } from '@filoz/keysmith'
-import { CarBlockIterator, CarIndexedReader } from '@ipld/car'
+import { CarBlockIterator, CarIndexedReader, CarWriter } from '@ipld/car'
 import * as fee from 'filecoin-encryption-envelope'
 import { CID } from 'multiformats/cid'
 import { privateKeyToAccount } from 'viem/accounts'
@@ -319,6 +321,26 @@ describe('runDecrypt', () => {
     const carInput = await outerCar(encryptedPath)
 
     await runDecrypt(carInput, outputDir, asOwner)
+
+    expect((await readFile(join(outputDir, 'report.pdf'))).equals(plaintext)).toBe(true)
+  })
+
+  it('reads the file from the root a download was verified against, not the CAR header', async () => {
+    const carInput = await outerCar(encryptedPath)
+    const reader = await CarIndexedReader.fromFile(carInput)
+    const [root] = await reader.getRoots()
+    // The same blocks under a header naming a root the CAR does not carry.
+    const stray = CID.parse('bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy')
+    const { writer, out } = CarWriter.create([stray])
+    const written = pipeline(Readable.from(out), createWriteStream(join(dir, 'forged.car')))
+    for await (const block of reader.blocks()) await writer.put(block)
+    await writer.close()
+    await written
+    await reader.close()
+
+    await expect(decryptToDirectory(join(dir, 'forged.car'), outputDir, ownerKeyResolver(OWNER))).rejects.toThrow()
+    await rm(outputDir, { recursive: true, force: true })
+    await decryptToDirectory(join(dir, 'forged.car'), outputDir, ownerKeyResolver(OWNER), undefined, root as CID)
 
     expect((await readFile(join(outputDir, 'report.pdf'))).equals(plaintext)).toBe(true)
   })

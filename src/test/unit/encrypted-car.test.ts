@@ -159,6 +159,18 @@ describe('encrypted CAR payload', () => {
     expect(streamed.equals(fromDisk)).toBe(true)
   })
 
+  it('accepts a streamed name Windows cannot create, even when run on Windows', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform') as PropertyDescriptor
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    try {
+      const plan = await planStreamPayload('2024-01-01T00:00:00Z.json', chunks(randomBytes(10)))
+      expect(plan.walk.name).toBe('2024-01-01T00:00:00Z.json')
+      await expect(planStreamPayload('a/b', chunks(randomBytes(10)))).rejects.toThrow('cannot be restored safely')
+    } finally {
+      Object.defineProperty(process, 'platform', platform)
+    }
+  })
+
   it('closes the second-pass source when it fails partway or the consumer stops early', async () => {
     const content = randomBytes(2 * MiB)
     const plan = await planStreamPayload('input', chunks(content))

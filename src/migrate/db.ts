@@ -13,6 +13,7 @@
  * runners would race the same work items.
  */
 
+import { existsSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 
 export type PieceStatus = 'pending' | 'done' | 'failed' | 'oversized'
@@ -104,7 +105,7 @@ export interface UploadRow {
 
 /** What a verified member download records on its piece row. */
 export interface StagedMemberInfo {
-  pieceCid: string
+  pieceCid: string | null
   rawSize: number
   gateway: string
   url: string
@@ -132,6 +133,20 @@ export class MigrationDB {
     // Foreign keys are enforced: node:sqlite opens with
     // enableForeignKeyConstraints = true (covered by a test).
     this.#migrate()
+  }
+
+  /** Whether any wallet or network has state for `source` (`gs://bucket/prefix`) in the DB at `path`. */
+  static hasSourceState(path: string, source: string): boolean {
+    if (!existsSync(path)) return false
+    const db = new MigrationDB(path, '')
+    try {
+      const suffix = `:${source}`
+      return (
+        db.#db.prepare('SELECT 1 FROM sources WHERE substr(scope, -length(?)) = ? LIMIT 1').get(suffix, suffix) != null
+      )
+    } finally {
+      db.close()
+    }
   }
 
   #migrate(): void {
@@ -218,6 +233,8 @@ export class MigrationDB {
         PRIMARY KEY (scope, url)
       );
       CREATE INDEX IF NOT EXISTS idx_sources_cid ON sources (scope, cid);
+      CREATE INDEX IF NOT EXISTS idx_pieces_unpacked ON pieces (scope, raw_size)
+        WHERE status='done' AND member_car_path IS NOT NULL;
       -- The mode a scope's objects are registered in, fixed once one is staged.
       -- Outlives its sources rows: a replaced version's staged piece is on none of them.
       CREATE TABLE IF NOT EXISTS source_modes (
@@ -719,12 +736,12 @@ export class MigrationDB {
   freeMemberBytes(): number {
     const row = this.#db
       .prepare(
-        `SELECT COALESCE(SUM(p.raw_size), 0) AS n
-         FROM pieces p
-         WHERE p.scope = ? AND p.status='done'
-           AND p.cid NOT IN (SELECT member_cid FROM sub_piece_members WHERE scope = ?)`
+        // Packing clears member_car_path, so the partial index holds only unpacked members.
+        `SELECT COALESCE(SUM(raw_size), 0) AS n
+         FROM pieces
+         WHERE scope = ? AND status='done' AND member_car_path IS NOT NULL`
       )
-      .get(this.scope, this.scope) as { n: number }
+      .get(this.scope) as { n: number }
     return Number(row.n)
   }
 

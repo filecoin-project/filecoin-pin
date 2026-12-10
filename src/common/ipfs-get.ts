@@ -59,6 +59,8 @@ export interface GetOptions extends FetchOptions {
   tempDir: string
   /** Called with the entry's path as soon as it is claimed, before any content is written. */
   onClaim?: (path: string) => void
+  /** Refuse anything but an encrypted upload, before the output is claimed (a Share link's content). */
+  encryptedOnly?: boolean
 }
 
 /** A verified CAR that still lacks a block: only reachable if the file changed after verification. */
@@ -98,8 +100,12 @@ export async function getToDirectory(
   const carPath = join(options.tempDir, 'download.car')
   const { provider } = await fetchVerifiedCar(cid, sources, carPath, options)
   const kind = await detect(carPath, cid)
+  if (kind !== 'encrypted' && options.encryptedOnly === true) {
+    // Plain content never meets the share's key, so nothing authenticates it as what was shared.
+    throw new Error(`${cid} is plain content, not an encrypted upload: a Share link only opens encrypted uploads`)
+  }
   if (kind === 'encrypted') {
-    const { files, dirs, path } = await decryptToDirectory(carPath, outDir, resolveKey, options.onClaim)
+    const { files, dirs, path } = await decryptToDirectory(carPath, outDir, resolveKey, options.onClaim, cid)
     return { encrypted: true, files, dirs, path, provider }
   }
   return { encrypted: false, ...(await extractUnixfs(carPath, cid, outDir, options.onClaim)), provider }
