@@ -54,7 +54,7 @@ describe('assertUploadFunds', () => {
       .replace(new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g'), '')
 
   it('returns quietly when the service is approved and the estimate is covered', async () => {
-    vi.mocked(checkAccountReadiness).mockResolvedValue({ serviceApproved: true, depositUsdfc: 5n * USDFC })
+    vi.mocked(checkAccountReadiness).mockResolvedValue({ serviceApproval: 'approved', depositUsdfc: 5n * USDFC })
     vi.mocked(estimateUploadCost).mockResolvedValue(costs(true, USDFC, 0n, 0n) as never)
 
     await expect(
@@ -64,7 +64,7 @@ describe('assertUploadFunds', () => {
   })
 
   it('prints the readiness lines and a pre-filled link, then fails, when funds fall short', async () => {
-    vi.mocked(checkAccountReadiness).mockResolvedValue({ serviceApproved: true, depositUsdfc: USDFC / 8n })
+    vi.mocked(checkAccountReadiness).mockResolvedValue({ serviceApproval: 'approved', depositUsdfc: USDFC / 8n })
     // Lockups 1.40 + fees 0.05 differ from available 0.12 + shortfall 3.28, and 3.28 rounds
     // up to 4, not the default 2: each branch of the funds line and the deposit is pinned.
     vi.mocked(estimateUploadCost).mockResolvedValue(
@@ -77,12 +77,12 @@ describe('assertUploadFunds', () => {
     const text = output()
     expect(text).toContain('✗ available funds 0.12 USDFC')
     expect(text).toContain('~3.40 USDFC')
-    expect(text).toContain('https://console.test/console?deposit=4&operator=fwss&network=mainnet')
+    expect(text).toContain('https://console.test/console?deposit=4&operator=fwss&approval=unlimited&network=mainnet')
     expect(text).toContain('filecoin-pin add ./photos')
   })
 
   it('names the failing step in the spinner when a read throws', async () => {
-    vi.mocked(checkAccountReadiness).mockResolvedValue({ serviceApproved: true, depositUsdfc: USDFC })
+    vi.mocked(checkAccountReadiness).mockResolvedValue({ serviceApproval: 'approved', depositUsdfc: USDFC })
     vi.mocked(estimateUploadCost).mockRejectedValue(new Error('no providers'))
     const spinner = { start: vi.fn(), stop: vi.fn(), message: vi.fn(), clear: vi.fn() }
 
@@ -93,7 +93,7 @@ describe('assertUploadFunds', () => {
   })
 
   it('fails on a missing service approval even when funds cover the estimate', async () => {
-    vi.mocked(checkAccountReadiness).mockResolvedValue({ serviceApproved: false, depositUsdfc: 5n * USDFC })
+    vi.mocked(checkAccountReadiness).mockResolvedValue({ serviceApproval: 'none', depositUsdfc: 5n * USDFC })
     vi.mocked(estimateUploadCost).mockResolvedValue(costs(true, USDFC, 0n, 0n) as never)
 
     await expect(assertUploadFunds(fakeSynapse(3n * USDFC), 1024, {}, 'filecoin-pin add ./photos')).rejects.toThrow(
@@ -102,7 +102,22 @@ describe('assertUploadFunds', () => {
     const text = output()
     expect(text).toContain('not approved')
     expect(text).toContain('✓ available funds')
-    expect(text).toContain('deposit=2&operator=fwss&network=mainnet')
+    expect(text).toContain('Approve the storage service in the console:')
+    expect(text).toContain('https://console.test/console?operator=fwss&approval=unlimited&network=mainnet\n')
+    expect(text).not.toContain('deposit=')
+  })
+
+  it('pre-fills the shortfall when both the approval and the funds are missing', async () => {
+    vi.mocked(checkAccountReadiness).mockResolvedValue({ serviceApproval: 'none', depositUsdfc: 0n })
+    vi.mocked(estimateUploadCost).mockResolvedValue(costs(false, USDFC, 0n, 3n * USDFC) as never)
+
+    await expect(assertUploadFunds(fakeSynapse(0n), 1024, {}, 'filecoin-pin add ./photos')).rejects.toThrow(
+      "Account can't pay for this upload"
+    )
+    const text = output()
+    expect(text).toContain('Top up (amount pre-filled, one transaction):')
+    expect(text).toContain('https://console.test/console?deposit=3&operator=fwss&approval=unlimited&network=mainnet')
+    expect(text).not.toContain('Approve the storage service')
   })
 })
 
