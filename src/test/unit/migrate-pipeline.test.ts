@@ -1145,6 +1145,24 @@ describe('runMigrate pipeline', () => {
     }
   }, 20_000)
 
+  it('still stops an object that streams past its listed size and over the cap', async () => {
+    // Listed at 1 KB, streams 250 KB against a 200 KB hard cap.
+    const bucketFetch: GcsFetch = async () => new Response(new Uint8Array(250_000))
+    const h = await harness({ cids: [], budgetBytes: 300_000, packTargetBytes: 100_000 })
+    try {
+      h.db.addSources([{ url: 'gs://bk/grew', size: 1000, generation: '1', crc32c: 'g' }])
+      const summary = await runMigrate(
+        h.db,
+        { ...h.options, concurrency: 1, gateways: [], source: gcsSource(h.db, bucketFetch) },
+        h.deps
+      )
+      expect(summary.failures).toEqual([expect.objectContaining({ cid: 'gs://bk/grew', category: 'staging_budget' })])
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
   it('reuses members already staged on disk when resuming', async () => {
     const staged = await cidFor('already-staged')
     const fresh = await cidFor('fresh')
