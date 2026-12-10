@@ -113,6 +113,8 @@ export interface VerifyCarOptions {
    * bytes with one negative call before trying the next gateway.
    */
   onBytes?: ((delta: number) => void) | undefined
+  /** Like `onBytes`, for a temporary file that is gone before the member is recorded. */
+  onTempBytes?: ((delta: number) => void) | undefined
 }
 
 interface CarSink {
