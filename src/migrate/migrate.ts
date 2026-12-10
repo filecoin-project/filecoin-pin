@@ -42,7 +42,7 @@ import { log as cliLog } from '../utils/cli-logger.js'
 import { chainSupportsFilbeam, printEgressNotice } from '../utils/cli-options-egress.js'
 import { MigrationDB } from './db.js'
 import { DEFAULT_ASSUMED_WINDOW_MS } from './gc-window.js'
-import { adcFetch, type GcsFetch, type GcsObject, gcsSource, listGcsObjects, parseGcsUrl } from './gcs.js'
+import { adcFetch, type GcsFetch, gcsHasObjects, gcsSource, listGcsObjects, parseGcsUrl } from './gcs.js'
 import { DEFAULT_PACK_TARGET_BYTES, MAX_UPLOAD_BYTES, MIN_UPLOAD_BYTES } from './pack-cars.js'
 import { type MigrateSummary, runMigrate } from './run-migrate.js'
 import { parseCidList } from './util.js'
@@ -222,11 +222,23 @@ export function resolveMigratePaths(
   }
 }
 
-/** Register a bucket listing. An empty one still reconciles, and fails only when nothing is left to resume. */
-export function registerListing(db: MigrationDB, sourceArg: string, objects: GcsObject[], groupKeyId?: string): void {
-  db.dropUnlistedSources(new Set(objects.map((o) => o.url)))
-  db.addSources(objects, groupKeyId)
-  if (db.sources().length === 0) throw new Error(`no objects found under ${sourceArg}`)
+/**
+ * List the bucket into the DB page by page, resuming an interrupted listing, and reconcile once it
+ * completes. Fails only when nothing is left to resume. Returns how many objects are registered.
+ */
+export async function registerListing(
+  db: MigrationDB,
+  sourceArg: string,
+  gcs: GcsScope,
+  fetchFn: GcsFetch,
+  groupKeyId?: string
+): Promise<number> {
+  const cursor = db.listingCursor()
+  if (cursor != null) cliLog.line(`Resuming the interrupted listing of ${sourceArg} at ${cursor}`)
+  for await (const page of listGcsObjects(gcs, fetchFn, cursor)) db.addSources(page, groupKeyId)
+  const registered = db.finishListing()
+  if (registered === 0) throw new Error(`no objects found under ${sourceArg}`)
+  return registered
 }
 
 /**
@@ -276,7 +288,7 @@ async function readCids(cidListFile: string): Promise<string[]> {
  * the command UI layer and command files only own exit-code handling.
  */
 export async function runMigrateFromCli(sourceArg: string, options: Record<string, unknown>): Promise<MigrateSummary> {
-  intro(pc.bold('Filecoin Pin Migrate'))
+  intro(pc.bold('Filecoin Pin Backup'))
   const spinner = createSpinner()
 
   const logger = pino({ level: process.env.LOG_LEVEL || 'silent' })
@@ -294,15 +306,13 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
 
     // Read the source before any Synapse work so a bad path or missing credentials fail fast.
     let cids: string[] = []
-    let objects: GcsObject[] = []
     let gcsFetch: GcsFetch | null = null
     if (gcs == null) {
       cids = await readCids(sourceArg)
     } else {
       gcsFetch = await adcFetch()
-      objects = await listGcsObjects(gcs, gcsFetch)
       const dbPath = migrateDbPath(getDataDirectory(), options.db as string | undefined, true)
-      if (objects.length === 0 && !MigrationDB.hasSourceState(dbPath, gcsSourceKey(gcs))) {
+      if (!(await gcsHasObjects(gcs, gcsFetch)) && !MigrationDB.hasSourceState(dbPath, gcsSourceKey(gcs))) {
         throw new Error(`no objects found under ${sourceArg}`)
       }
     }
@@ -338,7 +348,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     if (isSessionKeyMode(synapse)) {
       // A session key cannot deposit, so check the account can pay before
       // any download happens and point at the console when it cannot.
-      spinner.start('Checking the account can pay for this migration...')
+      spinner.start('Checking the account can pay for this backup...')
       await assertUploadFunds(
         synapse,
         packTargetBytes,
@@ -352,7 +362,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
         rerunHint(),
         spinner
       )
-      spinner.stop(`${pc.green('✓')} Account can pay for this migration`)
+      spinner.stop(`${pc.green('✓')} Account can pay for this backup`)
     } else {
       spinner.start('Checking payment setup...')
       await validatePaymentSetup(synapse, packTargetBytes, spinner)
@@ -373,9 +383,11 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     try {
       db.addCids(cids)
       // Before anything changes: a refused mode switch must leave the rows as they were.
-      db.assertSourceMode(groupKey?.target.ref.groupKeyId)
-      if (gcs != null) registerListing(db, sourceArg, objects, groupKey?.target.ref.groupKeyId)
-      cliLog.line(`Registered ${cids.length + objects.length} item(s) from ${sourceArg} (state: ${db.path})`)
+      const groupKeyId = groupKey?.target.ref.groupKeyId
+      db.assertSourceMode(groupKeyId)
+      const objects =
+        gcs != null && gcsFetch != null ? await registerListing(db, sourceArg, gcs, gcsFetch, groupKeyId) : 0
+      cliLog.line(`Registered ${cids.length + objects} item(s) from ${sourceArg} (state: ${db.path})`)
       cliLog.flush()
 
       const summary = await runMigrate(db, {
@@ -399,9 +411,9 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
       printSummary(summary)
 
       if (migrateIncomplete(summary)) {
-        outro('Migrate finished with unmigrated CIDs; see the summary above')
+        outro('Backup finished with CIDs not backed up; see the summary above')
       } else {
-        outro('Migrate completed successfully')
+        outro('Backup completed successfully')
       }
       return summary
     } finally {
@@ -410,13 +422,13 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
   } catch (error) {
     if (isCliFatal(error)) {
       spinner.stop()
-      logger.error({ event: 'migrate.failed', error }, 'Migrate failed')
+      logger.error({ event: 'migrate.failed', error }, 'Backup failed')
       throw error
     }
     const msg = error instanceof Error ? error.message : 'Unknown error'
-    spinner.stop(`${pc.red('✗')} Migrate failed: ${msg}`)
-    logger.error({ event: 'migrate.failed', error }, 'Migrate failed')
-    cancel('Migrate failed')
+    spinner.stop(`${pc.red('✗')} Backup failed: ${msg}`)
+    logger.error({ event: 'migrate.failed', error }, 'Backup failed')
+    cancel('Backup failed')
     throw new CliFatal(msg, { cause: error instanceof Error ? error : undefined })
   } finally {
     groupKey?.target.key.fill(0)
@@ -431,7 +443,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
  */
 function printSummary(summary: MigrateSummary): void {
   cliLog.line('')
-  cliLog.line(pc.bold('Migration summary'))
+  cliLog.line(pc.bold('Backup summary'))
   const p = summary.pieces
   cliLog.line(
     `CIDs: ${p.total} total, ${pc.green(String(p.succeeded))} downloaded, ${p.failed} failed, ` +
