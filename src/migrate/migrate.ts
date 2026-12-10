@@ -4,19 +4,29 @@
  * around `runMigrate`.
  */
 
-import { createHash } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { deriveGroupKey, type TypedDataSigner } from '@filoz/keysmith'
 import { AddPiecesPermission, CreateDataSetPermission } from '@filoz/synapse-core/session-key'
+import type { Synapse } from '@filoz/synapse-sdk'
 import { CID } from 'multiformats/cid'
 import pc from 'picocolors'
-import pino from 'pino'
+import pino, { type Logger } from 'pino'
+import { type Address, concat, type Hex, keccak256, slice, toHex } from 'viem'
 import { CliFatal, isCliFatal } from '../common/cli-errors.js'
 import { assertUploadFunds, rerunHint } from '../common/funds-preflight.js'
-import { validatePaymentSetup } from '../common/upload-flow.js'
+import { type OwnerGroupKey, ownerGroupKey, ownerSigner } from '../common/group-key.js'
+import { assertExplicitDataSets, uploadExcludedKeys, validatePaymentSetup } from '../common/upload-flow.js'
 import { getDataDirectory } from '../config.js'
 import { DEFAULT_COPIES, IPFS_INDEXED_METADATA } from '../core/synapse/constants.js'
-import { APPLICATION_SOURCE, getClientAddress, initializeSynapse, isSessionKeyMode } from '../core/synapse/index.js'
+import {
+  APPLICATION_SOURCE,
+  getClientAddress,
+  initializeSynapse,
+  isSessionKeyConfig,
+  isSessionKeyMode,
+} from '../core/synapse/index.js'
 import { getNetworkSlug } from '../core/upload/index.js'
 import { parseCLIAuth, parseContextSelectionOptions } from '../utils/cli-auth.js'
 import {
@@ -60,6 +70,8 @@ export interface NormalizedMigrateOptions {
   withCDN: boolean
   /** Explicit staging cap; null means derive from free disk space. */
   maxStagedBytes: number | null
+  /** `--encrypt`: each object is uploaded as its `add --encrypt` envelope. */
+  encrypt: boolean
 }
 
 /**
@@ -106,6 +118,10 @@ export function normalizeMigrateOptions(options: Record<string, unknown>, gcs = 
         `raise it or lower --pack-target-size`
     )
   }
+  const encrypt = options.encrypt === true
+  if (encrypt && !gcs) {
+    throw new Error('--encrypt applies only to a gs:// source: content in a CID list is already public on IPFS')
+  }
   return {
     packTargetBytes,
     concurrency,
@@ -114,7 +130,66 @@ export function normalizeMigrateOptions(options: Record<string, unknown>, gcs = 
     gateways,
     withCDN: egressProvider === 'beam',
     maxStagedBytes,
+    encrypt,
   }
+}
+
+/** Keysmith id of the key that keys source ids. Must stay off chain and out of Grants, or source ids could be linked back to bucket names. */
+const sourceIdKeyId = (owner: Address): Hex =>
+  slice(keccak256(concat([toHex('filecoin/migrate-source-id'), owner])), 0, 16)
+
+export const MIGRATE_OWNER_WALLET_REQUIRED =
+  "migrate --encrypt needs the owner wallet (set PRIVATE_KEY): only it can derive a source's group key id."
+
+/**
+ * A gs:// source's group key id: `hmac-sha256(idKey, "foc/migrate/source/v1" ‖ source)[0:16]`, with the
+ * source named as the database scope names it (`gs://bucket/prefix`). `idKey` is the owner's keysmith
+ * key under a fixed id: the HMAC's secret key keeps `foc/gkid` unlinkable to a bucket name.
+ */
+export async function sourceGroupKeyId(signer: TypedDataSigner, owner: Address, source: string): Promise<Hex> {
+  const { groupKey: idKey } = await deriveGroupKey(
+    signer,
+    { owner, groupKeyId: sourceIdKeyId(owner) },
+    { verifySigner: false }
+  )
+  try {
+    const gcs = parseGcsUrl(source)
+    const url = gcs == null ? source : gcsSourceKey(gcs)
+    return toHex(createHmac('sha256', idKey).update(`foc/migrate/source/v1${url}`).digest().subarray(0, 16))
+  } finally {
+    idKey.fill(0)
+  }
+}
+
+/** The source's group key (see {@link sourceGroupKeyId}), derived by the owner wallet as `add --encrypt` derives one. */
+export async function migrateGroupKey(synapse: Synapse, source: string, logger?: Logger): Promise<OwnerGroupKey> {
+  const signer = ownerSigner(synapse)
+  if (signer == null) throw new Error(MIGRATE_OWNER_WALLET_REQUIRED)
+  return ownerGroupKey(synapse, signer, logger, undefined, await sourceGroupKeyId(signer, signer.address, source))
+}
+
+/** `add`'s check: explicit data sets must be IPFS-indexed, and in this group key or, without one, plain. */
+export async function assertMigrateDataSets(
+  synapse: Synapse,
+  dataSetIds: bigint[],
+  groupKey: OwnerGroupKey | undefined,
+  logger: Logger
+): Promise<void> {
+  await assertExplicitDataSets(
+    synapse,
+    dataSetIds,
+    { ...groupKey?.dataSetMetadata, ...IPFS_INDEXED_METADATA },
+    uploadExcludedKeys({ encrypted: groupKey != null, ipfsIndexing: true }),
+    logger
+  )
+}
+
+type GcsScope = { bucket: string; prefix: string }
+
+const gcsSourceKey = (gcs: GcsScope): string => `gs://${gcs.bucket}/${gcs.prefix}`
+
+function migrateDbPath(dataDir: string, dbFlag: string | undefined, gcs: boolean): string {
+  return dbFlag ?? join(dataDir, 'migrate', gcs ? 'migrate-gcs.db' : 'migrate.db')
 }
 
 /**
@@ -130,21 +205,28 @@ export function resolveMigratePaths(
   dataDir: string,
   scope: { network: string; owner: string },
   dbFlag?: string,
-  gcs?: { bucket: string; prefix: string } | null
+  gcs?: GcsScope | null
 ): { migrateDir: string; dbPath: string; dbScope: string; stagingDir: string; memberDir: string; carStore: string } {
   const migrateDir = join(dataDir, 'migrate')
   const owner = scope.owner.toLowerCase()
-  const source = gcs == null ? null : `gs://${gcs.bucket}/${gcs.prefix}`
+  const source = gcs == null ? null : gcsSourceKey(gcs)
   const sourceDir = source == null ? '' : join('gcs', createHash('sha256').update(source).digest('hex').slice(0, 16))
   const stagingDir = join(migrateDir, scope.network, owner, sourceDir)
   return {
     migrateDir,
-    dbPath: dbFlag ?? join(migrateDir, gcs == null ? 'migrate.db' : 'migrate-gcs.db'),
+    dbPath: migrateDbPath(dataDir, dbFlag, gcs != null),
     dbScope: source == null ? `${scope.network}:${owner}` : `${scope.network}:${owner}:${source}`,
     stagingDir,
     memberDir: join(stagingDir, 'members'),
     carStore: join(stagingDir, 'cars'),
   }
+}
+
+/** Register a bucket listing. An empty one still reconciles, and fails only when nothing is left to resume. */
+export function registerListing(db: MigrationDB, sourceArg: string, objects: GcsObject[], groupKeyId?: string): void {
+  db.dropUnlistedSources(new Set(objects.map((o) => o.url)))
+  db.addSources(objects, groupKeyId)
+  if (db.sources().length === 0) throw new Error(`no objects found under ${sourceArg}`)
 }
 
 /**
@@ -198,6 +280,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
   const spinner = createSpinner()
 
   const logger = pino({ level: process.env.LOG_LEVEL || 'silent' })
+  let groupKey: OwnerGroupKey | undefined
 
   try {
     const gcs = parseGcsUrl(sourceArg)
@@ -205,6 +288,9 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     const { packTargetBytes, concurrency, assumedWindowMs, copies, gateways, withCDN, maxStagedBytes } = normalized
 
     const contextSelection = parseContextSelectionOptions(options)
+
+    const config = parseCLIAuth(options)
+    if (normalized.encrypt && isSessionKeyConfig(config)) throw new Error(MIGRATE_OWNER_WALLET_REQUIRED)
 
     // Read the source before any Synapse work so a bad path or missing credentials fail fast.
     let cids: string[] = []
@@ -215,11 +301,13 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     } else {
       gcsFetch = await adcFetch()
       objects = await listGcsObjects(gcs, gcsFetch)
-      if (objects.length === 0) throw new Error(`no objects found under ${sourceArg}`)
+      const dbPath = migrateDbPath(getDataDirectory(), options.db as string | undefined, true)
+      if (objects.length === 0 && !MigrationDB.hasSourceState(dbPath, gcsSourceKey(gcs))) {
+        throw new Error(`no objects found under ${sourceArg}`)
+      }
     }
 
     spinner.start('Initializing Synapse SDK...')
-    const config = parseCLIAuth(options)
     config.dataSetMetadata = { ...MIGRATE_DATA_SET_METADATA }
     if (withCDN) config.withCDN = true
     // Same permissions as add/import: migrate creates data sets and adds pieces.
@@ -231,6 +319,17 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     if (withCDN && chainSupportsFilbeam(synapse)) {
       printEgressNotice('beam')
     }
+
+    // Settled before any data set is chosen: encrypted objects land in data sets tagged with it.
+    if (normalized.encrypt) {
+      spinner.start('Deriving the encryption key...')
+      groupKey = await migrateGroupKey(synapse, sourceArg, logger)
+      spinner.stop(`${pc.green('✓')} Encryption key derived`)
+    }
+    if (contextSelection.dataSetIds != null) {
+      await assertMigrateDataSets(synapse, contextSelection.dataSetIds, groupKey, logger)
+    }
+    const dataSetMetadata = { ...MIGRATE_DATA_SET_METADATA, ...groupKey?.dataSetMetadata }
 
     // The total upload size is unknown until CIDs download, so the check
     // here is "can the account pay for one packed piece"; per-batch capacity
@@ -247,7 +346,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
           copies,
           ...(contextSelection.providerIds && { providerIds: contextSelection.providerIds }),
           ...(contextSelection.dataSetIds && { dataSetIds: contextSelection.dataSetIds }),
-          ...(contextSelection.dataSetIds == null && { metadata: { ...MIGRATE_DATA_SET_METADATA } }),
+          ...(contextSelection.dataSetIds == null && { metadata: dataSetMetadata }),
           withCDN,
         },
         rerunHint(),
@@ -273,8 +372,9 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     const db = new MigrationDB(dbPath, dbScope)
     try {
       db.addCids(cids)
-      if (gcs != null) db.dropUnlistedSources(new Set(objects.map((o) => o.url)))
-      db.addSources(objects)
+      // Before anything changes: a refused mode switch must leave the rows as they were.
+      db.assertSourceMode(groupKey?.target.ref.groupKeyId)
+      if (gcs != null) registerListing(db, sourceArg, objects, groupKey?.target.ref.groupKeyId)
       cliLog.line(`Registered ${cids.length + objects.length} item(s) from ${sourceArg} (state: ${db.path})`)
       cliLog.flush()
 
@@ -291,9 +391,9 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
         providerIds: contextSelection.providerIds,
         dataSetIds: contextSelection.dataSetIds,
         assumedWindowMs,
-        dataSetMetadata: contextSelection.dataSetIds == null ? { ...MIGRATE_DATA_SET_METADATA } : undefined,
+        dataSetMetadata: contextSelection.dataSetIds == null ? dataSetMetadata : undefined,
         withCDN,
-        source: gcsFetch == null ? undefined : gcsSource(db, gcsFetch),
+        source: gcsFetch == null ? undefined : gcsSource(db, gcsFetch, groupKey?.target),
       })
 
       printSummary(summary)
@@ -318,6 +418,8 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     logger.error({ event: 'migrate.failed', error }, 'Migrate failed')
     cancel('Migrate failed')
     throw new CliFatal(msg, { cause: error instanceof Error ? error : undefined })
+  } finally {
+    groupKey?.target.key.fill(0)
   }
 }
 
