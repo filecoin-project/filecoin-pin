@@ -233,6 +233,11 @@ export class MigrationDB {
         PRIMARY KEY (scope, url)
       );
       CREATE INDEX IF NOT EXISTS idx_sources_cid ON sources (scope, cid);
+      CREATE TABLE IF NOT EXISTS listed (
+        scope TEXT NOT NULL,
+        url   TEXT NOT NULL,
+        PRIMARY KEY (scope, url)
+      );
       CREATE INDEX IF NOT EXISTS idx_pieces_unpacked ON pieces (scope, raw_size)
         WHERE status='done' AND member_car_path IS NOT NULL;
       CREATE TABLE IF NOT EXISTS provider_windows (
@@ -325,11 +330,21 @@ export class MigrationDB {
          crc32c = excluded.crc32c, error = NULL, failure_category = NULL, updated_at = excluded.updated_at
        WHERE sources.generation != excluded.generation`
     )
+    const listed = this.#db.prepare('INSERT OR IGNORE INTO listed (scope, url) VALUES (?, ?)')
     const now = new Date().toISOString()
     this.#transaction(() => {
-      for (const o of objects) stmt.run(this.scope, o.url, o.size, o.generation, o.crc32c, groupKeyId ?? null, now)
+      for (const o of objects) {
+        stmt.run(this.scope, o.url, o.size, o.generation, o.crc32c, groupKeyId ?? null, now)
+        listed.run(this.scope, o.url)
+      }
       this.dropOrphanedSourcePieces()
     })
+  }
+
+  /** The last object an unfinished listing reached, to resume from. */
+  listingCursor(): string | null {
+    const row = this.#db.prepare('SELECT max(url) AS url FROM listed WHERE scope = ?').get(this.scope)
+    return (row as { url: string | null }).url
   }
 
   #transaction<T>(fn: () => T): T {
@@ -345,24 +360,27 @@ export class MigrationDB {
   }
 
   /**
-   * Reconcile objects the bucket no longer lists: forget those with no finished
-   * import (they could only fail every run), and keep the rest at their imported version.
+   * End a complete listing. Objects it did not reach are gone from the bucket: forget those with no
+   * finished import (they could only fail every run), and keep the rest at their imported version.
+   * Returns how many objects remain.
    */
-  dropUnlistedSources(listed: ReadonlySet<string>): void {
-    const rows = this.#db.prepare('SELECT url FROM sources WHERE scope = ?').all(this.scope) as Array<{ url: string }>
-    const drop = this.#db.prepare(
-      `DELETE FROM sources WHERE scope = ? AND url = ? AND (cid IS NULL
-         OR cid IN (SELECT cid FROM pieces WHERE scope = sources.scope AND status != 'done'))`
-    )
-    const revert = this.#db.prepare(
-      'UPDATE sources SET generation = cid_generation, error = NULL, failure_category = NULL WHERE scope = ? AND url = ?'
-    )
-    this.#transaction(() => {
-      for (const { url } of rows) {
-        if (listed.has(url)) continue
-        drop.run(this.scope, url)
-        revert.run(this.scope, url)
-      }
+  finishListing(): number {
+    const unlisted = 'scope = ? AND url NOT IN (SELECT url FROM listed WHERE scope = ?)'
+    return this.#transaction(() => {
+      this.#db
+        .prepare(
+          `DELETE FROM sources WHERE ${unlisted} AND (cid IS NULL
+             OR cid IN (SELECT cid FROM pieces WHERE scope = sources.scope AND status != 'done'))`
+        )
+        .run(this.scope, this.scope)
+      this.#db
+        .prepare(
+          `UPDATE sources SET generation = cid_generation, error = NULL, failure_category = NULL WHERE ${unlisted}`
+        )
+        .run(this.scope, this.scope)
+      this.#db.prepare('DELETE FROM listed WHERE scope = ?').run(this.scope)
+      const row = this.#db.prepare('SELECT count(*) AS n FROM sources WHERE scope = ?').get(this.scope)
+      return (row as { n: number }).n
     })
   }
 
