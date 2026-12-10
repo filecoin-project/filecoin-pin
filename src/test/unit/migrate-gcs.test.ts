@@ -24,9 +24,15 @@ import {
 import { sourceGroupKeyId } from '../../migrate/migrate.js'
 import { GROUP_KEY, OWNER } from '../fixtures/group-key-grants.js'
 
-const adc = vi.hoisted(() => ({ headers: { authorization: 'Bearer token' } as Record<string, string> }))
+const adc = vi.hoisted(() => ({
+  headers: { authorization: 'Bearer token' } as Record<string, string>,
+  loadError: undefined as Error | undefined,
+}))
 vi.mock('google-auth-library', () => ({
   GoogleAuth: class {
+    getClient = async () => {
+      if (adc.loadError != null) throw adc.loadError
+    }
     getRequestHeaders = async () => new Headers(adc.headers)
   },
 }))
@@ -117,6 +123,110 @@ describe('listGcsObjects', () => {
   it('names the bucket when the listing is refused', async () => {
     const refused: GcsFetch = async () => new Response('denied', { status: 403 })
     await expect(listGcsObjects({ bucket: 'bk', prefix: '' }, refused)).rejects.toThrow(/gs:\/\/bk.*403/)
+  })
+
+  it('retries a listing page that failed with a server error', async () => {
+    const bucket = fakeBucket({ a: new Uint8Array(1), b: new Uint8Array(1), c: new Uint8Array(1) })
+    let calls = 0
+    const flaky: GcsFetch = async (url) => (++calls === 2 ? new Response('busy', { status: 503 }) : bucket(url))
+    vi.useFakeTimers()
+    try {
+      const listing = listGcsObjects({ bucket: 'bk', prefix: '' }, flaky)
+      await vi.runAllTimersAsync()
+      expect((await listing).map((o) => o.url)).toEqual(['gs://bk/a', 'gs://bk/b', 'gs://bk/c'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([403, 404])('fails a %i listing on the first attempt', async (status) => {
+    let calls = 0
+    const refused: GcsFetch = async () => {
+      calls++
+      return new Response('no', { status })
+    }
+    await expect(listGcsObjects({ bucket: 'bk', prefix: '' }, refused)).rejects.toThrow(new RegExp(`HTTP ${status}`))
+    expect(calls).toBe(1)
+  })
+
+  it('retries a 408 and waits the Retry-After it was given', async () => {
+    const bucket = fakeBucket({ a: new Uint8Array(1) })
+    let calls = 0
+    const slow: GcsFetch = async (url) =>
+      ++calls === 1 ? new Response('slow', { status: 408, headers: { 'retry-after': '7' } }) : bucket(url)
+    vi.useFakeTimers()
+    try {
+      const listing = listGcsObjects({ bucket: 'bk', prefix: '' }, slow)
+      await vi.advanceTimersByTimeAsync(6999)
+      expect(calls).toBe(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect((await listing).map((o) => o.url)).toEqual(['gs://bk/a'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('names the bucket when the listing cannot connect', async () => {
+    let calls = 0
+    const unreachable: GcsFetch = async () => {
+      calls++
+      throw new TypeError('fetch failed', { cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }) })
+    }
+    vi.useFakeTimers()
+    try {
+      const listing = expect(listGcsObjects({ bucket: 'bk', prefix: 'p/' }, unreachable)).rejects.toThrow(
+        /^listing gs:\/\/bk\/p\/ failed: ECONNRESET$/
+      )
+      await vi.runAllTimersAsync()
+      await listing
+      expect(calls).toBe(5)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('gives up on a 429 that never clears after five attempts', async () => {
+    let calls = 0
+    const throttled: GcsFetch = async () => {
+      calls++
+      return new Response('slow down', { status: 429 })
+    }
+    vi.useFakeTimers()
+    try {
+      const listing = expect(listGcsObjects({ bucket: 'bk', prefix: '' }, throttled)).rejects.toThrow(/HTTP 429/)
+      await vi.runAllTimersAsync()
+      await listing
+      expect(calls).toBe(5)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('retries a page whose body is cut off mid-read', async () => {
+    const bucket = fakeBucket({ a: new Uint8Array(1) })
+    let calls = 0
+    const cut: GcsFetch = async (url) => {
+      if (++calls > 1) return bucket(url)
+      const body = new ReadableStream({ start: (c) => c.error(new TypeError('terminated')) })
+      return new Response(body, { status: 200 })
+    }
+    vi.useFakeTimers()
+    try {
+      const listing = listGcsObjects({ bucket: 'bk', prefix: '' }, cut)
+      await vi.runAllTimersAsync()
+      expect((await listing).map((o) => o.url)).toEqual(['gs://bk/a'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('fails before any request when Application Default Credentials cannot load', async () => {
+    adc.loadError = new Error('Could not load the default credentials')
+    try {
+      await expect(adcFetch()).rejects.toThrow(/Could not load the default credentials/)
+    } finally {
+      adc.loadError = undefined
+    }
   })
 
   it('lists an object that has no crc32c, as CMEK-encrypted objects do', async () => {
