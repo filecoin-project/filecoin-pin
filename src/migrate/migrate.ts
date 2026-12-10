@@ -4,19 +4,19 @@
  * around `runMigrate`.
  */
 
-import { createHash } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { deriveGroupKey, type TypedDataSigner } from '@filoz/keysmith'
 import { AddPiecesPermission, CreateDataSetPermission } from '@filoz/synapse-core/session-key'
 import type { Synapse } from '@filoz/synapse-sdk'
 import { CID } from 'multiformats/cid'
 import pc from 'picocolors'
 import pino, { type Logger } from 'pino'
-import { type Hex, sha256, slice, toHex } from 'viem'
+import { type Address, concat, type Hex, keccak256, slice, toHex } from 'viem'
 import { CliFatal, isCliFatal } from '../common/cli-errors.js'
 import { assertUploadFunds, rerunHint } from '../common/funds-preflight.js'
 import { type OwnerGroupKey, ownerGroupKey, ownerSigner } from '../common/group-key.js'
-import { grantGroupKey, loadGroupKeyGrants } from '../common/group-key-grant.js'
 import { assertExplicitDataSets, uploadExcludedKeys, validatePaymentSetup } from '../common/upload-flow.js'
 import { getDataDirectory } from '../config.js'
 import { DEFAULT_COPIES, IPFS_INDEXED_METADATA } from '../core/synapse/constants.js'
@@ -24,8 +24,8 @@ import {
   APPLICATION_SOURCE,
   getClientAddress,
   initializeSynapse,
+  isSessionKeyConfig,
   isSessionKeyMode,
-  type SynapseSetupConfig,
 } from '../core/synapse/index.js'
 import { getNetworkSlug } from '../core/upload/index.js'
 import { parseCLIAuth, parseContextSelectionOptions } from '../utils/cli-auth.js'
@@ -134,46 +134,38 @@ export function normalizeMigrateOptions(options: Record<string, unknown>, gcs = 
   }
 }
 
-/** A gs:// source's group key id: `sha256(source URL)[0:16]`, with `gs://bucket/` read as `gs://bucket`. */
-export function sourceGroupKeyId(source: string): Hex {
-  return slice(sha256(toHex(source.replace(/^(gs:\/\/[^/]+)\/$/, '$1'))), 0, 16)
-}
+/** Keysmith id of the key that keys source ids. Must stay off chain and out of Grants, or source ids could be linked back to bucket names. */
+const sourceIdKeyId = (owner: Address): Hex =>
+  slice(keccak256(concat([toHex('filecoin/migrate-source-id'), owner])), 0, 16)
+
+export const MIGRATE_OWNER_WALLET_REQUIRED =
+  "migrate --encrypt needs the owner wallet (set PRIVATE_KEY): only it can derive a source's group key id."
 
 /**
- * The source's group key (see {@link sourceGroupKeyId}), derived as `add --encrypt` derives
- * one: by the owner wallet, else from a session key's Grant for that group key. Never plaintext.
+ * A gs:// source's group key id: `hmac-sha256(idKey, "foc/migrate/source/v1" ‖ source)[0:16]`, with the
+ * source named as the database scope names it (`gs://bucket/prefix`). `idKey` is the owner's keysmith
+ * key under a fixed id: the HMAC's secret key keeps `foc/gkid` unlinkable to a bucket name.
  */
-export async function migrateGroupKey(
-  synapse: Synapse,
-  config: SynapseSetupConfig,
-  source: string,
-  logger?: Logger
-): Promise<OwnerGroupKey> {
-  const groupKeyId = sourceGroupKeyId(source)
-  const signer = ownerSigner(synapse)
-  if (signer != null) return ownerGroupKey(synapse, signer, logger, undefined, groupKeyId)
-  if ('sessionKey' in config && config.sessionKey != null) {
-    const session = { sessionKey: config.sessionKey as Hex, walletAddress: getClientAddress(synapse) }
-    // Every Grant loaded is for GROUP_KEY_ID, so the first names them all.
-    const grants = await loadGroupKeyGrants(session, synapse.chain.id)
-    const held = grants[0]?.groupKeyId
-    if (held !== groupKeyId) {
-      for (const g of grants) g.key.fill(0)
-      throw new Error(
-        `This session key's Grant is for group key ${held}, but ${source} encrypts under group key ${groupKeyId}; run with the owner wallet (set PRIVATE_KEY): login cannot yet issue a Grant for a source's group key.`
-      )
-    }
-    if (grants.length > 1 && grants.every((g) => g.group != null)) {
-      for (const g of grants) g.key.fill(0)
-      throw new Error(
-        `This session key holds Grants for several groups of group key ${groupKeyId} (${grants.map((g) => g.group).join(', ')}); migrate needs the owner wallet (set PRIVATE_KEY), a Grant for the whole group key, or exactly one group Grant.`
-      )
-    }
-    return grantGroupKey(synapse, grants, undefined, logger)
-  }
-  throw new Error(
-    "migrate --encrypt needs the owner wallet (set PRIVATE_KEY): login cannot yet issue a Grant for a source's group key."
+export async function sourceGroupKeyId(signer: TypedDataSigner, owner: Address, source: string): Promise<Hex> {
+  const { groupKey: idKey } = await deriveGroupKey(
+    signer,
+    { owner, groupKeyId: sourceIdKeyId(owner) },
+    { verifySigner: false }
   )
+  try {
+    const gcs = parseGcsUrl(source)
+    const url = gcs == null ? source : gcsSourceKey(gcs)
+    return toHex(createHmac('sha256', idKey).update(`foc/migrate/source/v1${url}`).digest().subarray(0, 16))
+  } finally {
+    idKey.fill(0)
+  }
+}
+
+/** The source's group key (see {@link sourceGroupKeyId}), derived by the owner wallet as `add --encrypt` derives one. */
+export async function migrateGroupKey(synapse: Synapse, source: string, logger?: Logger): Promise<OwnerGroupKey> {
+  const signer = ownerSigner(synapse)
+  if (signer == null) throw new Error(MIGRATE_OWNER_WALLET_REQUIRED)
+  return ownerGroupKey(synapse, signer, logger, undefined, await sourceGroupKeyId(signer, signer.address, source))
 }
 
 /** `add`'s check: explicit data sets must be IPFS-indexed, and in this group key or, without one, plain. */
@@ -297,6 +289,9 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
 
     const contextSelection = parseContextSelectionOptions(options)
 
+    const config = parseCLIAuth(options)
+    if (normalized.encrypt && isSessionKeyConfig(config)) throw new Error(MIGRATE_OWNER_WALLET_REQUIRED)
+
     // Read the source before any Synapse work so a bad path or missing credentials fail fast.
     let cids: string[] = []
     let objects: GcsObject[] = []
@@ -313,7 +308,6 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     }
 
     spinner.start('Initializing Synapse SDK...')
-    const config = parseCLIAuth(options)
     config.dataSetMetadata = { ...MIGRATE_DATA_SET_METADATA }
     if (withCDN) config.withCDN = true
     // Same permissions as add/import: migrate creates data sets and adds pieces.
@@ -329,7 +323,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     // Settled before any data set is chosen: encrypted objects land in data sets tagged with it.
     if (normalized.encrypt) {
       spinner.start('Deriving the encryption key...')
-      groupKey = await migrateGroupKey(synapse, config, sourceArg, logger)
+      groupKey = await migrateGroupKey(synapse, sourceArg, logger)
       spinner.stop(`${pc.green('✓')} Encryption key derived`)
     }
     if (contextSelection.dataSetIds != null) {
