@@ -67,6 +67,10 @@ interface FakeBehavior {
   pullFails?: boolean
   /** The numbered secondary pull (1-based) resolves only after the returned promise settles. */
   pullGate?: (call: number) => Promise<void> | undefined
+  /** The numbered store of a piece (1-based) resolves only after the returned promise settles; aborted by then, it rejects. */
+  storeGate?: (pieceCid: string, call: number) => Promise<void> | undefined
+  /** The numbered commit on a provider (1-based) proceeds only after the returned promise settles. */
+  commitGate?: (providerId: string, call: number) => Promise<void> | undefined
   /** Store answers a different commitment than requested (commP mismatch). */
   storeReturns?: (pieceCid: string) => string
   /** Throw from store() on the numbered call (1-based) for that piece; null means succeed. */
@@ -91,7 +95,15 @@ interface FakeBehavior {
 }
 
 function fakeDeps(b: FakeBehavior = {}) {
-  const calls = { store: [] as string[], pull: 0, commit: new Map<string, number>() }
+  const calls = {
+    store: [] as string[],
+    pull: 0,
+    commit: new Map<string, number>(),
+    /** The abort signal each piece's latest store received. */
+    storeSignals: new Map<string, AbortSignal>(),
+    maxConcurrentCommits: 0,
+  }
+  let committing = 0
   const evicted: string[] = []
   const mkCtx = (providerId: string, dataSetId = b.ctxDataSetId ?? null): UploadContextLike => {
     // Like the SDK: commits use the set the context was built with (or the one its first commit creates), never the wrapper field.
@@ -106,6 +118,12 @@ function fakeDeps(b: FakeBehavior = {}) {
         const nth = calls.store.filter((c) => c === `${providerId}:${requested}`).length
         const boom = b.storeThrows?.(requested, nth)
         if (boom != null) throw boom
+        if (options.signal != null) calls.storeSignals.set(requested, options.signal)
+        const gate = b.storeGate?.(requested, nth)
+        if (gate != null) {
+          await gate
+          if (options.signal?.aborted === true) throw new Error('store aborted')
+        }
         const answered = b.storeReturns ? b.storeReturns(requested) : requested
         return { pieceCid: answered, size: 1024 }
       },
@@ -121,21 +139,29 @@ function fakeDeps(b: FakeBehavior = {}) {
       async commit(options) {
         const n = (calls.commit.get(providerId) ?? 0) + 1
         calls.commit.set(providerId, n)
-        const f = b.failCommit
-        if (f != null && f.providerId === providerId && f.call === n) {
-          // Simulate a commit that was submitted (tx hash recorded) but then
-          // failed at confirmation: the shape of the add_unconfirmed hazard.
-          options.onSubmitted?.(`0xtx-${providerId}-${n}`)
-          throw new Error(f.message)
-        }
-        if (b.failAllCommits != null) throw new Error(b.failAllCommits)
-        const txHash = `0xtx-${providerId}-${n}`
-        sdkDataSetId ??= '7'
-        return {
-          txHash,
-          ...(b.confirmedTxHash ? { confirmedTxHash: b.confirmedTxHash(txHash) } : {}),
-          pieceIds: b.commitPieceIds ?? options.pieces.map((_, i) => BigInt(i)),
-          dataSetId: BigInt(sdkDataSetId),
+        committing++
+        calls.maxConcurrentCommits = Math.max(calls.maxConcurrentCommits, committing)
+        try {
+          const gate = b.commitGate?.(providerId, n)
+          if (gate != null) await gate
+          const f = b.failCommit
+          if (f != null && f.providerId === providerId && f.call === n) {
+            // Simulate a commit that was submitted (tx hash recorded) but then
+            // failed at confirmation: the shape of the add_unconfirmed hazard.
+            options.onSubmitted?.(`0xtx-${providerId}-${n}`)
+            throw new Error(f.message)
+          }
+          if (b.failAllCommits != null) throw new Error(b.failAllCommits)
+          const txHash = `0xtx-${providerId}-${n}`
+          sdkDataSetId ??= '7'
+          return {
+            txHash,
+            ...(b.confirmedTxHash ? { confirmedTxHash: b.confirmedTxHash(txHash) } : {}),
+            pieceIds: b.commitPieceIds ?? options.pieces.map((_, i) => BigInt(i)),
+            dataSetId: BigInt(sdkDataSetId),
+          }
+        } finally {
+          committing--
         }
       },
       getPieceUrl: (pieceCid) => `fake://${providerId}/piece/${String(pieceCid)}`,
@@ -1017,6 +1043,172 @@ describe('runDirectUpload', () => {
       await run
 
       expect(signals[0]?.aborted).toBe(true)
+    } finally {
+      vi.useRealTimers()
+      db.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('commits a parked piece at its deadline while a later store is still running', async () => {
+    vi.useFakeTimers()
+    const { dir, db } = await dbAt('du-store-deadline')
+    try {
+      seedBuilt(db, P1, join(dir, 'a.car'))
+      seedBuilt(db, P2, join(dir, 'b.car'))
+      let release: () => void = () => undefined
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const { deps } = fakeDeps({ storeGate: (cid) => (cid === P2 ? gate : undefined) })
+      const run = runDirectUpload(db, OPTS, deps)
+      await vi.advanceTimersByTimeAsync(51 * 60_000)
+
+      expect(db.uploadStatus(P1, 'p1')).toBe('committed')
+      expect(db.uploadStatus(P2, 'p1')).toBeNull()
+      release()
+      await run
+      expect(db.uploadStatus(P2, 'p1')).toBe('committed')
+    } finally {
+      vi.useRealTimers()
+      db.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('commits a re-stored piece at its deadline while a later retry store is still running', async () => {
+    vi.useFakeTimers()
+    const { dir, db } = await dbAt('du-retry-store-deadline')
+    try {
+      seedBuilt(db, P1, join(dir, 'a.car'))
+      seedBuilt(db, P2, join(dir, 'b.car'))
+      let release: () => void = () => undefined
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const { deps } = fakeDeps({
+        storeThrows: (_cid, call) => (call === 1 ? new Error('socket hang up') : null),
+        storeGate: (cid, call) => (cid === P2 && call === 2 ? gate : undefined),
+      })
+      const run = runDirectUpload(db, OPTS, deps)
+      await vi.advanceTimersByTimeAsync(51 * 60_000)
+
+      expect(db.uploadStatus(P1, 'p1')).toBe('committed')
+      expect(db.uploadStatus(P2, 'p1')).toBeNull()
+      release()
+      await run
+      expect(db.uploadStatus(P2, 'p1')).toBe('committed')
+    } finally {
+      vi.useRealTimers()
+      db.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('stops on commit failures that land while a retry store is still running', async () => {
+    vi.useFakeTimers()
+    const { dir, db } = await dbAt('du-retry-fail-abort-store')
+    try {
+      seedBuilt(db, P1, join(dir, 'a.car'))
+      seedBuilt(db, P2, join(dir, 'b.car'))
+      seedBuilt(db, P3, join(dir, 'c.car'))
+      let release: () => void = () => undefined
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const { deps, calls } = fakeDeps({
+        failAllCommits: 'insufficient funds',
+        storeThrows: (cid, call) => (cid !== P1 && call === 1 ? new Error('socket hang up') : null),
+        storeGate: (cid, call) => (cid === P3 && call === 2 ? gate : undefined),
+      })
+      const run = runDirectUpload(db, OPTS, deps)
+      run.catch(() => undefined)
+
+      // The drain fails P1's commit on each provider; re-stored P2 reaching its deadline during P3's retry store is the third.
+      await vi.advanceTimersByTimeAsync(51 * 60_000)
+      expect(calls.storeSignals.get(P3)?.aborted).toBe(true)
+      release()
+      await expect(run).rejects.toThrow(/after 3 consecutive commit failures/)
+    } finally {
+      vi.useRealTimers()
+      db.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('aborts the running store and waits for it before rejecting on commit failures', async () => {
+    vi.useFakeTimers()
+    const { dir, db } = await dbAt('du-fail-abort-store')
+    try {
+      seedBuilt(db, P1, join(dir, 'a.car'))
+      seedBuilt(db, P2, join(dir, 'b.car'))
+      seedBuilt(db, P3, join(dir, 'c.car'))
+      let releaseStore: () => void = () => undefined
+      const storeGate = new Promise<void>((resolve) => {
+        releaseStore = resolve
+      })
+      let releasePulls: () => void = () => undefined
+      const pullGate = new Promise<void>((resolve) => {
+        releasePulls = resolve
+      })
+      const { deps, calls } = fakeDeps({
+        failAllCommits: 'insufficient funds',
+        pullGate: () => pullGate,
+        storeGate: (cid) => (cid === P3 ? storeGate : undefined),
+      })
+      let settled = false
+      const run = runDirectUpload(db, { ...OPTS, assumedWindowMs: 1 }, deps).finally(() => {
+        settled = true
+      })
+      run.catch(() => undefined)
+
+      // P1 and P2 each fail a primary commit; the secondary's commit during P3's store is the third.
+      await vi.advanceTimersByTimeAsync(0)
+      expect(calls.commit.get('p1')).toBe(2)
+      releasePulls()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(calls.storeSignals.get(P3)?.aborted).toBe(true)
+      expect(settled).toBe(false)
+      releaseStore()
+      await expect(run).rejects.toThrow(/3 consecutive commit failures/)
+    } finally {
+      vi.useRealTimers()
+      db.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('parks a store that completes during a commit without starting a concurrent commit', async () => {
+    vi.useFakeTimers()
+    const { dir, db } = await dbAt('du-store-during-commit')
+    try {
+      seedBuilt(db, P1, join(dir, 'a.car'))
+      seedBuilt(db, P2, join(dir, 'b.car'))
+      let releaseStore: () => void = () => undefined
+      const storeGate = new Promise<void>((resolve) => {
+        releaseStore = resolve
+      })
+      let releaseCommit: () => void = () => undefined
+      const commitGate = new Promise<void>((resolve) => {
+        releaseCommit = resolve
+      })
+      const { deps, calls } = fakeDeps({
+        storeGate: (cid) => (cid === P2 ? storeGate : undefined),
+        commitGate: (providerId, call) => (providerId === 'p1' && call === 1 ? commitGate : undefined),
+      })
+      const run = runDirectUpload(db, OPTS, deps)
+      await vi.advanceTimersByTimeAsync(51 * 60_000)
+      expect(db.uploadStatus(P1, 'p1')).toBe('add_unconfirmed')
+
+      releaseStore()
+      await vi.advanceTimersByTimeAsync(2 * 60_000)
+      expect(db.uploadStatus(P2, 'p1')).toBe('parked')
+      expect(calls.maxConcurrentCommits).toBe(1)
+      expect(calls.commit.has('p2')).toBe(false)
+
+      releaseCommit()
+      await run
+      expect(db.uploadsByStatus('p1', 'committed')).toHaveLength(2)
     } finally {
       vi.useRealTimers()
       db.close()
