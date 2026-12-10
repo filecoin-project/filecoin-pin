@@ -8,15 +8,25 @@ import { createHash } from 'node:crypto'
 import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AddPiecesPermission, CreateDataSetPermission } from '@filoz/synapse-core/session-key'
+import type { Synapse } from '@filoz/synapse-sdk'
 import { CID } from 'multiformats/cid'
 import pc from 'picocolors'
-import pino from 'pino'
+import pino, { type Logger } from 'pino'
+import { type Hex, sha256, slice, toHex } from 'viem'
 import { CliFatal, isCliFatal } from '../common/cli-errors.js'
 import { assertUploadFunds, rerunHint } from '../common/funds-preflight.js'
+import { type OwnerGroupKey, ownerGroupKey, ownerSigner } from '../common/group-key.js'
+import { grantGroupKey, loadGroupKeyGrants } from '../common/group-key-grant.js'
 import { assertExplicitDataSets, uploadExcludedKeys, validatePaymentSetup } from '../common/upload-flow.js'
 import { getDataDirectory } from '../config.js'
 import { DEFAULT_COPIES, IPFS_INDEXED_METADATA } from '../core/synapse/constants.js'
-import { APPLICATION_SOURCE, getClientAddress, initializeSynapse, isSessionKeyMode } from '../core/synapse/index.js'
+import {
+  APPLICATION_SOURCE,
+  getClientAddress,
+  initializeSynapse,
+  isSessionKeyMode,
+  type SynapseSetupConfig,
+} from '../core/synapse/index.js'
 import { getNetworkSlug } from '../core/upload/index.js'
 import { parseCLIAuth, parseContextSelectionOptions } from '../utils/cli-auth.js'
 import {
@@ -60,6 +70,8 @@ export interface NormalizedMigrateOptions {
   withCDN: boolean
   /** Explicit staging cap; null means derive from free disk space. */
   maxStagedBytes: number | null
+  /** `--encrypt`: each object is uploaded as its `add --encrypt` envelope. */
+  encrypt: boolean
 }
 
 /**
@@ -106,6 +118,10 @@ export function normalizeMigrateOptions(options: Record<string, unknown>, gcs = 
         `raise it or lower --pack-target-size`
     )
   }
+  const encrypt = options.encrypt === true
+  if (encrypt && !gcs) {
+    throw new Error('--encrypt applies only to a gs:// source: content in a CID list is already public on IPFS')
+  }
   return {
     packTargetBytes,
     concurrency,
@@ -114,7 +130,66 @@ export function normalizeMigrateOptions(options: Record<string, unknown>, gcs = 
     gateways,
     withCDN: egressProvider === 'beam',
     maxStagedBytes,
+    encrypt,
   }
+}
+
+/** A gs:// source's group key id: `sha256(source URL)[0:16]`, with `gs://bucket/` read as `gs://bucket`. */
+export function sourceGroupKeyId(source: string): Hex {
+  return slice(sha256(toHex(source.replace(/^(gs:\/\/[^/]+)\/$/, '$1'))), 0, 16)
+}
+
+/**
+ * The source's group key (see {@link sourceGroupKeyId}), derived as `add --encrypt` derives
+ * one: by the owner wallet, else from a session key's Grant for that group key. Never plaintext.
+ */
+export async function migrateGroupKey(
+  synapse: Synapse,
+  config: SynapseSetupConfig,
+  source: string,
+  logger?: Logger
+): Promise<OwnerGroupKey> {
+  const groupKeyId = sourceGroupKeyId(source)
+  const signer = ownerSigner(synapse)
+  if (signer != null) return ownerGroupKey(synapse, signer, logger, undefined, groupKeyId)
+  if ('sessionKey' in config && config.sessionKey != null) {
+    const session = { sessionKey: config.sessionKey as Hex, walletAddress: getClientAddress(synapse) }
+    // Every Grant loaded is for GROUP_KEY_ID, so the first names them all.
+    const grants = await loadGroupKeyGrants(session, synapse.chain.id)
+    const held = grants[0]?.groupKeyId
+    if (held !== groupKeyId) {
+      for (const g of grants) g.key.fill(0)
+      throw new Error(
+        `This session key's Grant is for group key ${held}, but ${source} encrypts under group key ${groupKeyId}; run with the owner wallet (set PRIVATE_KEY): login cannot yet issue a Grant for a source's group key.`
+      )
+    }
+    if (grants.length > 1 && grants.every((g) => g.group != null)) {
+      for (const g of grants) g.key.fill(0)
+      throw new Error(
+        `This session key holds Grants for several groups of group key ${groupKeyId} (${grants.map((g) => g.group).join(', ')}); migrate needs the owner wallet (set PRIVATE_KEY), a Grant for the whole group key, or exactly one group Grant.`
+      )
+    }
+    return grantGroupKey(synapse, grants, undefined, logger)
+  }
+  throw new Error(
+    "migrate --encrypt needs the owner wallet (set PRIVATE_KEY): login cannot yet issue a Grant for a source's group key."
+  )
+}
+
+/** `add`'s check: explicit data sets must be IPFS-indexed, and in this group key or, without one, plain. */
+export async function assertMigrateDataSets(
+  synapse: Synapse,
+  dataSetIds: bigint[],
+  groupKey: OwnerGroupKey | undefined,
+  logger: Logger
+): Promise<void> {
+  await assertExplicitDataSets(
+    synapse,
+    dataSetIds,
+    { ...groupKey?.dataSetMetadata, ...IPFS_INDEXED_METADATA },
+    uploadExcludedKeys({ encrypted: groupKey != null, ipfsIndexing: true }),
+    logger
+  )
 }
 
 type GcsScope = { bucket: string; prefix: string }
@@ -156,9 +231,9 @@ export function resolveMigratePaths(
 }
 
 /** Register a bucket listing. An empty one still reconciles, and fails only when nothing is left to resume. */
-export function registerListing(db: MigrationDB, sourceArg: string, objects: GcsObject[]): void {
+export function registerListing(db: MigrationDB, sourceArg: string, objects: GcsObject[], groupKeyId?: string): void {
   db.dropUnlistedSources(new Set(objects.map((o) => o.url)))
-  db.addSources(objects)
+  db.addSources(objects, groupKeyId)
   if (db.sources().length === 0) throw new Error(`no objects found under ${sourceArg}`)
 }
 
@@ -213,6 +288,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
   const spinner = createSpinner()
 
   const logger = pino({ level: process.env.LOG_LEVEL || 'silent' })
+  let groupKey: OwnerGroupKey | undefined
 
   try {
     const gcs = parseGcsUrl(sourceArg)
@@ -250,14 +326,16 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
       printEgressNotice('beam')
     }
 
-    // A migrate upload is plain and IPFS-indexed: --data-set-id must not point it at an encrypted
-    // or private data set (checked as add and import check theirs).
-    if (contextSelection.dataSetIds != null) {
-      spinner.start('Checking the chosen data sets...')
-      const excludedKeys = uploadExcludedKeys({ encrypted: false, ipfsIndexing: true })
-      await assertExplicitDataSets(synapse, contextSelection.dataSetIds, {}, excludedKeys, logger)
-      spinner.stop(`${pc.green('✓')} Data sets can take this migration`)
+    // Settled before any data set is chosen: encrypted objects land in data sets tagged with it.
+    if (normalized.encrypt) {
+      spinner.start('Deriving the encryption key...')
+      groupKey = await migrateGroupKey(synapse, config, sourceArg, logger)
+      spinner.stop(`${pc.green('✓')} Encryption key derived`)
     }
+    if (contextSelection.dataSetIds != null) {
+      await assertMigrateDataSets(synapse, contextSelection.dataSetIds, groupKey, logger)
+    }
+    const dataSetMetadata = { ...MIGRATE_DATA_SET_METADATA, ...groupKey?.dataSetMetadata }
 
     // The total upload size is unknown until CIDs download, so the check
     // here is "can the account pay for one packed piece"; per-batch capacity
@@ -274,7 +352,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
           copies,
           ...(contextSelection.providerIds && { providerIds: contextSelection.providerIds }),
           ...(contextSelection.dataSetIds && { dataSetIds: contextSelection.dataSetIds }),
-          ...(contextSelection.dataSetIds == null && { metadata: { ...MIGRATE_DATA_SET_METADATA } }),
+          ...(contextSelection.dataSetIds == null && { metadata: dataSetMetadata }),
           withCDN,
         },
         rerunHint(),
@@ -300,7 +378,9 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     const db = new MigrationDB(dbPath, dbScope)
     try {
       db.addCids(cids)
-      if (gcs != null) registerListing(db, sourceArg, objects)
+      // Before anything changes: a refused mode switch must leave the rows as they were.
+      db.assertSourceMode(groupKey?.target.ref.groupKeyId)
+      if (gcs != null) registerListing(db, sourceArg, objects, groupKey?.target.ref.groupKeyId)
       cliLog.line(`Registered ${cids.length + objects.length} item(s) from ${sourceArg} (state: ${db.path})`)
       cliLog.flush()
 
@@ -317,9 +397,9 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
         providerIds: contextSelection.providerIds,
         dataSetIds: contextSelection.dataSetIds,
         assumedWindowMs,
-        dataSetMetadata: contextSelection.dataSetIds == null ? { ...MIGRATE_DATA_SET_METADATA } : undefined,
+        dataSetMetadata: contextSelection.dataSetIds == null ? dataSetMetadata : undefined,
         withCDN,
-        source: gcsFetch == null ? undefined : gcsSource(db, gcsFetch),
+        source: gcsFetch == null ? undefined : gcsSource(db, gcsFetch, groupKey?.target),
       })
 
       printSummary(summary)
@@ -344,6 +424,8 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     logger.error({ event: 'migrate.failed', error }, 'Migrate failed')
     cancel('Migrate failed')
     throw new CliFatal(msg, { cause: error instanceof Error ? error : undefined })
+  } finally {
+    groupKey?.target.key.fill(0)
   }
 }
 

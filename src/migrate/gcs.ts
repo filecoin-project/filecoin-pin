@@ -4,11 +4,19 @@
  * member CAR for the packing pipeline. Read-only access is enough.
  */
 
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { unlink } from 'node:fs/promises'
+import { open, rm, unlink } from 'node:fs/promises'
 import { get as httpGet } from 'node:http'
 import { get as httpsGet } from 'node:https'
+import { join, posix } from 'node:path'
 import { Readable } from 'node:stream'
+import type { WriteTarget } from '@filoz/keysmith'
+import * as fee from 'filecoin-encryption-envelope'
+import { ENCRYPTED_FILE_NAME, wrapOverhead } from '../common/encryption.js'
+import { newPieceKey, type PieceKey } from '../common/group-key.js'
+import { CAR_CONTENT_TYPE } from '../common/unixfs-car-layout.js'
+import { EncryptInputError, emitStreamPayload, planStreamPayload } from '../common/unixfs-car-payload.js'
 import { createCarFromStream } from '../core/unixfs/car-builder.js'
 import type { MigrationDB } from './db.js'
 import { categoryForFetchError, categoryForStatus, rootCause, StagingError } from './gateway.js'
@@ -92,18 +100,13 @@ export const carBytesBound = (size: number): number => size + 128 * (Math.ceil(s
 
 const noopSink = { write: async () => undefined, end: async () => undefined }
 
-/**
- * Download one object and import it into a member CAR under `memberDir`.
- * Bytes count against the staging budget as they stream in; the CAR is then
- * hashed (piece commitment, sha256) in a second local pass.
- */
-export async function stageGcsObject(
+/** The object's bytes at the listed generation, with fetch and read failures categorized like gateway ones. */
+async function readObject(
   url: string,
-  memberDir: string,
-  opts: VerifyCarOptions,
   fetchFn: GcsFetch,
-  generation: string
-): Promise<StagedMember> {
+  generation: string,
+  onChunk?: (bytes: number) => void
+): Promise<ReadableStream<Uint8Array>> {
   const parsed = parseGcsUrl(url)
   if (parsed == null) throw new Error(`not a gs:// object URL: ${url}`)
   const { bucket, prefix: name } = parsed
@@ -118,29 +121,117 @@ export async function stageGcsObject(
     void res.body?.cancel().catch(() => undefined)
     throw new StagingError(`${url}: HTTP ${res.status}`, categoryForStatus(res.status))
   }
-
-  let counted = 0
-  const count = (delta: number): void => {
-    counted += delta
-    opts.onBytes?.(delta)
-  }
   const reader = res.body.getReader()
   // Wrap network errors here, where they are told apart from local disk errors in the import.
-  const body = new ReadableStream<Uint8Array>({
+  return new ReadableStream<Uint8Array>({
     async pull(controller) {
       const next = await reader.read().catch((err: unknown) => {
         throw new StagingError(`${url}: ${rootCause(err)}`, categoryForFetchError(err), { cause: err })
       })
       if (next.done) return controller.close()
-      count(next.value.length)
+      onChunk?.(next.value.length)
       controller.enqueue(next.value)
     },
     cancel: (reason) => reader.cancel(reason),
   })
+}
+
+/**
+ * The envelope `add --encrypt` makes of a file, from one read of the object: the plan pass
+ * copies it to `spool` under a memory-only key, so only ciphertext touches disk.
+ */
+async function encryptedObject(
+  url: string,
+  fetchFn: GcsFetch,
+  generation: string,
+  key: PieceKey,
+  spool: string,
+  spoolKey: Buffer,
+  count: (delta: number) => void
+): Promise<ReadableStream<Uint8Array>> {
+  // Unauthenticated, but emit re-hashes every leaf it reads against its CID, so the emitted bytes match the plan.
+  const iv = randomBytes(16)
+  const cipher = createCipheriv('aes-256-ctr', spoolKey, iv)
+  const file = await open(spool, 'wx', 0o600)
+  const plan = await planStreamPayload(
+    posix.basename(parseGcsUrl(url)?.prefix ?? ''),
+    (async function* () {
+      for await (const chunk of await readObject(url, fetchFn, generation)) {
+        const sealed = cipher.update(chunk)
+        count(sealed.length)
+        await file.write(sealed)
+        yield chunk
+      }
+    })()
+  ).finally(() => file.close())
+  async function* spooled(): AsyncGenerator<Uint8Array> {
+    const decipher = createDecipheriv('aes-256-ctr', spoolKey, iv)
+    spoolKey.fill(0)
+    for await (const chunk of createReadStream(spool)) yield decipher.update(chunk)
+  }
+  async function* emitted(): AsyncGenerator<Uint8Array> {
+    try {
+      yield* emitStreamPayload(plan, spooled())
+    } catch (err) {
+      if (!(err instanceof EncryptInputError)) throw err
+      throw new Error(`${url}: its temporary copy changed on disk; re-run`, { cause: err })
+    }
+  }
+  const payload = Readable.toWeb(Readable.from(emitted()))
+  return (payload as ReadableStream<Uint8Array>).pipeThrough(
+    fee.encrypt({
+      cek: key.cek,
+      contentLength: plan.contentLength,
+      contentType: CAR_CONTENT_TYPE,
+      appMetadata: key.appMetadata,
+    })
+  )
+}
+
+/**
+ * Download one object and import it into a member CAR under `memberDir`; with
+ * `encryptTarget`, the object's `add --encrypt` envelope instead.
+ * Bytes count against the staging budget as they stream in; the CAR is then
+ * hashed (piece commitment, sha256) in a second local pass.
+ */
+export async function stageGcsObject(
+  url: string,
+  memberDir: string,
+  opts: VerifyCarOptions,
+  fetchFn: GcsFetch,
+  generation: string,
+  encryptTarget?: WriteTarget
+): Promise<StagedMember> {
+  const key = encryptTarget == null ? undefined : newPieceKey(encryptTarget)
+  let counted = 0
+  const count = (delta: number): void => {
+    counted += delta
+    opts.onBytes?.(delta)
+  }
+  let spooled = 0
+  const countSpool = (delta: number): void => {
+    spooled += delta
+    ;(opts.onTempBytes ?? opts.onBytes)?.(delta)
+  }
+  const counter = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      count(chunk.length)
+      controller.enqueue(chunk)
+    },
+  })
   let carPath: string | undefined
+  const spool = join(memberDir, `${randomUUID()}.spool`)
+  const spoolKey = randomBytes(32)
   try {
-    const car = await createCarFromStream(body, name, { tempDir: memberDir })
+    const input =
+      key == null
+        ? await readObject(url, fetchFn, generation, count)
+        : (await encryptedObject(url, fetchFn, generation, key, spool, spoolKey, countSpool)).pipeThrough(counter)
+    const name = key == null ? (parseGcsUrl(url)?.prefix ?? '') : ENCRYPTED_FILE_NAME
+    const car = await createCarFromStream(input, name, { tempDir: memberDir })
     carPath = car.carPath
+    await rm(spool, { force: true })
+    countSpool(-spooled)
     const verified = await verifyCarStream(
       Readable.toWeb(createReadStream(carPath)) as ReadableStream<Uint8Array>,
       car.rootCid,
@@ -158,21 +249,31 @@ export async function stageGcsObject(
     }
   } catch (err) {
     if (carPath != null) await unlink(carPath).catch(() => undefined)
+    await rm(spool, { force: true }).catch(() => undefined)
     if (counted !== 0) opts.onBytes?.(-counted)
+    if (spooled !== 0) (opts.onTempBytes ?? opts.onBytes)?.(-spooled)
     throw err
+  } finally {
+    key?.cek.fill(0)
+    spoolKey.fill(0)
   }
 }
 
 /** Member source over objects registered with `db.addSources`. */
-export function gcsSource(db: MigrationDB, fetchFn: GcsFetch): MemberSource {
+export function gcsSource(db: MigrationDB, fetchFn: GcsFetch, encryptTarget?: WriteTarget): MemberSource {
   return {
     pending: () => {
       // After the startup sweep, which can return an old version's piece to pending.
       db.dropOrphanedSourcePieces()
       return db.pendingSources()
     },
-    size: (url) => carBytesBound(db.sourceSize(url)),
-    stage: (url, memberDir, opts) => stageGcsObject(url, memberDir, opts, fetchFn, db.sourceGeneration(url)),
+    size: (url) => {
+      const car = carBytesBound(db.sourceSize(url))
+      return encryptTarget == null ? car : car + wrapOverhead(car)
+    },
+    ...(encryptTarget != null && { tempSize: (url: string) => db.sourceSize(url) }),
+    stage: (url, memberDir, opts) =>
+      stageGcsObject(url, memberDir, opts, fetchFn, db.sourceGeneration(url), encryptTarget),
     recordSuccess: (url, member) => db.recordSourceSuccess(url, member),
     recordFailure: (url, error, category) => db.recordSourceFailure(url, error, category),
   }
