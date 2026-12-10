@@ -647,6 +647,27 @@ describe('runDirectUpload', () => {
     }
   })
 
+  it('stops the retry pass on commit failures instead of storing on', async () => {
+    const { dir, db } = await dbAt('du-retry-commit-fails')
+    try {
+      seedBuilt(db, P1, join(dir, 'a.car'))
+      seedBuilt(db, P2, join(dir, 'b.car'))
+      seedBuilt(db, P3, join(dir, 'c.car'))
+      const { deps, calls } = fakeDeps({
+        storeThrows: (_pieceCid, call) => (call === 1 ? new Error('socket hang up') : null),
+        failAllCommits: 'insufficient funds',
+      })
+
+      await expect(runDirectUpload(db, { ...OPTS, copies: 1, assumedWindowMs: 1 }, deps)).rejects.toThrow(
+        /3 consecutive commit failures/
+      )
+      expect([...calls.commit.values()].reduce((a, b) => a + b)).toBe(3)
+    } finally {
+      db.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('a store that keeps failing is reported as unstored, not thrown', async () => {
     const { dir, db } = await dbAt('du-store-dead')
     try {
