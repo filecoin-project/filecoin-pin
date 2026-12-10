@@ -105,7 +105,7 @@ export interface UploadRow {
 
 /** What a verified member download records on its piece row. */
 export interface StagedMemberInfo {
-  pieceCid: string
+  pieceCid: string | null
   rawSize: number
   gateway: string
   url: string

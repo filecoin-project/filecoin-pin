@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -280,6 +280,13 @@ describe('stageGcsObject', () => {
     expect(member.url).toBe('gs://bk/scans/scan.tiff')
     expect(member.rawSize).toBe((await readFile(member.memberCarPath)).length)
     expect(counted).toBe(member.rawSize)
+  })
+
+  it('hashes the built CAR once for resume and skips the member commitment nothing reads', async () => {
+    const member = await stageGcsObject('gs://bk/a', dir, {}, fakeBucket({ a: randomBytes(3 * 2 ** 20) }), 'g1')
+    const onDisk = await readFile(member.memberCarPath)
+    expect(member.memberSha256).toBe(createHash('sha256').update(onDisk).digest('hex'))
+    expect(member.pieceCid).toBeNull()
   })
 
   /** A bucket whose one object streams `chunks`, then errors when `fail` is set. */

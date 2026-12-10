@@ -7,7 +7,7 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createReadStream, type ReadStream } from 'node:fs'
-import { open, rm, unlink } from 'node:fs/promises'
+import { open, rm, stat, unlink } from 'node:fs/promises'
 import { get as httpGet } from 'node:http'
 import { get as httpsGet } from 'node:https'
 import { join, posix } from 'node:path'
@@ -21,8 +21,8 @@ import { EncryptInputError, emitStreamPayload, planStreamPayload } from '../comm
 import { createCarFromStream } from '../core/unixfs/car-builder.js'
 import type { MigrationDB } from './db.js'
 import { categoryForFetchError, categoryForStatus, rootCause, StagingError } from './gateway.js'
-import type { MemberSource } from './run-migrate.js'
-import { type StagedMember, type VerifyCarOptions, verifyCarStream } from './verify-car.js'
+import { type MemberSource, sha256File } from './run-migrate.js'
+import type { StagedMember, VerifyCarOptions } from './verify-car.js'
 
 const API = 'https://storage.googleapis.com/storage/v1'
 
@@ -124,8 +124,6 @@ export async function listGcsObjects(
 
 /** Upper bound on an object's member CAR: header, plus a CID and length per 1 MiB leaf and a root link for each. */
 export const carBytesBound = (size: number): number => size + 128 * (Math.ceil(size / 2 ** 20) + 1)
-
-const noopSink = { write: async () => undefined, end: async () => undefined }
 
 /** Registers cleanup that runs, awaited, before the stager removes its files. */
 type Defer = (cleanup: () => Promise<unknown>) => void
@@ -235,7 +233,7 @@ async function encryptedObject(
  * Download one object and import it into a member CAR under `memberDir`; with
  * `encryptTarget`, the object's `add --encrypt` envelope instead.
  * Bytes count against the staging budget as they stream in; the CAR is then
- * hashed (piece commitment, sha256) in a second local pass.
+ * hashed (sha256, for resume) in one local pass.
  */
 export async function stageGcsObject(
   url: string,
@@ -285,20 +283,17 @@ export async function stageGcsObject(
     await cleanup()
     await rm(spool, { force: true })
     countSpool(-spooled)
-    const verified = await verifyCarStream(
-      Readable.toWeb(createReadStream(carPath)) as ReadableStream<Uint8Array>,
-      car.rootCid,
-      noopSink
-    )
-    count(verified.rawSize - counted)
+    // Built locally, so no block re-verification; packing computes the piece commitment.
+    const [memberSha256, { size }] = await Promise.all([sha256File(carPath), stat(carPath)])
+    count(size - counted)
     return {
       cid: car.rootCid.toString(),
-      pieceCid: verified.pieceCid,
-      rawSize: verified.rawSize,
+      pieceCid: null,
+      rawSize: size,
       gateway: 'gcs',
       url,
       memberCarPath: carPath,
-      memberSha256: verified.sha256,
+      memberSha256,
     }
   } catch (err) {
     if (carPath != null) await unlink(carPath).catch(() => undefined)
