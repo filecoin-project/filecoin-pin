@@ -20,7 +20,13 @@ import { type OwnerGroupKey, ownerGroupKey, ownerSigner } from '../common/group-
 import { assertExplicitDataSets, uploadExcludedKeys, validatePaymentSetup } from '../common/upload-flow.js'
 import { getDataDirectory } from '../config.js'
 import { DEFAULT_COPIES, IPFS_INDEXED_METADATA } from '../core/synapse/constants.js'
-import { APPLICATION_SOURCE, getClientAddress, initializeSynapse, isSessionKeyMode } from '../core/synapse/index.js'
+import {
+  APPLICATION_SOURCE,
+  getClientAddress,
+  initializeSynapse,
+  isSessionKeyConfig,
+  isSessionKeyMode,
+} from '../core/synapse/index.js'
 import { getNetworkSlug } from '../core/upload/index.js'
 import { parseCLIAuth, parseContextSelectionOptions } from '../utils/cli-auth.js'
 import {
@@ -128,7 +134,7 @@ export function normalizeMigrateOptions(options: Record<string, unknown>, gcs = 
   }
 }
 
-/** Keysmith id of the key that keys source ids; never written to a data set or Granted. */
+/** Keysmith id of the key that keys source ids. Must stay off chain and out of Grants, or source ids could be linked back to bucket names. */
 const sourceIdKeyId = (owner: Address): Hex =>
   slice(keccak256(concat([toHex('filecoin/migrate-source-id'), owner])), 0, 16)
 
@@ -136,9 +142,9 @@ export const MIGRATE_OWNER_WALLET_REQUIRED =
   "migrate --encrypt needs the owner wallet (set PRIVATE_KEY): only it can derive a source's group key id."
 
 /**
- * A gs:// source's group key id: `hmac-sha256(idKey, "foc/migrate/source/v1" ‖ URL)[0:16]`, with
- * `gs://bucket/` read as `gs://bucket`. `idKey` is the owner's keysmith key under a fixed id, so the
- * id is the same on every run but a guessed bucket name can't be checked against `foc/gkid`.
+ * A gs:// source's group key id: `hmac-sha256(idKey, "foc/migrate/source/v1" ‖ source)[0:16]`, with the
+ * source named as the database scope names it (`gs://bucket/prefix`). `idKey` is the owner's keysmith
+ * key under a fixed id: the HMAC's secret key keeps `foc/gkid` unlinkable to a bucket name.
  */
 export async function sourceGroupKeyId(signer: TypedDataSigner, owner: Address, source: string): Promise<Hex> {
   const { groupKey: idKey } = await deriveGroupKey(
@@ -147,7 +153,8 @@ export async function sourceGroupKeyId(signer: TypedDataSigner, owner: Address, 
     { verifySigner: false }
   )
   try {
-    const url = source.replace(/^(gs:\/\/[^/]+)\/$/, '$1')
+    const gcs = parseGcsUrl(source)
+    const url = gcs == null ? source : gcsSourceKey(gcs)
     return toHex(createHmac('sha256', idKey).update(`foc/migrate/source/v1${url}`).digest().subarray(0, 16))
   } finally {
     idKey.fill(0)
@@ -282,6 +289,9 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
 
     const contextSelection = parseContextSelectionOptions(options)
 
+    const config = parseCLIAuth(options)
+    if (normalized.encrypt && isSessionKeyConfig(config)) throw new Error(MIGRATE_OWNER_WALLET_REQUIRED)
+
     // Read the source before any Synapse work so a bad path or missing credentials fail fast.
     let cids: string[] = []
     let objects: GcsObject[] = []
@@ -298,7 +308,6 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     }
 
     spinner.start('Initializing Synapse SDK...')
-    const config = parseCLIAuth(options)
     config.dataSetMetadata = { ...MIGRATE_DATA_SET_METADATA }
     if (withCDN) config.withCDN = true
     // Same permissions as add/import: migrate creates data sets and adds pieces.

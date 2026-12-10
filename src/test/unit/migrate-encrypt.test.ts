@@ -1,7 +1,8 @@
+import { createHmac } from 'node:crypto'
 import { deriveGroupKey } from '@filoz/keysmith'
 import type { Synapse } from '@filoz/synapse-sdk'
 import pino from 'pino'
-import { type Hex, sha256, slice, toHex } from 'viem'
+import { concat, type Hex, keccak256, sha256, slice, toHex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { ownerGroupKey } from '../../common/group-key.js'
@@ -17,6 +18,7 @@ import { groupKeyCommitment, OTHER_SESSION_KEY, OWNER } from '../fixtures/group-
 const { mockListDataSets } = vi.hoisted(() => ({ mockListDataSets: vi.fn() }))
 vi.mock('../../core/data-set/list-data-sets.js', () => ({ listDataSets: mockListDataSets }))
 
+const FIXED_VECTOR = '0xb32b3a772232d14d5d5505c7b2ef23fd'
 const OLDER = '0x00112233445566778899aabbccddeeff'
 /** listDataSets over these data sets, applying the caller's filter as the real one does. */
 const onChain = (dataSets: Array<Partial<DataSetSummary>>): void => {
@@ -45,6 +47,23 @@ describe('sourceGroupKeyId', () => {
     const id = await sourceGroupKeyId(OWNER, OWNER.address, 'gs://bk/scans')
     expect(await sourceGroupKeyId(OTHER_OWNER, OTHER_OWNER.address, 'gs://bk/scans')).not.toBe(id)
     expect(await sourceGroupKeyId(OWNER, OWNER.address, 'gs://bk/invoices')).not.toBe(id)
+  })
+
+  // The derivation written out by hand, so a dropped prefix or a public HMAC key fails here.
+  const byHand = async (url: string): Promise<Hex> => {
+    const idKeyId = slice(keccak256(concat([toHex('filecoin/migrate-source-id'), OWNER.address])), 0, 16)
+    const { groupKey: idKey } = await deriveGroupKey(OWNER, { owner: OWNER.address, groupKeyId: idKeyId })
+    return toHex(createHmac('sha256', idKey).update(`foc/migrate/source/v1${url}`).digest().subarray(0, 16))
+  }
+
+  it('is hmac-sha256 of the versioned URL under the owner-derived id key', async () => {
+    const id = await sourceGroupKeyId(OWNER, OWNER.address, 'gs://bk/scans')
+    expect(id).toBe(await byHand('gs://bk/scans'))
+    expect(id).toBe(FIXED_VECTOR)
+  })
+
+  it('names the source as the database scope does, so a bucket root is gs://bucket/', async () => {
+    expect(await sourceGroupKeyId(OWNER, OWNER.address, 'gs://bk')).toBe(await byHand('gs://bk/'))
   })
 
   it('reads gs://bucket/ as gs://bucket', async () => {
