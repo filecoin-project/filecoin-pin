@@ -32,14 +32,17 @@ import {
   gatedDownload,
   ipniProviderUrls,
   NoProviderError,
+  ownProviderUrls,
   RESPONSE_TIMEOUT_MS,
   reasonOf,
 } from '../common/ipfs-car-fetch.js'
 import { type CreatedShare, createShare, type ShareMode, type ShareSender } from '../common/share-link.js'
 import type { SynapseSetupConfig } from '../core/synapse/index.js'
-import { addressOf, ownProviders, privateAccessOf, readOnlySynapse } from '../get/get.js'
+import { addressOf, privateAccessOf, readOnlySynapse } from '../get/get.js'
 import { type CLIAuthOptions, getCLILogger, parseCLIAuth } from '../utils/cli-auth.js'
 import { cancel, createSpinner, intro, outro } from '../utils/cli-helpers.js'
+
+type ReadOnlySynapse = () => ReturnType<typeof readOnlySynapse>
 
 const SHARE_NEEDS_CREDENTIALS = `Sharing needs the owner wallet (set PRIVATE_KEY) or a session key with a group key Grant (run \`${GRANT_LOGIN_COMMAND}\`).`
 
@@ -62,15 +65,16 @@ async function findPrivateUpload(
   auth: SynapseSetupConfig,
   address: Address,
   chainId: number,
-  logger: Logger
+  logger: Logger,
+  synapse: ReadOnlySynapse
 ): Promise<{ labels: PieceMetadata; providers: string[]; target: string } | undefined> {
-  const authorizations = privateAccessOf(auth, address, logger, chainId)
+  const authorizations = privateAccessOf(auth, address, logger, { chainId, synapse })
   if (authorizations == null) throw new Error(SHARE_NEEDS_CREDENTIALS)
   // What the link will ask for, and what is read here: the piece if named, else the root.
   const target = piece ?? cid.toString()
   let providers: string[]
   try {
-    providers = [...new Set(await ownProviders(auth, address, logger, true))]
+    providers = [...new Set(await ownProviderUrls(await synapse(), logger, true))]
   } catch (error) {
     // Unsearched private uploads: the upload is taken as public, unless --piece says it is private.
     if (piece != null) throw new Error(`Could not list your private data sets: ${reasonOf(error)}`)
@@ -159,22 +163,19 @@ export async function readRange(
 }
 
 /** The envelope header's labels, read from providers found through IPNI and the sharer's IPFS-indexed data sets. */
-async function findEnvelopeLabels(
-  cid: CID,
-  auth: SynapseSetupConfig,
-  address: Address,
-  logger: Logger
-): Promise<PieceMetadata> {
+async function findEnvelopeLabels(cid: CID, logger: Logger, synapse: ReadOnlySynapse): Promise<PieceMetadata> {
   // A failed lookup only narrows the list; readEnvelopeLabels says if nothing is left.
   const [ipni, own] = await Promise.all([
     ipniProviderUrls(cid, { signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS) }).catch((error: unknown) => {
       logger.warn({ error }, 'IPNI lookup failed')
       return []
     }),
-    ownProviders(auth, address, logger).catch((error: unknown) => {
-      logger.warn({ error }, 'Data set provider lookup failed')
-      return []
-    }),
+    synapse()
+      .then((client) => ownProviderUrls(client, logger))
+      .catch((error: unknown) => {
+        logger.warn({ error }, 'Data set provider lookup failed')
+        return []
+      }),
   ])
   return readEnvelopeLabels(cid, [...new Set([...ipni, ...own])])
 }
@@ -243,16 +244,22 @@ export async function runGetShareLink(cidArg: string, options: GetShareLinkOptio
     const logger = getCLILogger()
 
     spinner.start('Reading the envelope header...')
+    // One read-only client for the whole run, made when first needed.
+    let client: ReturnType<typeof readOnlySynapse> | undefined
+    const synapse: ReadOnlySynapse = () => {
+      client ??= readOnlySynapse(auth, address, logger)
+      return client
+    }
     // `--rpc-url` leaves the network to be probed.
     const chainId =
       auth.chain?.id ??
       (
-        await readOnlySynapse(auth, address, logger).catch((error: unknown) => {
+        await synapse().catch((error: unknown) => {
           throw new Error(`Could not reach the network: ${reasonOf(error)}`)
         })
       ).chain.id
-    const found = (await findPrivateUpload(cid, piece, auth, address, chainId, logger)) ?? {
-      labels: await findEnvelopeLabels(cid, auth, address, logger),
+    const found = (await findPrivateUpload(cid, piece, auth, address, chainId, logger, synapse)) ?? {
+      labels: await findEnvelopeLabels(cid, logger, synapse),
       providers: undefined,
       target: undefined,
     }

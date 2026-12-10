@@ -18,8 +18,8 @@ importers:
         specifier: ^1.0.1
         version: 1.5.1
       '@filoz/keysmith':
-        specifier: ^0.2.0
-        version: 0.2.1(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))
+        specifier: ^0.3.0
+        version: 0.3.0(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))
       '@filoz/synapse-core':
         specifier: ^0.12.0
         version: 0.12.0(typescript@6.0.3)(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))
@@ -664,8 +664,8 @@ packages:
   '@fastify/proxy-addr@5.1.2':
     resolution: {integrity: sha512-uqB4QsgVoro0XDC+DIftIMGXHdBPn+lK6Ek3xXAIxPMCJfqxnbtyEoMCm2KPUVOuIosd7Cyw9HawEqMFM/UA+g==}
 
-  '@filoz/keysmith@0.2.1':
-    resolution: {integrity: sha512-7iYPlJ1vrL71L2yC5SqBp0K6XcOloEgUfVe9cvRUQmQJwbIOvlsBc9yRGSO4s4y32wcpshmpAL3bOIOhTHV43A==}
+  '@filoz/keysmith@0.3.0':
+    resolution: {integrity: sha512-3mHC0gdi+EcITziu/fyIakU8IF8QhaCPpUFo9eg19moNitnA5v6gxD8VatO2y4A8yAkFCJ8kcISo9qfTvooNSw==}
     peerDependencies:
       viem: 2.x
 
@@ -2923,7 +2923,7 @@ snapshots:
       '@fastify/forwarded': 3.1.1
       ipaddr.js: 2.5.0
 
-  '@filoz/keysmith@0.2.1(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))':
+  '@filoz/keysmith@0.3.0(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))':
     dependencies:
       '@noble/curves': 2.4.0
       '@noble/hashes': 2.4.0

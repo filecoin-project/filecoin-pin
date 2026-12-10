@@ -15,7 +15,7 @@ import { MigrationDB } from '../../migrate/db.js'
 import type { DirectUploadDeps, UploadContextLike } from '../../migrate/direct-upload.js'
 import { type GcsFetch, gcsSource, listGcsObjects } from '../../migrate/gcs.js'
 import { migrateIncomplete, resolveMigratePaths } from '../../migrate/migrate.js'
-import type { BinBuilder } from '../../migrate/pack-cars.js'
+import { type BinBuilder, MAX_UPLOAD_BYTES } from '../../migrate/pack-cars.js'
 import { type MemberSource, type MigrateRunOptions, runMigrate, stagingBudget } from '../../migrate/run-migrate.js'
 import { stageMember } from '../../migrate/verify-car.js'
 import { GROUP_KEY, OWNER } from '../fixtures/group-key-grants.js'
@@ -519,6 +519,31 @@ describe('runMigrate pipeline', () => {
 
       expect(summary.failures).toEqual([])
       expect(summary.pieces).toMatchObject({ total: 2, succeeded: 2 })
+    } finally {
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  it('marks an object over the upload cap oversized without downloading it', async () => {
+    let fetched = false
+    const bucketFetch: GcsFetch = async () => {
+      fetched = true
+      return new Response(new Uint8Array(10))
+    }
+    const h = await harness({ cids: [], budgetBytes: 100_000, packTargetBytes: 1000 })
+    try {
+      h.db.addSources([{ url: 'gs://bk/huge.bin', size: MAX_UPLOAD_BYTES + 1, generation: '1', crc32c: 'h' }])
+      const summary = await runMigrate(
+        h.db,
+        { ...h.options, gateways: [], source: gcsSource(h.db, bucketFetch) },
+        h.deps
+      )
+
+      expect(fetched).toBe(false)
+      expect(summary.failures).toEqual([
+        { cid: 'gs://bk/huge.bin', error: expect.stringContaining('upload cap'), category: 'oversized' },
+      ])
     } finally {
       h.db.close()
       await rm(h.dir, { recursive: true, force: true })

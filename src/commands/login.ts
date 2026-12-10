@@ -37,7 +37,7 @@ export const loginCommand = new Command('login')
   )
   .option(
     '--group <path>',
-    'Ask for a Grant to this group (a/b/c) instead of the whole group key; the Grant also covers every group beneath it. Implies encrypt. Each --group login adds a Grant and keeps the ones saved before'
+    'Ask for a Grant to this group (a/b/c: up to 8 names of 1-32 lowercase a-z, 0-9, ".", "_" or "-") instead of the whole group key; the Grant also covers every group beneath it. Implies encrypt. Each --group login adds a Grant and keeps the ones saved before'
   )
   .option(
     '--delegation-depth <n>',
