@@ -1,6 +1,6 @@
 {
   "name": "filecoin-pin",
-  "version": "2.4.0",
+  "version": "3.0.0",
   "description": "Bridge IPFS content to Filecoin Onchain Cloud using familiar tools",
   "type": "module",
   "packageManager": "pnpm@10.32.1",
@@ -128,7 +128,7 @@
     "@chainsafe/libp2p-noise": "^17.0.0",
     "@chainsafe/libp2p-yamux": "^8.0.1",
     "@clack/prompts": "^1.0.1",
-    "@filoz/keysmith": "^0.1.0",
+    "@filoz/keysmith": "^0.3.0",
     "@filoz/synapse-core": "^0.12.0",
     "@filoz/synapse-sdk": "^3.1.0",
     "@helia/block-brokers": "^5.2.4",

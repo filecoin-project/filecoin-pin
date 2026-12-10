@@ -114,7 +114,7 @@ export function isUnsafeName(name: string, platform: NodeJS.Platform = process.p
  * Throws when a referenced dag-pb node is missing (the CAR is not metadata-first or is
  * truncated), when a node is not UnixFS, or when a name is unsafe to write to disk.
  */
-export function layout(root: CID, nodes: Map<string, MetadataNode>): CarLayout {
+export function layout(root: CID, nodes: Map<string, MetadataNode>, platform = process.platform): CarLayout {
   const decoded = new Map<string, DecodedNode>()
   const node = (cid: CID): DecodedNode => {
     const key = cid.toString()
@@ -232,7 +232,7 @@ export function layout(root: CID, nodes: Map<string, MetadataNode>): CarLayout {
       if (name === '') {
         shard(link.Hash, path)
       } else {
-        if (isUnsafeName(name)) {
+        if (isUnsafeName(name, platform)) {
           throw new Error(`unsafe entry name ${JSON.stringify(name)} in ${path === '' ? '<root>' : path}`)
         }
         entry(link.Hash, Number(link.Tsize ?? 0), path === '' ? name : `${path}/${name}`)
@@ -262,7 +262,7 @@ export function layout(root: CID, nodes: Map<string, MetadataNode>): CarLayout {
     }
     for (const link of links) {
       const name = link.Name ?? ''
-      if (isUnsafeName(name)) {
+      if (isUnsafeName(name, platform)) {
         throw new Error(`unsafe entry name ${JSON.stringify(name)} in ${path === '' ? '<root>' : path}`)
       }
       entry(link.Hash, Number(link.Tsize ?? 0), path === '' ? name : `${path}/${name}`)
