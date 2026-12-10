@@ -106,8 +106,8 @@ class PipelineStuckError extends Error {
  * The staged-byte counter and its wait queue. Downloads gate on
  * `waitToStart`; eviction and member deletion call `free`, which wakes
  * waiters. The assembly reservation is implicit in the thresholds: new
- * downloads need `2x packTarget` of headroom and running downloads abort at
- * `total - packTarget`, so one pack assembly always fits under `total`.
+ * downloads need `2x packTarget` of headroom and a running download that has written past its own
+ * reservation aborts at `total - packTarget`, so one pack assembly always fits under `total`.
  */
 class StagingBudget {
   used = 0
@@ -523,8 +523,8 @@ export async function runMigrate(
               peak = Math.max(peak, written + temp + reserve)
               budget.reserved += reserve - reservedHere
               reservedHere = reserve
-              // A refund never throws: it would replace the stager's real error.
-              if (delta > 0 && budget.used + budget.reserved > budget.hardCap) {
+              // A refund never throws, and bytes inside the object's own reservation never overran.
+              if (delta > 0 && written + temp + reserve > need && budget.used + budget.reserved > budget.hardCap) {
                 throw new StagingError(
                   `staging budget exhausted while downloading ${cid}; retrying once space frees`,
                   'staging_budget'
