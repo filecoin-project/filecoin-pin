@@ -57,6 +57,41 @@ async function errorMessage(res: Response): Promise<string> {
   return body.slice(0, 200)
 }
 
+const LIST_ATTEMPTS = 5
+
+/** Retry-After when GCS sends one, else 1s, 2s, 4s, 8s with jitter. */
+function listRetryDelayMs(attempt: number, res: Response | null): number {
+  const retryAfter = Number(res?.headers.get('retry-after'))
+  if (Number.isFinite(retryAfter) && retryAfter > 0) return retryAfter * 1000
+  return 2 ** (attempt - 1) * 1000 * (0.5 + Math.random() / 2)
+}
+
+interface ListPage {
+  items?: Array<{ name: string; size: string; generation: string; crc32c?: string }>
+  nextPageToken?: string
+}
+
+/** One listing page, retried on 408, 429, 5xx and network errors, a cut-off body included. */
+async function listPage(url: string, source: { bucket: string; prefix: string }, fetchFn: GcsFetch): Promise<ListPage> {
+  const where = `gs://${source.bucket}/${source.prefix}`
+  for (let attempt = 1; ; attempt++) {
+    let res: Response | null = null
+    try {
+      res = await fetchFn(url)
+      if (res.ok) return (await res.json()) as ListPage
+    } catch (err) {
+      if (attempt === LIST_ATTEMPTS) throw new Error(`listing ${where} failed: ${rootCause(err)}`, { cause: err })
+      res = null
+    }
+    const retryable = res == null || res.status === 408 || res.status === 429 || res.status >= 500
+    if (res != null && (attempt === LIST_ATTEMPTS || !retryable)) {
+      throw new Error(`listing ${where} failed: HTTP ${res.status} ${await errorMessage(res)}`)
+    }
+    await res?.body?.cancel()
+    await new Promise((resolve) => setTimeout(resolve, listRetryDelayMs(attempt, res)))
+  }
+}
+
 /** Every object under the prefix, following page tokens. */
 export async function listGcsObjects(
   source: { bucket: string; prefix: string },
@@ -70,16 +105,7 @@ export async function listGcsObjects(
       fields: 'items(name,size,generation,crc32c),nextPageToken',
     })
     if (pageToken != null) params.set('pageToken', pageToken)
-    const res = await fetchFn(`${API}/b/${encodeURIComponent(source.bucket)}/o?${params}`)
-    if (!res.ok) {
-      throw new Error(
-        `listing gs://${source.bucket}/${source.prefix} failed: HTTP ${res.status} ${await errorMessage(res)}`
-      )
-    }
-    const page = (await res.json()) as {
-      items?: Array<{ name: string; size: string; generation: string; crc32c?: string }>
-      nextPageToken?: string
-    }
+    const page = await listPage(`${API}/b/${encodeURIComponent(source.bucket)}/o?${params}`, source, fetchFn)
     for (const item of page.items ?? []) {
       // A console "folder" is an empty object named `.../`; it holds no data to back up.
       if (item.name.endsWith('/') && item.size === '0') continue
@@ -302,6 +328,8 @@ export function rawGet(url: string, headers: Record<string, string>, idleMs = 30
 export async function adcFetch(): Promise<GcsFetch> {
   const { GoogleAuth } = await import('google-auth-library')
   const auth = new GoogleAuth({ scopes: 'https://www.googleapis.com/auth/devstorage.read_only' })
+  // Missing or broken credentials fail here, not inside the listing's retries.
+  await auth.getClient()
   return async (url) => {
     // Not just the token: ADC also adds x-goog-user-project when a quota project is configured.
     const headers = Object.fromEntries(await auth.getRequestHeaders(url))
