@@ -2,10 +2,13 @@ import { join } from 'node:path'
 import { CID } from 'multiformats/cid'
 import { sha256 } from 'multiformats/hashes/sha2'
 import { describe, expect, it } from 'vitest'
+import { migrateCommand } from '../../commands/migrate.js'
+import { MigrationDB } from '../../migrate/db.js'
 import {
   dedupeCids,
   MIGRATE_DATA_SET_METADATA,
   normalizeMigrateOptions,
+  registerListing,
   resolveMigratePaths,
 } from '../../migrate/migrate.js'
 import { DEFAULT_PACK_TARGET_BYTES, MAX_UPLOAD_BYTES } from '../../migrate/pack-cars.js'
@@ -25,6 +28,22 @@ describe('normalizeMigrateOptions', () => {
 
   it('requires at least one --gateway', () => {
     expect(() => normalizeMigrateOptions({})).toThrow(/--gateway/)
+  })
+
+  it('needs no --gateway for a gs:// source, and refuses one', () => {
+    expect(normalizeMigrateOptions({}, true).gateways).toEqual([])
+    expect(() => normalizeMigrateOptions({ gateway: ['https://gw.example'] }, true)).toThrow(/--gateway/)
+  })
+
+  it('refuses --encrypt for a CID list: that content is already public on IPFS', () => {
+    expect(() => normalizeMigrateOptions({ gateway: ['https://gw.example'], encrypt: true })).toThrow(
+      /--encrypt applies only to a gs:\/\/ source/
+    )
+    expect(normalizeMigrateOptions({ encrypt: true }, true).encrypt).toBe(true)
+  })
+
+  it('takes --data-set-id with --encrypt, like add --encrypt', () => {
+    expect(normalizeMigrateOptions({ encrypt: true, dataSetIds: ['7'] }, true).encrypt).toBe(true)
   })
 
   it('rejects a --gateway that is not an http(s) URL', () => {
@@ -53,15 +72,16 @@ describe('normalizeMigrateOptions', () => {
     ).toThrow(/exceeds the per-piece upload cap/)
   })
 
-  it('rejects a staging cap too small to assemble one piece', () => {
+  it('rejects a staging cap under 3x the pack target', () => {
     expect(() =>
-      normalizeMigrateOptions({ gateway: ['https://gw.example'], packTargetSize: '100MiB', maxStagedBytes: '150MiB' })
-    ).toThrow(/too small/)
+      normalizeMigrateOptions({ gateway: ['https://gw.example'], packTargetSize: '100MiB', maxStagedBytes: '250MiB' })
+    ).toThrow(/under 3x the pack target/)
   })
 })
 
 describe('resolveMigratePaths', () => {
   const scope = { network: 'calibration', owner: '0xABC' }
+  const bucketA = { bucket: 'county-a', prefix: '' }
 
   it('keeps one DB per data dir and stages files per network and owner', () => {
     const paths = resolveMigratePaths('/data/filecoin-pin', scope)
@@ -76,6 +96,24 @@ describe('resolveMigratePaths', () => {
     const b = resolveMigratePaths('/data', { ...scope, owner: '0xDEF' })
     expect(a.dbPath).toBe(b.dbPath)
     expect(a.stagingDir).not.toBe(b.stagingDir)
+  })
+
+  it('gives a gs:// source its own default DB and staging dirs', () => {
+    const cids = resolveMigratePaths('/data', scope)
+    const gcs = resolveMigratePaths('/data', scope, undefined, bucketA)
+    expect(gcs.dbPath).toBe(join('/data', 'migrate', 'migrate-gcs.db'))
+    expect(gcs.memberDir.startsWith(cids.memberDir)).toBe(false)
+    expect(gcs.carStore.startsWith(cids.carStore)).toBe(false)
+    expect(resolveMigratePaths('/data', scope, '/elsewhere/x.db', bucketA).dbPath).toBe('/elsewhere/x.db')
+  })
+
+  it('scopes state and staging per bucket and prefix so one listing never ships another', () => {
+    const a = resolveMigratePaths('/data', scope, undefined, bucketA)
+    const b = resolveMigratePaths('/data', scope, undefined, { bucket: 'county-b', prefix: '' })
+    const sub = resolveMigratePaths('/data', scope, undefined, { bucket: 'county-a', prefix: 'scans/' })
+    expect(new Set([a.dbScope, b.dbScope, sub.dbScope]).size).toBe(3)
+    expect(new Set([a.memberDir, b.memberDir, sub.memberDir]).size).toBe(3)
+    expect(resolveMigratePaths('/data', scope).dbScope).toBe('calibration:0xabc')
   })
 
   it('lets --db override the database path but keeps the staging dirs', () => {
@@ -110,5 +148,77 @@ describe('MIGRATE_DATA_SET_METADATA', () => {
       source: 'filecoin-pin',
       migrate: 'true',
     })
+  })
+})
+
+describe('migrateCommand', () => {
+  it('is named backup and answers to migrate', () => {
+    expect(migrateCommand.name()).toBe('backup')
+    expect(migrateCommand.aliases()).toContain('migrate')
+  })
+})
+
+describe('registerListing', () => {
+  const member = {
+    pieceCid: 'bafkzcibpiece',
+    rawSize: 100,
+    gateway: 'gcs',
+    url: 'gs://b/a.pdf',
+    memberCarPath: '/m/a.car',
+    memberSha256: 'sha',
+    cid: 'bafkreia',
+  }
+
+  const gcs = { bucket: 'b', prefix: '' }
+  /** A fake listing API over `names`, two per page; `failAfter` requests it answers 403. */
+  function fakeListing(names: string[], failAfter = Infinity) {
+    const requests: string[] = []
+    const fetchFn = async (url: string) => {
+      const params = new URL(url).searchParams
+      requests.push(params.get('startOffset') ?? '')
+      if (requests.length > failAfter) return new Response('{}', { status: 403 })
+      const matching = names.filter((n) => n >= (params.get('startOffset') ?? ''))
+      const start = Number(params.get('pageToken') ?? 0)
+      return Response.json({
+        items: matching.slice(start, start + 2).map((name) => ({ name, size: '10', generation: '1' })),
+        ...(start + 2 < matching.length && { nextPageToken: String(start + 2) }),
+      })
+    }
+    return { fetchFn, requests }
+  }
+  const urls = (db: MigrationDB) => db.sources().map((s) => s.url)
+
+  it('fails an empty listing when the scope holds nothing to resume', async () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc:gs://b/')
+    await expect(registerListing(db, 'gs://b/', gcs, fakeListing([]).fetchFn)).rejects.toThrow(
+      /no objects found under gs:\/\/b\//
+    )
+    db.close()
+  })
+
+  it('reconciles an empty listing and keeps staged work resumable', async () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc:gs://b/')
+    await registerListing(db, 'gs://b/', gcs, fakeListing(['a.pdf', 'never.pdf']).fetchFn)
+    db.recordSourceSuccess('gs://b/a.pdf', member)
+    // Both objects are deleted after an interrupted run.
+    await registerListing(db, 'gs://b/', gcs, fakeListing([]).fetchFn)
+    expect(urls(db)).toEqual(['gs://b/a.pdf'])
+    expect(db.donePiecesFreeForPacking().map((p) => p.cid)).toEqual(['bafkreia'])
+    db.close()
+  })
+
+  it('resumes an interrupted listing after the last stored object and drops nothing until it completes', async () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc:gs://b/')
+    await registerListing(db, 'gs://b/', gcs, fakeListing(['a', 'b', 'c', 'd', 'old']).fetchFn)
+    // `old` is deleted and `e` added; the next listing dies after its first page.
+    const now = ['a', 'b', 'c', 'd', 'e']
+    await expect(registerListing(db, 'gs://b/', gcs, fakeListing(now, 1).fetchFn)).rejects.toThrow(/403/)
+    expect(urls(db)).toContain('gs://b/old')
+
+    const resumed = fakeListing(now)
+    expect(await registerListing(db, 'gs://b/', gcs, resumed.fetchFn)).toBe(5)
+    expect(resumed.requests).toEqual(['b', 'b'])
+    expect(urls(db)).toEqual(now.map((name) => `gs://b/${name}`))
+    db.close()
   })
 })

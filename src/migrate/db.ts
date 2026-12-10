@@ -13,6 +13,7 @@
  * runners would race the same work items.
  */
 
+import { existsSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 
 export type PieceStatus = 'pending' | 'done' | 'failed' | 'oversized'
@@ -102,6 +103,16 @@ export interface UploadRow {
   error: string | null
 }
 
+/** What a verified member download records on its piece row. */
+export interface StagedMemberInfo {
+  pieceCid: string | null
+  rawSize: number
+  gateway: string
+  url: string
+  memberCarPath: string
+  memberSha256: string
+}
+
 export class MigrationDB {
   #db: DatabaseSync
   /** The sqlite file path this instance opened, so callers can echo it back. */
@@ -122,6 +133,20 @@ export class MigrationDB {
     // Foreign keys are enforced: node:sqlite opens with
     // enableForeignKeyConstraints = true (covered by a test).
     this.#migrate()
+  }
+
+  /** Whether any wallet or network has state for `source` (`gs://bucket/prefix`) in the DB at `path`. */
+  static hasSourceState(path: string, source: string): boolean {
+    if (!existsSync(path)) return false
+    const db = new MigrationDB(path, '')
+    try {
+      const suffix = `:${source}`
+      return (
+        db.#db.prepare('SELECT 1 FROM sources WHERE substr(scope, -length(?)) = ? LIMIT 1').get(suffix, suffix) != null
+      )
+    } finally {
+      db.close()
+    }
   }
 
   #migrate(): void {
@@ -188,6 +213,33 @@ export class MigrationDB {
         PRIMARY KEY (scope, sub_piece_cid, provider_id),
         FOREIGN KEY (scope, sub_piece_cid) REFERENCES sub_pieces(scope, sub_piece_cid)
       );
+      -- Object-store items (gs://bucket/name) and the root CID each imported
+      -- to; the manifest a restore walks. generation changes on every overwrite;
+      -- crc32c is the listing's content hash, absent for CMEK objects. cid stays
+      -- on the last imported version (cid_generation) until a newer one lands.
+      -- group_key_id is the --encrypt group key (foc/gkid), NULL for plain.
+      CREATE TABLE IF NOT EXISTS sources (
+        scope            TEXT NOT NULL,
+        url              TEXT NOT NULL,
+        size             INTEGER NOT NULL,
+        generation       TEXT NOT NULL,
+        crc32c           TEXT,
+        cid              TEXT,
+        cid_generation   TEXT,
+        error            TEXT,
+        failure_category TEXT,
+        group_key_id     TEXT,
+        updated_at       TEXT NOT NULL,
+        PRIMARY KEY (scope, url)
+      );
+      CREATE INDEX IF NOT EXISTS idx_sources_cid ON sources (scope, cid);
+      CREATE TABLE IF NOT EXISTS listed (
+        scope TEXT NOT NULL,
+        url   TEXT NOT NULL,
+        PRIMARY KEY (scope, url)
+      );
+      CREATE INDEX IF NOT EXISTS idx_pieces_unpacked ON pieces (scope, raw_size)
+        WHERE status='done' AND member_car_path IS NOT NULL;
       CREATE TABLE IF NOT EXISTS provider_windows (
         scope             TEXT NOT NULL,
         provider_id       TEXT NOT NULL,
@@ -227,17 +279,7 @@ export class MigrationDB {
   }
 
   /** Record a verified member download: commP, sizes, and the on-disk CAR file. */
-  recordPieceSuccess(
-    cid: string,
-    info: {
-      pieceCid: string
-      rawSize: number
-      gateway: string
-      url: string
-      memberCarPath: string
-      memberSha256: string
-    }
-  ): void {
+  recordPieceSuccess(cid: string, info: StagedMemberInfo): void {
     this.#db
       .prepare(
         `UPDATE pieces SET piece_cid=?, raw_size=?, gateway=?, url=?,
@@ -256,6 +298,183 @@ export class MigrationDB {
         this.scope,
         cid
       )
+  }
+
+  /** Throws if the scope holds an object recorded under another group key or the other `--encrypt` mode. */
+  assertSourceMode(groupKeyId?: string): void {
+    const other = this.#db
+      .prepare('SELECT url, group_key_id FROM sources WHERE scope = ? AND group_key_id IS NOT ? LIMIT 1')
+      .get(this.scope, groupKeyId ?? null) as { url: string; group_key_id: string | null } | undefined
+    if (other != null) {
+      const mode = (id: string | null): string =>
+        id == null ? 'without --encrypt' : `with --encrypt under group key ${id}`
+      throw new Error(
+        `${other.url} was migrated ${mode(other.group_key_id)} in ${this.path}, not ${mode(groupKeyId ?? null)}; re-run it that way`
+      )
+    }
+  }
+
+  /**
+   * Register listed objects under `groupKeyId` (`--encrypt`) or none. Unchanged ones keep their CID;
+   * a new generation re-queues the import. Throws, registering nothing, if the scope holds any object
+   * recorded under another group key or the other `--encrypt` mode: its leftover work would ship with this run's.
+   */
+  addSources(
+    objects: Array<{ url: string; size: number; generation: string; crc32c: string | null }>,
+    groupKeyId?: string
+  ): void {
+    this.assertSourceMode(groupKeyId)
+    const stmt = this.#db.prepare(
+      `INSERT INTO sources (scope, url, size, generation, crc32c, group_key_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scope, url) DO UPDATE SET size = excluded.size, generation = excluded.generation,
+         crc32c = excluded.crc32c, error = NULL, failure_category = NULL, updated_at = excluded.updated_at
+       WHERE sources.generation != excluded.generation`
+    )
+    const listed = this.#db.prepare('INSERT OR IGNORE INTO listed (scope, url) VALUES (?, ?)')
+    const now = new Date().toISOString()
+    this.#transaction(() => {
+      for (const o of objects) {
+        stmt.run(this.scope, o.url, o.size, o.generation, o.crc32c, groupKeyId ?? null, now)
+        listed.run(this.scope, o.url)
+      }
+      this.dropOrphanedSourcePieces()
+    })
+  }
+
+  /** The last object an unfinished listing reached, to resume from. */
+  listingCursor(): string | null {
+    const row = this.#db.prepare('SELECT max(url) AS url FROM listed WHERE scope = ?').get(this.scope)
+    return (row as { url: string | null }).url
+  }
+
+  #transaction<T>(fn: () => T): T {
+    this.#db.exec('BEGIN')
+    try {
+      const result = fn()
+      this.#db.exec('COMMIT')
+      return result
+    } catch (err) {
+      this.#db.exec('ROLLBACK')
+      throw err
+    }
+  }
+
+  /**
+   * End a complete listing. Objects it did not reach are gone from the bucket: forget those with no
+   * finished import (they could only fail every run), and keep the rest at their imported version.
+   * Returns how many objects remain.
+   */
+  finishListing(): number {
+    const unlisted = 'scope = ? AND url NOT IN (SELECT url FROM listed WHERE scope = ?)'
+    return this.#transaction(() => {
+      this.#db
+        .prepare(
+          `DELETE FROM sources WHERE ${unlisted} AND (cid IS NULL
+             OR cid IN (SELECT cid FROM pieces WHERE scope = sources.scope AND status != 'done'))`
+        )
+        .run(this.scope, this.scope)
+      this.#db
+        .prepare(
+          `UPDATE sources SET generation = cid_generation, error = NULL, failure_category = NULL WHERE ${unlisted}`
+        )
+        .run(this.scope, this.scope)
+      this.#db.prepare('DELETE FROM listed WHERE scope = ?').run(this.scope)
+      const row = this.#db.prepare('SELECT count(*) AS n FROM sources WHERE scope = ?').get(this.scope)
+      return (row as { n: number }).n
+    })
+  }
+
+  /** Unfinished bucket pieces no object maps to (just `cid`, when given): nothing re-queues them, so they would fail every later run. */
+  dropOrphanedSourcePieces(cid: string | null = null): void {
+    this.#db
+      .prepare(
+        `DELETE FROM pieces WHERE scope = ? AND gateway = 'gcs' AND status IN ('pending', 'failed', 'oversized')
+           AND (? IS NULL OR cid = ?)
+           AND NOT EXISTS (SELECT 1 FROM sources o WHERE o.scope = pieces.scope AND o.cid = pieces.cid)`
+      )
+      .run(this.scope, cid, cid)
+  }
+
+  sourceSize(url: string): number {
+    const row = this.#db.prepare('SELECT size FROM sources WHERE scope = ? AND url = ?').get(this.scope, url)
+    return (row as { size: number }).size
+  }
+
+  /** The generation an object was listed at. */
+  sourceGeneration(url: string): string {
+    const row = this.#db.prepare('SELECT generation FROM sources WHERE scope = ? AND url = ?').get(this.scope, url)
+    return (row as { generation: string }).generation
+  }
+
+  /** Objects not yet imported, or whose imported piece went back to pending. */
+  pendingSources(): string[] {
+    return this.#db
+      .prepare(
+        `SELECT s.url FROM sources s LEFT JOIN pieces p ON p.scope = s.scope AND p.cid = s.cid
+         WHERE s.scope = ? AND (s.cid IS NULL OR s.cid_generation != s.generation OR p.status IN ('pending', 'failed'))
+         ORDER BY s.url`
+      )
+      .all(this.scope)
+      .map((r) => (r as { url: string }).url)
+  }
+
+  /**
+   * Map an imported object to its root CID and record the staged member.
+   * Returns false when that CID is already staged or stored (same content
+   * under another name): the caller drops its copy.
+   */
+  recordSourceSuccess(url: string, member: StagedMemberInfo & { cid: string }): boolean {
+    return this.#transaction(() => {
+      const previous = this.#db.prepare('SELECT cid FROM sources WHERE scope = ? AND url = ?').get(this.scope, url) as
+        | { cid: string | null }
+        | undefined
+      this.addCids([member.cid])
+      const { status } = this.#db
+        .prepare('SELECT status FROM pieces WHERE scope = ? AND cid = ?')
+        .get(this.scope, member.cid) as { status: PieceStatus }
+      const fresh = status === 'pending' || status === 'failed'
+      if (fresh) this.recordPieceSuccess(member.cid, member)
+      this.#db
+        .prepare(
+          `UPDATE sources SET cid = ?, cid_generation = generation, error = NULL, failure_category = NULL, updated_at = ?
+           WHERE scope = ? AND url = ?`
+        )
+        .run(member.cid, new Date().toISOString(), this.scope, url)
+      if (previous?.cid != null && previous.cid !== member.cid) this.dropOrphanedSourcePieces(previous.cid)
+      return fresh
+    })
+  }
+
+  recordSourceFailure(url: string, error: string, category: FailureCategory): void {
+    this.#db
+      .prepare(`UPDATE sources SET error = ?, failure_category = ?, updated_at = ? WHERE scope = ? AND url = ?`)
+      .run(error, category, new Date().toISOString(), this.scope, url)
+  }
+
+  /** The object manifest: each object and the root CID it imported to. */
+  sources(): Array<{
+    url: string
+    cid: string | null
+    size: number
+    generation: string
+    crc32c: string | null
+    groupKeyId: string | null
+  }> {
+    return this.#db
+      .prepare(
+        'SELECT url, cid, size, generation, crc32c, group_key_id AS groupKeyId FROM sources WHERE scope = ? ORDER BY url'
+      )
+      .all(this.scope)
+      .map((r) => ({
+        ...(r as {
+          url: string
+          cid: string | null
+          size: number
+          generation: string
+          crc32c: string | null
+          groupKeyId: string | null
+        }),
+      }))
   }
 
   recordPieceFailure(cid: string, error: string, category: FailureCategory = 'other'): void {
@@ -288,9 +507,14 @@ export class MigrationDB {
            SUM(status='failed')     AS failed,
            SUM(status='oversized')  AS oversized,
            COUNT(*)                 AS total
-         FROM pieces WHERE scope = ?`
+         FROM (
+           SELECT status FROM pieces WHERE scope = ?
+           UNION ALL
+           SELECT IIF(error IS NULL, 'pending', 'failed') FROM sources
+           WHERE scope = ? AND (cid IS NULL OR cid_generation != generation)
+         )`
       )
-      .get(this.scope) as Record<string, number | null>
+      .get(this.scope, this.scope) as Record<string, number | null>
     return {
       pending: Number(row.pending ?? 0),
       done: Number(row.done ?? 0),
@@ -302,8 +526,13 @@ export class MigrationDB {
 
   failures(): Array<{ cid: string; error: string; category: FailureCategory }> {
     const rows = this.#db
-      .prepare(`SELECT cid, error, failure_category FROM pieces WHERE scope = ? AND status='failed' ORDER BY cid`)
-      .all(this.scope)
+      .prepare(
+        `SELECT cid, error, failure_category FROM pieces WHERE scope = ? AND status='failed'
+         UNION ALL
+         SELECT url, error, failure_category FROM sources WHERE scope = ? AND error IS NOT NULL
+         ORDER BY 1`
+      )
+      .all(this.scope, this.scope)
     return rows.map((r) => {
       const row = r as Record<string, unknown>
       return {
@@ -501,12 +730,12 @@ export class MigrationDB {
   freeMemberBytes(): number {
     const row = this.#db
       .prepare(
-        `SELECT COALESCE(SUM(p.raw_size), 0) AS n
-         FROM pieces p
-         WHERE p.scope = ? AND p.status='done'
-           AND p.cid NOT IN (SELECT member_cid FROM sub_piece_members WHERE scope = ?)`
+        // Packing clears member_car_path, so the partial index holds only unpacked members.
+        `SELECT COALESCE(SUM(raw_size), 0) AS n
+         FROM pieces
+         WHERE scope = ? AND status='done' AND member_car_path IS NOT NULL`
       )
-      .get(this.scope, this.scope) as { n: number }
+      .get(this.scope) as { n: number }
     return Number(row.n)
   }
 

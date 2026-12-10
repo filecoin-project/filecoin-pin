@@ -3,12 +3,22 @@ import { migrateIncomplete, runMigrateFromCli } from '../migrate/migrate.js'
 import { addAuthOptions, addContextSelectionOptions } from '../utils/cli-options.js'
 import { EGRESS_PROVIDERS } from '../utils/cli-options-egress.js'
 
-export const migrateCommand = new Command('migrate')
-  .description('Migrate IPFS content to Filecoin from a list of CIDs, packing them into batched pieces')
-  .argument('<cid-list-file>', 'Path to a file with one CID per line (# comments and blank lines ignored)')
-  .requiredOption('--gateway <url>', 'Trustless gateway to fetch CARs from; repeatable, tried in order', collect)
+export const migrateCommand = new Command('backup')
+  .alias('migrate')
+  .description(
+    'Back up or migrate IPFS content to Filecoin from a CID list or a GCS bucket, packing items into batched pieces'
+  )
+  .argument(
+    '<source>',
+    'A file with one CID per line (# comments and blank lines ignored), or gs://bucket[/prefix] to import every object under it'
+  )
+  .option(
+    '--gateway <url>',
+    'Trustless gateway to fetch CARs from; repeatable, tried in order (CID lists only)',
+    collect
+  )
   .option('--pack-target-size <size>', 'Target raw size for one packed piece, e.g. 1000MiB (default: 1000MiB)')
-  .option('--concurrency <n>', 'CID download concurrency (default: 8)')
+  .option('--concurrency <n>', 'Download concurrency for CIDs or bucket objects (default: 8)')
   .option(
     '--max-staged-bytes <size>',
     'Cap on staged bytes on disk, e.g. 8GiB (default: 80% of free space in the staging directory)'
@@ -18,10 +28,17 @@ export const migrateCommand = new Command('migrate')
     'Starting guess for the provider GC window; commits flush before it expires (default: 60)'
   )
   .option('--copies <n>', 'Number of storage copies to create (default: 2)')
-  .option('--db <file>', 'Migrate state database path (default: migrate.db in the filecoin-pin data directory)')
-  .action(async (cidListFile: string, options) => {
+  .option(
+    '--encrypt',
+    'Encrypt each object as add --encrypt does, so providers and gateways hold only ciphertext; get <cid> restores it. gs:// sources only.'
+  )
+  .option(
+    '--db <file>',
+    'Migrate state database path (default: migrate.db in the filecoin-pin data directory, migrate-gcs.db for gs:// sources)'
+  )
+  .action(async (source: string, options) => {
     try {
-      const summary = await runMigrateFromCli(cidListFile, options)
+      const summary = await runMigrateFromCli(source, options)
       if (migrateIncomplete(summary)) {
         process.exitCode = 1
       }

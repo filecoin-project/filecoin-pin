@@ -79,7 +79,7 @@ export interface UploadContextLike {
   dataSetId: string | null
   store(
     data: ReadableStream | Uint8Array,
-    options: { pieceCid?: unknown; onProgress?: (bytes: number) => void }
+    options: { pieceCid?: unknown; signal?: AbortSignal; onProgress?: (bytes: number) => void }
   ): Promise<{ pieceCid: unknown; size: number }>
   /** EIP-712 authorization for pulls/commits of these pieces on this provider. */
   presignForCommit(pieces: Array<{ pieceCid: unknown }>): Promise<unknown>
@@ -203,7 +203,7 @@ const pieceRoot = (cid: string): string => Buffer.from(CID.parse(cid).multihash.
 /** Consecutive non-GC commit failures before the run stops. */
 const MAX_COMMIT_FAILURES = 3
 
-/** How often a pipeline wait wakes to re-check flush deadlines. */
+/** How often a long wait wakes to re-check flush deadlines. */
 const FLUSH_POLL_MS = 60_000
 
 export interface DirectUploadSummary {
@@ -268,10 +268,14 @@ export async function runDirectUpload(
     // auto-resolved into a blind re-add.
     db.markUploadsAddUnconfirmed(cids, ctx.providerId)
     const commitTimer = new Timer()
+    let submitted = false
     try {
       const result = await ctx.commit({
         pieces: cids.map((cid) => ({ pieceCid: CID.parse(cid) })),
-        onSubmitted: (txHash) => db.markUploadTxSubmitted(cids, ctx.providerId, txHash),
+        onSubmitted: (txHash) => {
+          submitted = true
+          db.markUploadTxSubmitted(cids, ctx.providerId, txHash)
+        },
       })
       if (result.pieceIds.length !== batch.length) {
         throw new Error(`commit returned ${result.pieceIds.length} piece id(s) for ${batch.length} piece(s)`)
@@ -296,6 +300,31 @@ export async function runDirectUpload(
     } catch (err) {
       const message = (err as Error).message ?? String(err)
       const gcCid = collectedCidFromError(message)
+      if (gcCid == null && submitted) {
+        // The provider's status check can time out after the tx landed: let the chain decide, as a resume does.
+        let recovered: string | null = null
+        try {
+          recovered = await reconcileUnconfirmed(db, synapse, ctx, deps)
+        } catch (checkErr) {
+          log.message(`warn: on-chain recovery after the failed commit failed: ${(checkErr as Error).message}`)
+        }
+        if (recovered != null) {
+          // An unbound context would create a second data set on its next commit.
+          const bound = await deps.contextForDataSet(opts, recovered).catch((bindErr: Error) => {
+            throw new Error(
+              `the commit landed in data set ${recovered} on provider ${ctx.providerId}, but binding to it failed ` +
+                `(${bindErr.message}); re-run the same command to resume`,
+              { cause: bindErr }
+            )
+          })
+          Object.assign(ctx, bound)
+        }
+        if (cids.every((cid) => db.uploadStatus(cid, ctx.providerId) === 'committed')) {
+          commitFailures = 0
+          gcRejections = 0
+          return true
+        }
+      }
       if (gcCid == null) {
         // Not a GC rejection: leave the batch in add_unconfirmed for the
         // resume reconciliation: a blind retry could double-add on chain.
@@ -389,6 +418,61 @@ export async function runDirectUpload(
   }
   const [primary, ...secondaries] = contexts as [UploadContextLike, ...UploadContextLike[]]
 
+  // Pulls run one at a time behind the store loop, so a slow pull never holds a primary commit.
+  let pulls = Promise.resolve()
+  const queuedPulls: Promise<void>[] = []
+  // Set when the run is failing; a skipped pull is repaired as a missing secondary on the next run.
+  let stopping = false
+  const queuePulls = (subPieceCid: string): void => {
+    pulls = pulls.then(async () => {
+      for (const secondary of secondaries) {
+        if (stopping) return
+        await pullToSecondary(db, primary, secondary, subPieceCid)
+      }
+    })
+    queuedPulls.push(pulls)
+  }
+  /**
+   * Checks flush deadlines every FLUSH_POLL_MS until `pending` settles. A
+   * rejected `pending` is left to the caller. A flush error aborts the store
+   * behind `pending` and is thrown once `pending` has settled.
+   */
+  const flushWhilePending = async (pending: Promise<unknown>, abort: AbortController): Promise<void> => {
+    let settled = false
+    const done = pending.then(
+      () => {
+        settled = true
+      },
+      () => {
+        settled = true
+      }
+    )
+    try {
+      while (!settled) {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const tick = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, FLUSH_POLL_MS)
+        })
+        await Promise.race([done, tick])
+        clearTimeout(timer)
+        if (!settled) await maybeFlush(false)
+      }
+    } catch (err) {
+      stopping = true
+      abort.abort()
+      await done
+      throw err
+    }
+  }
+  const drain = async (): Promise<void> => {
+    await maybeFlush(true)
+    // Flush after each pull, so an early secondary does not wait out the whole queue.
+    for (let next = queuedPulls.shift(); next != null; next = queuedPulls.shift()) {
+      await next
+      await maybeFlush(true)
+    }
+  }
+
   // Main loop: store on the primary, fan out to secondaries, flush as batches
   // and window timers demand. Sequential per piece: the upstream bandwidth is
   // the bottleneck, and one in-flight store keeps the disk footprint bounded.
@@ -402,131 +486,139 @@ export async function runDirectUpload(
   // and stored again in the retry pass below; aborting the run on the first
   // one would let every other parked piece age toward the GC window.
   const storeDeferred = new Set<string>()
-  for (;;) {
-    const pending = db.subPiecesNeedingUpload(primary.providerId).filter((s) => !storeDeferred.has(s.subPieceCid))
-    const next = pending[0]
-    if (next == null) {
-      // A budget-blocked producer forces a commit so eviction frees space.
-      await maybeFlush(opts.forceFlush?.() === true)
-      if (opts.waitForMore == null) break
-      // Wake on a timer too: a slow packer must not age parked pieces past their deadline.
-      const poll = new AbortController()
-      const timer = setTimeout(() => poll.abort(), FLUSH_POLL_MS)
-      const more = await opts.waitForMore(storeDeferred, poll.signal)
-      clearTimeout(timer)
-      if (more === false) break
-      continue
-    }
-    if (next.carPath == null) {
-      // subPiecesNeedingUpload selects built rows, which always carry a CAR
-      // path; reaching this is a query bug.
-      throw new Error(`sub-piece ${next.subPieceCid} has no local CAR path`)
-    }
-    const storeTimer = new Timer()
-    let stored: { size: number }
-    try {
-      stored = await storeCar(primary, deps, next.carPath, next.subPieceCid)
-    } catch (err) {
-      if (err instanceof CommPMismatchError) {
-        db.markUploadFailed(next.subPieceCid, primary.providerId, 'primary', err.message)
-        log.message(`error: ${err.message}`)
+  try {
+    for (;;) {
+      const pending = db.subPiecesNeedingUpload(primary.providerId).filter((s) => !storeDeferred.has(s.subPieceCid))
+      const next = pending[0]
+      if (next == null) {
+        // A budget-blocked producer forces a commit so eviction frees space.
+        await maybeFlush(opts.forceFlush?.() === true)
+        if (opts.waitForMore == null) break
+        // Wake on a timer too: a slow packer must not age parked pieces past their deadline.
+        const poll = new AbortController()
+        const timer = setTimeout(() => poll.abort(), FLUSH_POLL_MS)
+        const more = await opts.waitForMore(storeDeferred, poll.signal)
+        clearTimeout(timer)
+        if (more === false) break
         continue
       }
-      storeDeferred.add(next.subPieceCid)
-      log.message(
-        `error: store of ${next.subPieceCid} on provider ${primary.providerId} failed, will retry after the ` +
-          `remaining pieces: ${(err as Error).message}`
-      )
-      continue
-    }
-    storedBytes += stored.size
-    db.recordUploadParked(next.subPieceCid, primary.providerId, 'primary', primary.dataSetId)
-    log.message(
-      `parked ${next.subPieceCid} (${formatFileSize(stored.size)}) on primary ${primary.providerId} ` +
-        `in ${formatDuration(storeTimer.stop())}`
-    )
-
-    // Check the flush timers before the secondary fanout as well as after: a
-    // slow provider-to-provider pull must not age already-parked pieces past
-    // the GC window.
-    await maybeFlush(false)
-    for (const secondary of secondaries) {
-      await pullToSecondary(db, primary, secondary, next.subPieceCid)
-    }
-
-    await maybeFlush(false)
-  }
-
-  // Source drained. Flush whatever is parked, then retry what didn't land:
-  // collected pieces (GC'd before commit) and failed secondary pulls. A
-  // primary copy re-uploads from the staged CAR; a secondary copy re-pulls
-  // from the primary, which still holds the bytes.
-  await maybeFlush(true)
-  for (let attempt = 0; attempt < 3; attempt++) {
-    // A crash between the primary store and the secondary pull leaves a
-    // sub-piece with a live primary row and no row at all for the secondary;
-    // repair those alongside the recorded retry states, or the secondary
-    // copy would silently never exist.
-    const missingSecondaries = secondaries.flatMap((ctx) =>
-      db.subPiecesMissingSecondary(primary.providerId, ctx.providerId).map((subPieceCid) => ({ ctx, subPieceCid }))
-    )
-    const needsRetry = contexts.flatMap((ctx, i) =>
-      ['collected' as const, ...(i > 0 ? ['failed' as const] : [])]
-        .flatMap((status) => db.uploadsByStatus(ctx.providerId, status))
-        .map((u) => ({ ctx, subPieceCid: u.subPieceCid, role: u.role }))
-    )
-    // Built pieces with no live primary row and no retry row above: store()
-    // failed earlier in this run, or a crash landed between the build and
-    // the first store. (A collected primary is already in needsRetry.)
-    const queued = new Set(needsRetry.filter((r) => r.ctx === primary).map((r) => r.subPieceCid))
-    const unstored = db
-      .subPiecesNeedingUpload(primary.providerId)
-      .filter((s) => !queued.has(s.subPieceCid))
-      .map((s) => ({ ctx: primary, subPieceCid: s.subPieceCid, role: 'primary' as const }))
-    const retries = [...needsRetry, ...unstored]
-    if (retries.length === 0 && missingSecondaries.length === 0) break
-    log.message(
-      `retrying ${retries.length + missingSecondaries.length} piece(s) that did not land (attempt ${attempt + 1})`
-    )
-    // Normal flush checks after every transfer, not only after the whole
-    // backlog: a long recovery pass must not age its own early re-stores past
-    // the GC window while later pieces are still transferring.
-    for (const { ctx, subPieceCid } of missingSecondaries) {
-      await pullToSecondary(db, primary, ctx, subPieceCid)
-      await maybeFlush(false)
-    }
-    for (const { ctx, subPieceCid, role } of retries) {
-      if (role === 'secondary') {
-        await pullToSecondary(db, primary, ctx, subPieceCid)
-        await maybeFlush(false)
-        continue
+      if (next.carPath == null) {
+        // subPiecesNeedingUpload selects built rows, which always carry a CAR
+        // path; reaching this is a query bug.
+        throw new Error(`sub-piece ${next.subPieceCid} has no local CAR path`)
       }
-      const sub = db.subPieceByCid(subPieceCid)
-      if (sub?.carPath == null) {
-        log.message(`error: ${subPieceCid} has no local CAR; cannot store it`)
-        continue
-      }
+      const storeTimer = new Timer()
+      const abort = new AbortController()
+      const storing = storeCar(primary, deps, next.carPath, next.subPieceCid, abort.signal)
+      const parked = storing.then((stored) => {
+        db.recordUploadParked(next.subPieceCid, primary.providerId, 'primary', primary.dataSetId)
+        log.message(
+          `parked ${next.subPieceCid} (${formatFileSize(stored.size)}) on primary ${primary.providerId} ` +
+            `in ${formatDuration(storeTimer.stop())}`
+        )
+        queuePulls(next.subPieceCid)
+      })
+      await flushWhilePending(parked, abort)
+      let stored: { size: number }
       try {
-        const stored = await storeCar(ctx, deps, sub.carPath, sub.subPieceCid)
-        storedBytes += stored.size
-        db.recordUploadParked(sub.subPieceCid, ctx.providerId, role, ctx.dataSetId)
-        // Same fanout as the main loop, or a store that only lands on the last
-        // attempt leaves the secondaries without a copy. Flush checks around
-        // the fanout, as in the main loop, so a long retry pass cannot age its
-        // own early re-stores past the GC window.
-        await maybeFlush(false)
-        for (const secondary of secondaries) await pullToSecondary(db, primary, secondary, sub.subPieceCid)
-        await maybeFlush(false)
+        stored = await storing
       } catch (err) {
         if (err instanceof CommPMismatchError) {
-          db.markUploadFailed(sub.subPieceCid, ctx.providerId, role, err.message)
+          db.markUploadFailed(next.subPieceCid, primary.providerId, 'primary', err.message)
+          log.message(`error: ${err.message}`)
+          continue
         }
+        storeDeferred.add(next.subPieceCid)
         log.message(
-          `error: store of ${sub.subPieceCid} on provider ${ctx.providerId} failed: ${(err as Error).message}`
+          `error: store of ${next.subPieceCid} on provider ${primary.providerId} failed, will retry after the ` +
+            `remaining pieces: ${(err as Error).message}`
         )
+        continue
       }
+      await parked
+      storedBytes += stored.size
+      await maybeFlush(false)
     }
-    await maybeFlush(true)
+
+    // Source drained. Flush whatever is parked, then retry what didn't land:
+    // collected pieces (GC'd before commit) and failed secondary pulls. A
+    // primary copy re-uploads from the staged CAR; a secondary copy re-pulls
+    // from the primary, which still holds the bytes.
+    await drain()
+    for (let attempt = 0; attempt < 3; attempt++) {
+      // A crash between the primary store and the secondary pull leaves a
+      // sub-piece with a live primary row and no row at all for the secondary;
+      // repair those alongside the recorded retry states, or the secondary
+      // copy would silently never exist.
+      const missingSecondaries = secondaries.flatMap((ctx) =>
+        db.subPiecesMissingSecondary(primary.providerId, ctx.providerId).map((subPieceCid) => ({ ctx, subPieceCid }))
+      )
+      const needsRetry = contexts.flatMap((ctx, i) =>
+        ['collected' as const, ...(i > 0 ? ['failed' as const] : [])]
+          .flatMap((status) => db.uploadsByStatus(ctx.providerId, status))
+          .map((u) => ({ ctx, subPieceCid: u.subPieceCid, role: u.role }))
+      )
+      // Built pieces with no live primary row and no retry row above: store()
+      // failed earlier in this run, or a crash landed between the build and
+      // the first store. (A collected primary is already in needsRetry.)
+      const queued = new Set(needsRetry.filter((r) => r.ctx === primary).map((r) => r.subPieceCid))
+      const unstored = db
+        .subPiecesNeedingUpload(primary.providerId)
+        .filter((s) => !queued.has(s.subPieceCid))
+        .map((s) => ({ ctx: primary, subPieceCid: s.subPieceCid, role: 'primary' as const }))
+      const retries = [...needsRetry, ...unstored]
+      if (retries.length === 0 && missingSecondaries.length === 0) break
+      log.message(
+        `retrying ${retries.length + missingSecondaries.length} piece(s) that did not land (attempt ${attempt + 1})`
+      )
+      // Normal flush checks after every transfer, not only after the whole
+      // backlog: a long recovery pass must not age its own early re-stores past
+      // the GC window while later pieces are still transferring.
+      for (const { ctx, subPieceCid } of missingSecondaries) {
+        await pullToSecondary(db, primary, ctx, subPieceCid)
+        await maybeFlush(false)
+      }
+      for (const { ctx, subPieceCid, role } of retries) {
+        if (role === 'secondary') {
+          await pullToSecondary(db, primary, ctx, subPieceCid)
+          await maybeFlush(false)
+          continue
+        }
+        const sub = db.subPieceByCid(subPieceCid)
+        if (sub?.carPath == null) {
+          log.message(`error: ${subPieceCid} has no local CAR; cannot store it`)
+          continue
+        }
+        const abort = new AbortController()
+        const storing = storeCar(ctx, deps, sub.carPath, sub.subPieceCid, abort.signal)
+        const parked = storing.then(() => {
+          db.recordUploadParked(sub.subPieceCid, ctx.providerId, role, ctx.dataSetId)
+          // Same fanout as the main loop, or a store that only lands on the last
+          // attempt leaves the secondaries without a copy.
+          queuePulls(sub.subPieceCid)
+        })
+        await flushWhilePending(parked, abort)
+        try {
+          const stored = await storing
+          await parked
+          storedBytes += stored.size
+        } catch (err) {
+          if (err instanceof CommPMismatchError) {
+            db.markUploadFailed(sub.subPieceCid, ctx.providerId, role, err.message)
+          }
+          log.message(
+            `error: store of ${sub.subPieceCid} on provider ${ctx.providerId} failed: ${(err as Error).message}`
+          )
+        }
+        await maybeFlush(false)
+      }
+      await drain()
+    }
+  } catch (err) {
+    // A detached pull would write through the caller's closed DB.
+    stopping = true
+    await pulls.catch(() => undefined)
+    throw err
   }
 
   await evictCommitted()
@@ -605,9 +697,10 @@ async function storeCar(
   ctx: UploadContextLike,
   deps: DirectUploadDeps,
   carPath: string,
-  subPieceCid: string
+  subPieceCid: string,
+  signal: AbortSignal
 ): Promise<{ size: number }> {
-  const result = await ctx.store(deps.openCar(carPath), { pieceCid: CID.parse(subPieceCid) })
+  const result = await ctx.store(deps.openCar(carPath), { pieceCid: CID.parse(subPieceCid), signal })
   // The committed CID must be the commitment over the bytes the provider
   // actually holds; trusting the SDK to throw on divergence is not enough.
   const got = String(result.pieceCid)
