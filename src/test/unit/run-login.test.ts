@@ -18,7 +18,7 @@ import { initializeSynapse } from '../../core/synapse/index.js'
 import { openBrowser } from '../../login/open-browser.js'
 import { checkAccountReadiness } from '../../login/readiness.js'
 import { runLogin } from '../../login/run-login.js'
-import { readSessionFile, writeSessionFile } from '../../login/session-file.js'
+import { readSessionFile, type SavedSession, writeSessionFile } from '../../login/session-file.js'
 import { resolveNetwork } from '../../session/resolve-network.js'
 import { log } from '../../utils/cli-logger.js'
 import {
@@ -642,6 +642,29 @@ describe('runLogin', () => {
       expect(readSessionFile(sessionPath())?.groupKeyGrant).toBe(grant)
     })
 
+    it('keeps a Grant another login saved while this one waited for its Grant', async () => {
+      savedKey()
+      vi.mocked(watchAuthorization).mockResolvedValue(GRANT_AUTHORIZED)
+      const [mine, theirs] = [await makeGrant({ node: 'group:a' }), await makeGrant({ node: 'group:b' })]
+      const io = terminal(mine)
+      const write = io.stdout._write.bind(io.stdout)
+      io.stdout._write = (chunk, encoding, callback) => {
+        if (String(chunk).includes('Paste the Grant')) {
+          writeSessionFile(
+            { ...(readSessionFile(sessionPath()) as SavedSession), groupKeyId: GROUP_KEY, groupKeyGrant: theirs },
+            sessionPath()
+          )
+        }
+        write(chunk, encoding, callback)
+      }
+
+      const code = await runLogin({ scopes: ENCRYPT }, io)
+
+      expect(code).toBe(0)
+      expect(readSessionFile(sessionPath())?.groupKeyGrant).toEqual(expect.stringContaining(theirs))
+      expect(readSessionFile(sessionPath())?.groupKeyGrant).toEqual(expect.stringContaining(mine))
+    })
+
     it('login --grant refuses a Grant for another session key and saves nothing', async () => {
       savedKey({ walletAddress: GRANT_OWNER.address })
 
@@ -897,12 +920,13 @@ describe('runLogin', () => {
       )
     })
 
-    it('quotes a group path with spaces in the resume hint, so it copies as one argument', async () => {
+    it("refuses a group path outside keysmith's name rules before any login", async () => {
       savedKey()
 
-      await runLogin({ group: "photos 2026/it's", wait: false }, silentStdin(false))
-
-      expect(output()).toContain(`rerun \`filecoin-pin login --group 'photos 2026/it'\\''s'\` to check it`)
+      await expect(runLogin({ group: "photos 2026/it's", wait: false }, silentStdin(false))).rejects.toThrow(
+        /Invalid group "photos 2026\/it's": A group name is 1 to 32 of a-z/
+      )
+      expect(vi.mocked(openBrowser)).not.toHaveBeenCalled()
     })
 
     it('login --grant before the authorization was seen resumes the wait on the saved network, then imports', async () => {

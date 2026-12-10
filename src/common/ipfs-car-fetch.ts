@@ -43,6 +43,8 @@ export const MAX_CAR_BYTES = SIZE_CONSTANTS.MAX_UPLOAD_SIZE + 64 * 1024 * 1024
 export const MAX_BLOCK_BYTES = 2 * 1024 * 1024
 /** A section also holds its CID: a few dozen bytes for the hashes accepted here. */
 const MAX_SECTION_BYTES = MAX_BLOCK_BYTES + 256
+/** Most sections a stored CAR may hold: a full {@link MAX_CAR_BYTES} CAR of blocks averaging 8 KiB; real ones run 256 KiB to 1 MiB. */
+export const MAX_CAR_SECTIONS = 8 * 1024 * 1024
 export const DEFAULT_IPNI_INDEXER_URL = 'https://cid.contact'
 /** Trustless gateway CAR: depth-first, each block once (`dups=y` can inflate a response many times over). */
 export const CAR_ACCEPT = 'application/vnd.ipld.car;version=1;order=dfs;dups=n'
@@ -357,6 +359,8 @@ export async function gatedDownload(
   for (const [i, authorization] of headers.entries()) {
     const response = await doFetch(`${base}/download/${cid}`, {
       headers: { Authorization: authorization, ...(range != null && { Range: range }) },
+      // A redirect would carry the signed request to a host nobody chose.
+      redirect: 'error',
       ...(signal != null && { signal }),
     })
     if (response.status !== 403 || i === headers.length - 1) return response
@@ -513,17 +517,22 @@ function decodeSectionLength(bytes: Uint8Array): [number, number] {
  * Walk the section framing of the CAR at `carPath` without reading any block: the header must
  * be CARv1 and no section may exceed {@link MAX_BLOCK_BYTES} plus its CID. `@ipld/car` buffers
  * a whole section before parsing it, so a forged length would otherwise pull the rest of the
- * file into memory. One small read per section; the file is already capped in size.
+ * file into memory. A section cannot be empty and there are at most `maxSections`, so a CAR of
+ * millions of tiny sections is refused before it is indexed. One small read per section; the
+ * file is already capped in size.
  */
-async function checkFraming(carPath: string): Promise<void> {
+export async function checkFraming(carPath: string, maxSections = MAX_CAR_SECTIONS): Promise<void> {
   const file = await open(carPath, 'r')
   try {
     const { size } = await file.stat()
     const head = new Uint8Array(10)
     let offset = 0
+    let sections = 0
     while (offset < size) {
+      if (++sections > maxSections) throw new CarVerifyError(`the CAR holds more than ${maxSections} sections`)
       const { bytesRead } = await file.read(head, 0, head.length, offset)
       const [length, varintBytes] = decodeSectionLength(head.subarray(0, bytesRead))
+      if (length === 0) throw new CarVerifyError('a CAR section is empty')
       if (length > MAX_SECTION_BYTES) {
         throw new CarVerifyError(`a CAR section is ${length} bytes, more than the ${MAX_BLOCK_BYTES}-byte block limit`)
       }
@@ -608,10 +617,11 @@ export async function verifyCar(carPath: string, root: CID): Promise<void> {
 }
 
 /**
- * Check a stored piece from a gated `/download/`: a CARv1 rooted at `root` that holds every
- * block of the DAG, each hashing to its CID. Unlike {@link verifyCar} the order is free, since
- * `add` stores the piece leaves first with the root last. Extra blocks are ignored; nothing
- * reads them.
+ * Check a stored piece from a gated `/download/`: a CARv1 whose single header root is `root`
+ * byte for byte in its CIDv1 form (`add` stores roots as CIDv1, so `get Qm…` still works),
+ * holding every block of the DAG once, each hashing to its CID, and nothing else. Unlike {@link verifyCar} the order is free, since `add` stores the piece leaves first
+ * with the root last. A second section for the same block (say under its other CID version)
+ * or a section the DAG does not reach fails, so no reader can find bytes this walk did not hash.
  */
 export async function verifyStoredCar(carPath: string, root: CID): Promise<void> {
   let car: CarIndexedReader | undefined
@@ -620,8 +630,14 @@ export async function verifyStoredCar(carPath: string, root: CID): Promise<void>
     car = await CarIndexedReader.fromFile(carPath)
     const roots = await car.getRoots()
     const headerRoot = roots[0]
-    if (roots.length !== 1 || headerRoot == null || blockKey(CID.decode(headerRoot.bytes)) !== blockKey(root)) {
+    if (roots.length !== 1 || headerRoot == null || Buffer.compare(headerRoot.bytes, root.toV1().bytes) !== 0) {
       throw new CarVerifyError('the CAR is not rooted at the requested CID')
+    }
+    const sections = new Set<string>()
+    for await (const cid of car.cids()) {
+      const key = blockKey(CID.decode(cid.bytes))
+      if (sections.has(key)) throw new CarVerifyError(`block ${cid} appears twice in the CAR`)
+      sections.add(key)
     }
     const blocks = anyCidVersion(car)
     const seen = new Set<string>()
@@ -637,6 +653,9 @@ export async function verifyStoredCar(carPath: string, root: CID): Promise<void>
       }
       await assertHash(cid, block.bytes)
       stack.push(...linksOf(cid, block.bytes))
+    }
+    for (const key of sections) {
+      if (!seen.has(key)) throw new CarVerifyError('the CAR holds a block that is not part of the DAG')
     }
   } catch (error) {
     if (error instanceof CarVerifyError || error instanceof NotUnixfsError || error instanceof UnsupportedHashError) {

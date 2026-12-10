@@ -29,7 +29,7 @@ import { getBlockNumber } from 'viem/actions'
 import { EXIT_CODE_INCOMPLETE } from '../common/cli-errors.js'
 import { DEVNET_CHAIN_ID } from '../common/constants.js'
 import { NETWORK_CHAINS } from '../common/get-rpc-url.js'
-import { checkGroup } from '../common/group-key.js'
+import { checkGroup, shellArg } from '../common/group-key.js'
 import {
   decodeGrantText,
   GrantError,
@@ -187,7 +187,10 @@ async function savedGrants(
         })
       )
     } catch (error) {
-      if (!(error instanceof GrantError)) throw error
+      if (!(error instanceof GrantError)) {
+        for (const k of kept) k.key.fill(0)
+        throw error
+      }
       dropped.push(error.message)
     }
   }
@@ -205,9 +208,17 @@ async function saveGrant(
   path: string,
   chainId: number
 ): Promise<SavedSession> {
-  const { kept, dropped } = await savedGrants(session, chainId)
+  let saved: Awaited<ReturnType<typeof savedGrants>>
+  try {
+    // The Grants on disk now, not the snapshot's: another login may have saved one since it was read.
+    const onDisk = readSessionFile(path)?.groupKeyGrant
+    saved = await savedGrants(onDisk === undefined ? session : { ...session, groupKeyGrant: onDisk }, chainId)
+  } finally {
+    // Only the Grant's text is saved: its key is not needed, whatever happens.
+    opened.key.fill(0)
+  }
+  const { kept, dropped } = saved
   for (const k of kept) k.key.fill(0)
-  opened.key.fill(0)
   const otherKey = kept.filter((k) => k.groupKeyId !== opened.groupKeyId)
   // Refused before anything is written: a session key holds Grants of one group key, and the saved ones stay.
   if (otherKey.length > 0) {
@@ -247,10 +258,6 @@ function reportGrantPending(url: string, resume: string): void {
  * The command that resumes this login: `filecoin-pin login` with the --group and --delegation-depth it
  * asked for, which the session file doesn't keep. A plain rerun would ask for the whole group key instead.
  */
-/** A group path as one shell word: keysmith allows spaces and other characters inside a group name. */
-function shellArg(value: string): string {
-  return /^[\w./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`
-}
 
 function resumeCommand(request: GrantRequest): string {
   const parts = ['filecoin-pin login']

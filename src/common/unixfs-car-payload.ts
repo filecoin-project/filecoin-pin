@@ -205,7 +205,9 @@ export async function planCarPayload(
  * reads the same bytes again in order with {@link emitStreamPayload}.
  */
 export async function planStreamPayload(name: string, bytes: AsyncIterable<Uint8Array>): Promise<CarPayloadPlan> {
-  if (isUnsafeName(name)) throw new EncryptInputError(`Entry #1 is named "${name}", which cannot be restored safely`)
+  // The name is never written here; restore checks it against its own platform.
+  if (isUnsafeName(name, 'linux'))
+    throw new EncryptInputError(`Entry #1 is named "${name}", which cannot be restored safely`)
   const file: InputFile = { rel: name, abs: '', size: 0, mtimeNs: 0n, entry: 1 }
   const walk: InputWalk = { name, isDirectory: false, files: [file], dirs: [], skippedSymlinks: [], skippedSpecial: [] }
   return planWalk(walk, async function* () {
@@ -267,7 +269,7 @@ async function planWalk(
   }
   let lay: CarLayout
   try {
-    lay = layout(root, nodes)
+    lay = layout(root, nodes, 'linux')
   } catch {
     // layout's messages name paths; the walk has already rejected every name it could.
     throw new EncryptInputError('The input cannot be packed as an encrypted upload')

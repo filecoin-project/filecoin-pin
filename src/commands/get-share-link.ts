@@ -14,7 +14,7 @@ export const getShareLinkCommand = new Command('get-share-link')
 By default the link carries its own key: anyone with the link can open the upload. With
 --restricted, the link and an Access key (fak1_…) are printed: send them by different channels.
 Each link has its own key, so links are independent. A link shares this one upload, never the
-rest of its group key, and it never expires.
+rest of its group key. A link to a public upload never expires; a private upload's link does (below).
 
 A private upload (add --private) is served only on the authenticated path, so its link also
 carries a claim that lets the link's key fetch it, and the provider that served it here. It is

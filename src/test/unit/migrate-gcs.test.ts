@@ -405,6 +405,25 @@ describe('stageGcsObject with --encrypt', () => {
     expect(await readdir(dir)).toEqual([])
   })
 
+  it('stages an encrypted object within what the source reserves for it', async () => {
+    for (const size of [1, 2 ** 20 + 1, 3 * 2 ** 20 + 7]) {
+      const db = new MigrationDB(':memory:', 'test:0xabc')
+      db.addSources([{ url: 'gs://bk/x', size, generation: 'g1', crc32c: null }], target.ref.groupKeyId)
+      const source = gcsSource(db, fakeBucket({ x: randomBytes(size) }), target)
+      let counted = 0
+      let peak = 0
+      const onBytes = (d: number): void => {
+        counted += d
+        peak = Math.max(peak, counted)
+      }
+      await source.stage('gs://bk/x', dir, { onBytes })
+      const reserved = source.size?.('gs://bk/x') ?? 0
+      expect(counted).toBeLessThanOrEqual(reserved)
+      expect(peak).toBeLessThanOrEqual(reserved + (source.tempSize?.('gs://bk/x') ?? 0))
+      db.close()
+    }
+  })
+
   it('counts its temporary copy against the budget and removes it when the download fails', async () => {
     let peak = 0
     let counted = 0

@@ -3,10 +3,12 @@ import { CID } from 'multiformats/cid'
 import { sha256 } from 'multiformats/hashes/sha2'
 import { describe, expect, it } from 'vitest'
 import { migrateCommand } from '../../commands/migrate.js'
+import { MigrationDB } from '../../migrate/db.js'
 import {
   dedupeCids,
   MIGRATE_DATA_SET_METADATA,
   normalizeMigrateOptions,
+  registerListing,
   resolveMigratePaths,
 } from '../../migrate/migrate.js'
 import { DEFAULT_PACK_TARGET_BYTES, MAX_UPLOAD_BYTES } from '../../migrate/pack-cars.js'
@@ -152,5 +154,35 @@ describe('MIGRATE_DATA_SET_METADATA', () => {
 describe('migrateCommand', () => {
   it('answers to backup as well as migrate', () => {
     expect(migrateCommand.aliases()).toContain('backup')
+  })
+})
+
+describe('registerListing', () => {
+  const member = {
+    pieceCid: 'bafkzcibpiece',
+    rawSize: 100,
+    gateway: 'gcs',
+    url: 'gs://b/a.pdf',
+    memberCarPath: '/m/a.car',
+    memberSha256: 'sha',
+    cid: 'bafkreia',
+  }
+
+  it('fails an empty listing when the scope holds nothing to resume', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc:gs://b/')
+    expect(() => registerListing(db, 'gs://b/', [])).toThrow(/no objects found under gs:\/\/b\//)
+    db.close()
+  })
+
+  it('reconciles an empty listing and keeps staged work resumable', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc:gs://b/')
+    const listed = (name: string) => ({ url: `gs://b/${name}`, size: 10, generation: '1', crc32c: null })
+    registerListing(db, 'gs://b/', [listed('a.pdf'), listed('never.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', member)
+    // Both objects are deleted after an interrupted run.
+    registerListing(db, 'gs://b/', [])
+    expect(db.sources().map((s) => s.url)).toEqual(['gs://b/a.pdf'])
+    expect(db.donePiecesFreeForPacking().map((p) => p.cid)).toEqual(['bafkreia'])
+    db.close()
   })
 })

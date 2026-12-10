@@ -22,8 +22,8 @@ import {
   privateEnvelopeLabels,
   readEnvelopeLabels,
 } from '../common/envelope-labels.js'
-import { GRANT_LOGIN_COMMAND, ownerAuthorizations } from '../common/group-key.js'
-import { grantAuthorizations, loadGroupKeyGrants } from '../common/group-key-grant.js'
+import { GRANT_LOGIN_COMMAND } from '../common/group-key.js'
+import { loadGroupKeyGrants } from '../common/group-key-grant.js'
 import {
   type Authorizations,
   DISCOVERY_TIMEOUT_MS,
@@ -32,13 +32,17 @@ import {
   gatedDownload,
   ipniProviderUrls,
   NoProviderError,
+  ownProviderUrls,
   RESPONSE_TIMEOUT_MS,
+  reasonOf,
 } from '../common/ipfs-car-fetch.js'
 import { type CreatedShare, createShare, type ShareMode, type ShareSender } from '../common/share-link.js'
 import type { SynapseSetupConfig } from '../core/synapse/index.js'
-import { addressOf, ownProviders, readOnlySynapse } from '../get/get.js'
+import { addressOf, privateAccessOf, readOnlySynapse } from '../get/get.js'
 import { type CLIAuthOptions, getCLILogger, parseCLIAuth } from '../utils/cli-auth.js'
 import { cancel, createSpinner, intro, outro } from '../utils/cli-helpers.js'
+
+type ReadOnlySynapse = () => ReturnType<typeof readOnlySynapse>
 
 const SHARE_NEEDS_CREDENTIALS = `Sharing needs the owner wallet (set PRIVATE_KEY) or a session key with a group key Grant (run \`${GRANT_LOGIN_COMMAND}\`).`
 
@@ -61,29 +65,29 @@ async function findPrivateUpload(
   auth: SynapseSetupConfig,
   address: Address,
   chainId: number,
-  logger: Logger
+  logger: Logger,
+  synapse: ReadOnlySynapse
 ): Promise<{ labels: PieceMetadata; providers: string[]; target: string } | undefined> {
-  // The owner wallet authorizes itself; a session key presents its Grants.
-  let authorizations: Authorizations
-  const synapse = await readOnlySynapse(auth, address, logger)
-  if ('privateKey' in auth && auth.privateKey != null) {
-    authorizations = ownerAuthorizations(synapse, privateKeyToAccount(auth.privateKey), logger)
-  } else if ('sessionKey' in auth && auth.sessionKey != null) {
-    const session = { sessionKey: auth.sessionKey, walletAddress: auth.walletAddress }
-    authorizations = grantAuthorizations(session, chainId)
-  } else {
-    throw new Error(
-      '--piece needs the owner wallet (PRIVATE_KEY) or a session key holding a group key Grant (`filecoin-pin login --group <group>`)'
-    )
-  }
+  const authorizations = privateAccessOf(auth, address, logger, { chainId, synapse })
+  if (authorizations == null) throw new Error(SHARE_NEEDS_CREDENTIALS)
   // What the link will ask for, and what is read here: the piece if named, else the root.
   const target = piece ?? cid.toString()
-  const providers = [...new Set(await ownProviders(auth, address, logger, true))]
+  let providers: string[]
+  try {
+    providers = [...new Set(await ownProviderUrls(await synapse(), logger, true))]
+  } catch (error) {
+    // Unsearched private uploads: the upload is taken as public, unless --piece says it is private.
+    if (piece != null) throw new Error(`Could not list your private data sets: ${reasonOf(error)}`)
+    logger.warn({ reason: reasonOf(error) }, 'Private data set lookup failed')
+    return undefined
+  }
   // Two short ranged reads of the piece, verified against the root; the link names the provider
   // that served them, not every provider the sharer uses.
   for (const provider of providers) {
     try {
-      const labels = await privateEnvelopeLabels(cid, (range) => readRange(provider, target, authorizations, range))
+      const labels = await privateEnvelopeLabels(cid, (range, maxBytes) =>
+        readRange(provider, target, authorizations, range, maxBytes)
+      )
       return { labels, providers: [provider], target }
     } catch (error) {
       if (error instanceof NotEncryptedUploadError) throw error
@@ -122,43 +126,56 @@ async function findPrivateUpload(
   }
 }
 
-/** One `Range` of the piece at `<provider>/download/<cid>`, presenting each held Grant in turn. */
-async function readRange(
+/**
+ * One `Range` of the piece at `<provider>/download/<cid>`, presenting each held Grant in turn: a 206
+ * of at most `maxBytes`, counted as they arrive, whose `Content-Range` (when sent) spans the body.
+ */
+export async function readRange(
   provider: string,
   cid: string,
   authorizations: Authorizations,
-  range: string
+  range: string,
+  maxBytes: number
 ): Promise<Uint8Array> {
   const signal = AbortSignal.timeout(RESPONSE_TIMEOUT_MS)
   const response = await gatedDownload(fetch, provider, cid, authorizations, signal, range)
-  const length = Number(response.headers.get('content-length') ?? 0)
-  if (response.status !== 206 || length > MAX_RANGE_BYTES) {
+  if (response.status !== 206 || response.body == null) {
     await response.body?.cancel().catch(() => undefined)
-    throw new Error(response.status === 206 ? `a ${length}-byte range` : `HTTP ${response.status}`)
+    throw new Error(`HTTP ${response.status}`)
   }
-  return new Uint8Array(await response.arrayBuffer())
+  const contentRange = response.headers.get('content-range')
+  const span = contentRange == null ? undefined : /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(contentRange)
+  const spanBytes = span == null ? undefined : Number(span[2]) - Number(span[1]) + 1
+  if (contentRange != null && (spanBytes == null || spanBytes < 1 || spanBytes > maxBytes)) {
+    await response.body.cancel().catch(() => undefined)
+    throw new Error(`a range of ${contentRange}, more than the ${maxBytes} bytes asked for`)
+  }
+  const chunks: Uint8Array[] = []
+  let received = 0
+  // Leaving the loop early cancels the body.
+  for await (const chunk of response.body) {
+    received += chunk.length
+    if (received > maxBytes) throw new Error(`more than the ${maxBytes} bytes asked for`)
+    chunks.push(chunk)
+  }
+  if (spanBytes != null && received !== spanBytes) throw new Error(`${received} bytes for a range of ${contentRange}`)
+  return new Uint8Array(Buffer.concat(chunks))
 }
 
-/** No range asked for is larger: a first block and the CAR header. */
-const MAX_RANGE_BYTES = 4 * 1024 * 1024
-
 /** The envelope header's labels, read from providers found through IPNI and the sharer's IPFS-indexed data sets. */
-async function findEnvelopeLabels(
-  cid: CID,
-  auth: SynapseSetupConfig,
-  address: Address,
-  logger: Logger
-): Promise<PieceMetadata> {
+async function findEnvelopeLabels(cid: CID, logger: Logger, synapse: ReadOnlySynapse): Promise<PieceMetadata> {
   // A failed lookup only narrows the list; readEnvelopeLabels says if nothing is left.
   const [ipni, own] = await Promise.all([
     ipniProviderUrls(cid, { signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS) }).catch((error: unknown) => {
       logger.warn({ error }, 'IPNI lookup failed')
       return []
     }),
-    ownProviders(auth, address, logger).catch((error: unknown) => {
-      logger.warn({ error }, 'Data set provider lookup failed')
-      return []
-    }),
+    synapse()
+      .then((client) => ownProviderUrls(client, logger))
+      .catch((error: unknown) => {
+        logger.warn({ error }, 'Data set provider lookup failed')
+        return []
+      }),
   ])
   return readEnvelopeLabels(cid, [...new Set([...ipni, ...own])])
 }
@@ -179,15 +196,24 @@ export const shareReminder = (mode: ShareMode): string =>
     ? 'Anyone with the link can read this upload: send it only where that is acceptable'
     : 'Send the link and the Access key by different channels'
 
-/** A `--no-ipfs` upload: nothing finds its blocks by CID, so neither the viewer nor `get --share` could open a link to it. */
-export const NO_IPFS_SHARE =
-  'Content added with --no-ipfs cannot be shared: a Share link fetches it by its IPFS root CID'
+/**
+ * Why `add --no-ipfs` refuses `--get-share-link*`: nothing finds its blocks by root CID. A private
+ * upload can still be shared afterwards by its piece, which `get-share-link --piece` looks up.
+ */
+export const noIpfsShare = (isPrivate: boolean): string =>
+  isPrivate
+    ? "--get-share-link can't be used with --no-ipfs: share this private upload by its piece CID after upload, with `filecoin-pin get-share-link <root-cid> --piece <piece-cid>`"
+    : 'Content added with --no-ipfs cannot be shared: a Share link fetches it by its IPFS root CID'
 
-/** A `--private` upload: its pieces are not served on the open path a Share link reads (private share links: #821). */
 /** The link and its secret as plain lines, after the summary, so they copy cleanly. */
-export function printShare(share: CreatedShare): void {
+export function printShare(share: CreatedShare, isPrivate: boolean): void {
   console.log(`Share link:\n${share.link}`)
   if (share.accessKey != null) console.log(`\nAccess key:\n${share.accessKey}`)
+  // The web viewer does not open private links yet.
+  if (isPrivate) {
+    const accessKey = share.accessKey == null ? '' : ' --access-key <access-key>'
+    console.log(`\nThe recipient opens it with: filecoin-pin get --share <link>${accessKey}`)
+  }
 }
 
 export async function runGetShareLink(cidArg: string, options: GetShareLinkOptions): Promise<void> {
@@ -201,18 +227,39 @@ export async function runGetShareLink(cidArg: string, options: GetShareLinkOptio
       throw new Error(`Not an IPFS root CID: ${cidArg}`)
     }
     const mode: ShareMode = options.restricted === true ? 'restricted' : 'open'
+    const { piece } = options
+    if (piece != null) {
+      try {
+        CID.parse(piece)
+      } catch {
+        throw new Error(`Not a piece CID: ${piece}`)
+      }
+    }
     const auth = parseCLIAuth(options)
     const address = addressOf(auth)
-    // Owner and session credentials both name an address; shareSender refuses a view-only one.
-    if (address == null) throw new Error(SHARE_NEEDS_CREDENTIALS)
+    // Only the owner wallet or a session key can sign a share: refuse view-only credentials before any RPC.
+    const canShare =
+      ('privateKey' in auth && auth.privateKey != null) || ('sessionKey' in auth && auth.sessionKey != null)
+    if (address == null || !canShare) throw new Error(SHARE_NEEDS_CREDENTIALS)
     const logger = getCLILogger()
 
     spinner.start('Reading the envelope header...')
+    // One read-only client for the whole run, made when first needed.
+    let client: ReturnType<typeof readOnlySynapse> | undefined
+    const synapse: ReadOnlySynapse = () => {
+      client ??= readOnlySynapse(auth, address, logger)
+      return client
+    }
     // `--rpc-url` leaves the network to be probed.
-    const chainId = auth.chain?.id ?? (await readOnlySynapse(auth, address, logger)).chain.id
-    const { piece } = options
-    const found = (await findPrivateUpload(cid, piece, auth, address, chainId, logger)) ?? {
-      labels: await findEnvelopeLabels(cid, auth, address, logger),
+    const chainId =
+      auth.chain?.id ??
+      (
+        await synapse().catch((error: unknown) => {
+          throw new Error(`Could not reach the network: ${reasonOf(error)}`)
+        })
+      ).chain.id
+    const found = (await findPrivateUpload(cid, piece, auth, address, chainId, logger, synapse)) ?? {
+      labels: await findEnvelopeLabels(cid, logger, synapse),
       providers: undefined,
       target: undefined,
     }
@@ -230,7 +277,7 @@ export async function runGetShareLink(cidArg: string, options: GetShareLinkOptio
     spinner.stop(`${pc.green('✓')} Share link created`)
 
     outro(shareReminder(mode))
-    printShare(share)
+    printShare(share, found.target != null)
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     spinner.stop(`${pc.red('✗')} ${message}`)
