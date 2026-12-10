@@ -1084,6 +1084,37 @@ describe('runDirectUpload', () => {
     }
   })
 
+  it('stops on commit failures that land while a retry store is still running', async () => {
+    vi.useFakeTimers()
+    const { dir, db } = await dbAt('du-retry-fail-abort-store')
+    try {
+      seedBuilt(db, P1, join(dir, 'a.car'))
+      seedBuilt(db, P2, join(dir, 'b.car'))
+      seedBuilt(db, P3, join(dir, 'c.car'))
+      let release: () => void = () => undefined
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const { deps, calls } = fakeDeps({
+        failAllCommits: 'insufficient funds',
+        storeThrows: (cid, call) => (cid !== P1 && call === 1 ? new Error('socket hang up') : null),
+        storeGate: (cid, call) => (cid === P3 && call === 2 ? gate : undefined),
+      })
+      const run = runDirectUpload(db, OPTS, deps)
+      run.catch(() => undefined)
+
+      // The drain fails P1's commit on each provider; re-stored P2 reaching its deadline during P3's retry store is the third.
+      await vi.advanceTimersByTimeAsync(51 * 60_000)
+      expect(calls.storeSignals.get(P3)?.aborted).toBe(true)
+      release()
+      await expect(run).rejects.toThrow(/after 3 consecutive commit failures/)
+    } finally {
+      vi.useRealTimers()
+      db.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('aborts the running store and waits for it before rejecting on commit failures', async () => {
     vi.useFakeTimers()
     const { dir, db } = await dbAt('du-fail-abort-store')
