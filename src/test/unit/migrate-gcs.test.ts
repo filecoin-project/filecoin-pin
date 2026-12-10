@@ -16,6 +16,7 @@ import {
   carBytesBound,
   type GcsFetch,
   type GcsObject,
+  gcsHasObjects,
   gcsSource,
   listGcsObjects,
   parseGcsUrl,
@@ -127,6 +128,13 @@ describe('listGcsObjects', () => {
     const bucket = fakeBucket({ 'scans/': new Uint8Array(0), 'scans/a': new Uint8Array(1), empty: new Uint8Array(0) })
     const objects = await listAll({ bucket: 'bk', prefix: '' }, bucket)
     expect(objects.map((o) => o.url)).toEqual(['gs://bk/empty', 'gs://bk/scans/a'])
+  })
+
+  it('does not count an empty folder placeholder as an object', async () => {
+    const folder = { 'scans/': new Uint8Array(0) }
+    expect(await gcsHasObjects({ bucket: 'bk', prefix: '' }, fakeBucket(folder))).toBe(false)
+    const behind = fakeBucket({ ...folder, 'scans/a': new Uint8Array(1) })
+    expect(await gcsHasObjects({ bucket: 'bk', prefix: '' }, behind)).toBe(true)
   })
 
   it('resumes at the given object without asking for the pages before it', async () => {

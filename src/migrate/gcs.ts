@@ -72,6 +72,9 @@ interface ListPage {
   nextPageToken?: string
 }
 
+/** A console "folder" is an empty object named `.../`; it holds no data to back up. */
+const isFolder = (item: { name: string; size: string }): boolean => item.name.endsWith('/') && item.size === '0'
+
 /** One listing page, retried on 408, 429, 5xx and network errors, a cut-off body included. */
 async function listPage(url: string, source: { bucket: string; prefix: string }, fetchFn: GcsFetch): Promise<ListPage> {
   const where = `gs://${source.bucket}/${source.prefix}`
@@ -111,8 +114,7 @@ export async function* listGcsObjects(
     if (pageToken != null) params.set('pageToken', pageToken)
     const page = await listPage(`${API}/b/${encodeURIComponent(source.bucket)}/o?${params}`, source, fetchFn)
     yield (page.items ?? [])
-      // A console "folder" is an empty object named `.../`; it holds no data to back up.
-      .filter((item) => !(item.name.endsWith('/') && item.size === '0'))
+      .filter((item) => !isFolder(item))
       .map((item) => ({
         url: `${root}${item.name}`,
         size: Number(item.size),
@@ -123,11 +125,20 @@ export async function* listGcsObjects(
   } while (pageToken != null)
 }
 
-/** Whether the prefix lists anything, in one small request. */
+/** Whether the prefix lists any object, in one small request unless its first name is a folder. */
 export async function gcsHasObjects(source: { bucket: string; prefix: string }, fetchFn: GcsFetch): Promise<boolean> {
-  const params = new URLSearchParams({ prefix: source.prefix, fields: 'items(name),nextPageToken', maxResults: '1' })
+  const params = new URLSearchParams({
+    prefix: source.prefix,
+    fields: 'items(name,size),nextPageToken',
+    maxResults: '1',
+  })
   const page = await listPage(`${API}/b/${encodeURIComponent(source.bucket)}/o?${params}`, source, fetchFn)
-  return (page.items?.length ?? 0) > 0 || page.nextPageToken != null
+  const first = page.items?.[0]
+  if (first != null && !isFolder(first)) return true
+  if (first == null && page.nextPageToken == null) return false
+  // The first name is a folder placeholder: look past it.
+  for await (const objects of listGcsObjects(source, fetchFn)) if (objects.length > 0) return true
+  return false
 }
 
 /** Upper bound on an object's member CAR: header, plus a CID and length per 1 MiB leaf and a root link for each. */
