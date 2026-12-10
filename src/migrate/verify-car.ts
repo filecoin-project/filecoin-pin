@@ -113,6 +113,8 @@ export interface VerifyCarOptions {
    * bytes with one negative call before trying the next gateway.
    */
   onBytes?: ((delta: number) => void) | undefined
+  /** Like `onBytes`, for a temporary file that is gone before the member is recorded. */
+  onTempBytes?: ((delta: number) => void) | undefined
 }
 
 interface CarSink {
@@ -275,8 +277,8 @@ export function createFileSink(filePath: string): FileSink {
 export interface StagedMember {
   /** The CID as requested. */
   cid: string
-  /** PieceCID v2 of the member CAR. */
-  pieceCid: string
+  /** PieceCID v2 of the member CAR; null for a bucket object, whose CAR is built locally. */
+  pieceCid: string | null
   /** Member CAR byte length. */
   rawSize: number
   /** The gateway that served the verified CAR. */

@@ -507,7 +507,6 @@ export async function runDirectUpload(
         // path; reaching this is a query bug.
         throw new Error(`sub-piece ${next.subPieceCid} has no local CAR path`)
       }
-
       const storeTimer = new Timer()
       const abort = new AbortController()
       const storing = storeCar(primary, deps, next.carPath, next.subPieceCid, abort.signal)
@@ -572,6 +571,9 @@ export async function runDirectUpload(
       log.message(
         `retrying ${retries.length + missingSecondaries.length} piece(s) that did not land (attempt ${attempt + 1})`
       )
+      // Normal flush checks after every transfer, not only after the whole
+      // backlog: a long recovery pass must not age its own early re-stores past
+      // the GC window while later pieces are still transferring.
       for (const { ctx, subPieceCid } of missingSecondaries) {
         await pullToSecondary(db, primary, ctx, subPieceCid)
         await maybeFlush(false)
