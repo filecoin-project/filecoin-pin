@@ -253,6 +253,10 @@ export class MigrationDB {
         updated_at        TEXT NOT NULL,
         PRIMARY KEY (scope, provider_id)
       );
+      -- 3.0.0 kept the mode only on the sources rows, all of one mode per scope. Should a scope's
+      -- rows disagree anyway, max() settles on a group key over plain, not on an arbitrary row.
+      INSERT OR IGNORE INTO source_modes (scope, group_key_id)
+        SELECT scope, max(group_key_id) FROM sources GROUP BY scope;
     `)
   }
 
@@ -327,9 +331,31 @@ export class MigrationDB {
   }
 
   /**
+   * Record the mode this run lists the scope in and relabel the objects already registered.
+   * Throws as `assertSourceMode` does: only a scope with nothing staged changes mode.
+   */
+  recordSourceMode(groupKeyId?: string): void {
+    this.assertSourceMode(groupKeyId)
+    this.#transaction(() => this.#setSourceMode(groupKeyId))
+  }
+
+  #setSourceMode(groupKeyId?: string): void {
+    this.#db
+      .prepare(
+        `INSERT INTO source_modes (scope, group_key_id) VALUES (?, ?)
+         ON CONFLICT(scope) DO UPDATE SET group_key_id = excluded.group_key_id`
+      )
+      .run(this.scope, groupKeyId ?? null)
+    this.#db
+      .prepare('UPDATE sources SET group_key_id = ?2 WHERE scope = ?1 AND group_key_id IS NOT ?2')
+      .run(this.scope, groupKeyId ?? null)
+  }
+
+  /**
    * Register listed objects under `groupKeyId` (`--encrypt`) or none. Unchanged ones keep their CID;
-   * a new generation re-queues the import. Throws, registering nothing, if the scope holds any object
-   * recorded under another group key or the other `--encrypt` mode: its leftover work would ship with this run's.
+   * a new generation re-queues the import. Throws, registering nothing, if the scope has staged work
+   * under another group key or the other `--encrypt` mode: that work would ship with this run's.
+   * A scope with nothing staged moves to this run's mode, its registered objects with it.
    */
   addSources(
     objects: Array<{ url: string; size: number; generation: string; crc32c: string | null }>,
@@ -345,18 +371,7 @@ export class MigrationDB {
     const listed = this.#db.prepare('INSERT OR IGNORE INTO listed (scope, url) VALUES (?, ?)')
     const now = new Date().toISOString()
     this.#transaction(() => {
-      if (objects.length > 0) {
-        this.#db
-          .prepare(
-            `INSERT INTO source_modes (scope, group_key_id) VALUES (?, ?)
-             ON CONFLICT(scope) DO UPDATE SET group_key_id = excluded.group_key_id`
-          )
-          .run(this.scope, groupKeyId ?? null)
-        // Only a scope with nothing staged gets here in another mode.
-        this.#db
-          .prepare('UPDATE sources SET group_key_id = ?2 WHERE scope = ?1 AND group_key_id IS NOT ?2')
-          .run(this.scope, groupKeyId ?? null)
-      }
+      if (objects.length > 0) this.#setSourceMode(groupKeyId)
       for (const o of objects) {
         stmt.run(this.scope, o.url, o.size, o.generation, o.crc32c, groupKeyId ?? null, now)
         listed.run(this.scope, o.url)
