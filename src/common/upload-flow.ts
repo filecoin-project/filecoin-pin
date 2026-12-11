@@ -6,7 +6,14 @@
  */
 
 import { isCancel, multiselect } from '@clack/prompts'
-import { type CopyResult, type FailedAttempt, METADATA_KEYS, type Synapse, type UploadCosts } from '@filoz/synapse-sdk'
+import {
+  type CopyResult,
+  type FailedAttempt,
+  METADATA_KEYS,
+  type Synapse,
+  type TransformSourceUrl,
+  type UploadCosts,
+} from '@filoz/synapse-sdk'
 import type { CID } from 'multiformats/cid'
 import pc from 'picocolors'
 import type { Logger } from 'pino'
@@ -459,6 +466,13 @@ export interface UploadFlowOptions {
 
   /** Inject `withIPFSIndexing` into new or matched data sets (default true). */
   ipfsIndexing?: boolean
+
+  /**
+   * Rewrites the URL secondary providers pull each piece from, such as to add a grant so they can copy a
+   * private (`read: restricted`) piece from the primary's `/download`. Required for a private upload with
+   * more than one copy.
+   */
+  transformSourceUrl?: TransformSourceUrl
 }
 
 export interface UploadFlowResult extends SynapseUploadResult {
@@ -910,6 +924,7 @@ export async function performUpload(
     ...(options.metadata != null && { metadata: options.metadata }),
     ...(options.skipIpniVerification && { ipniValidation: { enabled: false } }),
     ...(options.ipfsIndexing != null && { ipfsIndexing: options.ipfsIndexing }),
+    ...(options.transformSourceUrl != null && { transformSourceUrl: options.transformSourceUrl }),
     onProgress(event) {
       switch (event.type) {
         case 'uploadProgress': {
