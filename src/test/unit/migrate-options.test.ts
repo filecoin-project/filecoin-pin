@@ -221,4 +221,15 @@ describe('registerListing', () => {
     expect(urls(db)).toEqual(now.map((name) => `gs://b/${name}`))
     db.close()
   })
+
+  it('records the mode of a run whose resumed listing comes back empty', async () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc:gs://b/')
+    await expect(registerListing(db, 'gs://b/', gcs, fakeListing(['a', 'b', 'c'], 1).fetchFn)).rejects.toThrow(/403/)
+    // The listing stopped at `b`; `b` and `c` are deleted and the next run adds --encrypt.
+    const key = `0x${'aa'.repeat(16)}`
+    expect(await registerListing(db, 'gs://b/', gcs, fakeListing(['a']).fetchFn, key)).toBe(2)
+    expect(db.sources().map((s) => s.groupKeyId)).toEqual([key, key])
+    expect(() => db.assertSourceMode(key, true)).not.toThrow()
+    db.close()
+  })
 })

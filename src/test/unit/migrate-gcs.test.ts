@@ -4,6 +4,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { gzipSync } from 'node:zlib'
 import { deriveGroupKey, type WriteTarget, writeTarget } from '@filoz/keysmith'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -972,5 +973,58 @@ describe('MigrationDB object sources', () => {
       `source was migrated with --encrypt under group key ${KEY_A}`
     )
     db.close()
+  })
+
+  it('keeps the mode a 3.0.0 database recorded only on its objects', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'fp-gcs-old-db-'))
+    try {
+      // The 3.0.0 schema of the two tables the mode check reads: there is no source_modes table.
+      const old = new DatabaseSync(join(dir, 'migrate.db'))
+      old.exec(`
+        CREATE TABLE pieces (
+          scope TEXT NOT NULL, cid TEXT NOT NULL, piece_cid TEXT, raw_size INTEGER, gateway TEXT, url TEXT,
+          member_car_path TEXT, member_sha256 TEXT, status TEXT NOT NULL DEFAULT 'pending', error TEXT,
+          failure_category TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (scope, cid)
+        );
+        CREATE TABLE sources (
+          scope TEXT NOT NULL, url TEXT NOT NULL, size INTEGER NOT NULL, generation TEXT NOT NULL, crc32c TEXT,
+          cid TEXT, cid_generation TEXT, error TEXT, failure_category TEXT, group_key_id TEXT,
+          updated_at TEXT NOT NULL, PRIMARY KEY (scope, url)
+        );
+      `)
+      const piece = old.prepare(
+        `INSERT INTO pieces (scope, cid, gateway, status, updated_at) VALUES (?, 'bafkreia', 'gcs', 'done', 'then')`
+      )
+      const source = old.prepare(
+        `INSERT INTO sources (scope, url, size, generation, cid, cid_generation, group_key_id, updated_at)
+         VALUES (?, ?, 10, 'gen-1', 'bafkreia', 'gen-1', ?, 'then')`
+      )
+      for (const scope of ['encrypted', 'plain', 'mixed']) piece.run(scope)
+      source.run('encrypted', 'gs://b/a.pdf', KEY_A)
+      source.run('plain', 'gs://b/a.pdf', null)
+      // 3.0.0 could not write this one; a scope whose objects disagree keeps the encrypted mode.
+      source.run('mixed', 'gs://b/a.pdf', null)
+      source.run('mixed', 'gs://b/b.pdf', KEY_A)
+      old.close()
+
+      const plainRefusal = /source was migrated without --encrypt/
+      const encryptedRefusal = `source was migrated with --encrypt under group key ${KEY_A}`
+      for (const scope of ['encrypted', 'mixed']) {
+        const db = new MigrationDB(join(dir, 'migrate.db'), scope)
+        const before = db.sources()
+        expect(() => db.addSources([obj('new.pdf')])).toThrow(encryptedRefusal)
+        expect(() => db.assertSourceMode(undefined, true)).toThrow(encryptedRefusal)
+        expect(db.sources()).toEqual(before)
+        db.addSources([obj('new.pdf')], KEY_A)
+        db.close()
+      }
+      const db = new MigrationDB(join(dir, 'migrate.db'), 'plain')
+      expect(() => db.addSources([obj('new.pdf')], KEY_A)).toThrow(plainRefusal)
+      expect(db.sources().map((s) => [s.url, s.groupKeyId])).toEqual([['gs://b/a.pdf', null]])
+      db.addSources([obj('new.pdf')])
+      db.close()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })
