@@ -1,5 +1,17 @@
 # Changelog
 
+## [3.0.1](https://github.com/filecoin-project/filecoin-pin/compare/v3.0.0...v3.0.1) (2026-12-11)
+
+
+### Chores
+
+* **deps:** bump actions/add-to-project from 2.0.0 to 2.0.1 ([#853](https://github.com/filecoin-project/filecoin-pin/issues/853)) ([e7f80fe](https://github.com/filecoin-project/filecoin-pin/commit/e7f80fe2d538e1b1a5c5e57abad2f5a446298e8b))
+* **deps:** bump amannn/action-semantic-pull-request ([f7b015c](https://github.com/filecoin-project/filecoin-pin/commit/f7b015c3528ed07f814d86e5dba3acb404673882))
+* **deps:** bump amannn/action-semantic-pull-request from 6.1.1 to 6.1.4 ([#854](https://github.com/filecoin-project/filecoin-pin/issues/854)) ([f7b015c](https://github.com/filecoin-project/filecoin-pin/commit/f7b015c3528ed07f814d86e5dba3acb404673882))
+* **deps:** bump pnpm/action-setup from 6.1.0 to 6.1.1 ([#852](https://github.com/filecoin-project/filecoin-pin/issues/852)) ([2756240](https://github.com/filecoin-project/filecoin-pin/commit/27562407cd3e465ec666246a43029096828c97ec))
+* **deps:** bump pnpm/action-setup from 6.1.0 to 6.1.1 in /upload-action ([#855](https://github.com/filecoin-project/filecoin-pin/issues/855)) ([22d108f](https://github.com/filecoin-project/filecoin-pin/commit/22d108f8f2c42703e41af5e7a153ecc4521d4c1e))
+* **deps:** bump pnpm/action-setup in /upload-action ([22d108f](https://github.com/filecoin-project/filecoin-pin/commit/22d108f8f2c42703e41af5e7a153ecc4521d4c1e))
+
 ## [3.0.0](https://github.com/filecoin-project/filecoin-pin/compare/v2.4.0...v3.0.0) (2026-12-10)
 
 
