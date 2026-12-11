@@ -4,6 +4,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { gzipSync } from 'node:zlib'
 import { deriveGroupKey, type WriteTarget, writeTarget } from '@filoz/keysmith'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -906,11 +907,12 @@ describe('MigrationDB object sources', () => {
 
   it('refuses to switch an object between plain and encrypted, registering nothing', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
-    db.addSources([obj('a.pdf')])
-    const refusal = /gs:\/\/b\/a\.pdf was migrated without --encrypt.*re-run it that way$/
+    db.addSources([obj('a.pdf'), obj('staged.pdf')])
+    db.recordSourceSuccess('gs://b/staged.pdf', { ...MEMBER, cid: 'bafkreis' })
+    const refusal = /source was migrated without --encrypt.*re-run it that way$/
     expect(() => db.assertSourceMode(KEY_A)).toThrow(refusal)
     expect(() => db.addSources([obj('new.pdf'), obj('a.pdf')], KEY_A)).toThrow(refusal)
-    expect(db.sources().map((s) => s.url)).toEqual(['gs://b/a.pdf'])
+    expect(db.sources().map((s) => s.url)).toEqual(['gs://b/a.pdf', 'gs://b/staged.pdf'])
     db.close()
   })
 
@@ -919,8 +921,40 @@ describe('MigrationDB object sources', () => {
     db.addSources([obj('a.pdf')])
     db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
     db.finishListing()
-    expect(() => db.addSources([obj('new.pdf')], KEY_A)).toThrow(/gs:\/\/b\/a\.pdf was migrated without --encrypt/)
+    expect(() => db.addSources([obj('new.pdf')], KEY_A)).toThrow(/source was migrated without --encrypt/)
     expect(db.donePiecesFreeForPacking().map((p) => p.cid)).toEqual(['bafkreia'])
+    db.close()
+  })
+
+  it("refuses the other mode while a replaced version's staged member is left and no object is", () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    list(db, [obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    list(db, [obj('a.pdf', 'gen-new')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreib' })
+    db.resetPieceToPending('bafkreib')
+    db.finishListing()
+    expect(db.sources()).toEqual([])
+    expect(db.donePiecesFreeForPacking().map((p) => p.cid)).toEqual(['bafkreia'])
+    expect(() => db.addSources([obj('new.pdf')], KEY_A)).toThrow(/source was migrated without --encrypt/)
+    db.close()
+  })
+
+  it('refuses to stage an object in the other mode than its scope was recorded in', async () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')], KEY_A)
+    const stage = gcsSource(db, fakeBucket({})).stage('gs://b/a.pdf', '/nonexistent', {})
+    await expect(stage).rejects.toThrow(`source was migrated with --encrypt under group key ${KEY_A}`)
+    db.close()
+  })
+
+  it('lets a source switch mode while nothing of it is staged', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.addSources([obj('a.pdf'), obj('b.pdf')], KEY_A)
+    expect(db.sources().map((s) => s.groupKeyId)).toEqual([KEY_A, KEY_A])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    expect(() => db.addSources([obj('a.pdf')])).toThrow(/source was migrated with --encrypt/)
     db.close()
   })
 
@@ -934,9 +968,63 @@ describe('MigrationDB object sources', () => {
   it('refuses to move an object to another group key', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc')
     db.addSources([obj('a.pdf')], KEY_A)
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
     expect(() => db.addSources([obj('a.pdf')], KEY_B)).toThrow(
-      `gs://b/a.pdf was migrated with --encrypt under group key ${KEY_A}`
+      `source was migrated with --encrypt under group key ${KEY_A}`
     )
     db.close()
+  })
+
+  it('keeps the mode a 3.0.0 database recorded only on its objects', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'fp-gcs-old-db-'))
+    try {
+      // The 3.0.0 schema of the two tables the mode check reads: there is no source_modes table.
+      const old = new DatabaseSync(join(dir, 'migrate.db'))
+      old.exec(`
+        CREATE TABLE pieces (
+          scope TEXT NOT NULL, cid TEXT NOT NULL, piece_cid TEXT, raw_size INTEGER, gateway TEXT, url TEXT,
+          member_car_path TEXT, member_sha256 TEXT, status TEXT NOT NULL DEFAULT 'pending', error TEXT,
+          failure_category TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (scope, cid)
+        );
+        CREATE TABLE sources (
+          scope TEXT NOT NULL, url TEXT NOT NULL, size INTEGER NOT NULL, generation TEXT NOT NULL, crc32c TEXT,
+          cid TEXT, cid_generation TEXT, error TEXT, failure_category TEXT, group_key_id TEXT,
+          updated_at TEXT NOT NULL, PRIMARY KEY (scope, url)
+        );
+      `)
+      const piece = old.prepare(
+        `INSERT INTO pieces (scope, cid, gateway, status, updated_at) VALUES (?, 'bafkreia', 'gcs', 'done', 'then')`
+      )
+      const source = old.prepare(
+        `INSERT INTO sources (scope, url, size, generation, cid, cid_generation, group_key_id, updated_at)
+         VALUES (?, ?, 10, 'gen-1', 'bafkreia', 'gen-1', ?, 'then')`
+      )
+      for (const scope of ['encrypted', 'plain', 'mixed']) piece.run(scope)
+      source.run('encrypted', 'gs://b/a.pdf', KEY_A)
+      source.run('plain', 'gs://b/a.pdf', null)
+      // 3.0.0 could not write this one; a scope whose objects disagree keeps the encrypted mode.
+      source.run('mixed', 'gs://b/a.pdf', null)
+      source.run('mixed', 'gs://b/b.pdf', KEY_A)
+      old.close()
+
+      const plainRefusal = /source was migrated without --encrypt/
+      const encryptedRefusal = `source was migrated with --encrypt under group key ${KEY_A}`
+      for (const scope of ['encrypted', 'mixed']) {
+        const db = new MigrationDB(join(dir, 'migrate.db'), scope)
+        const before = db.sources()
+        expect(() => db.addSources([obj('new.pdf')])).toThrow(encryptedRefusal)
+        expect(() => db.assertSourceMode(undefined, true)).toThrow(encryptedRefusal)
+        expect(db.sources()).toEqual(before)
+        db.addSources([obj('new.pdf')], KEY_A)
+        db.close()
+      }
+      const db = new MigrationDB(join(dir, 'migrate.db'), 'plain')
+      expect(() => db.addSources([obj('new.pdf')], KEY_A)).toThrow(plainRefusal)
+      expect(db.sources().map((s) => [s.url, s.groupKeyId])).toEqual([['gs://b/a.pdf', null]])
+      db.addSources([obj('new.pdf')])
+      db.close()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })
