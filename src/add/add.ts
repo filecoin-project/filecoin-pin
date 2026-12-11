@@ -508,6 +508,8 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
       requestedCopies,
       copies: uploadResult.copies,
       failedAttempts: uploadResult.failedAttempts,
+      ipni: uploadResult.ipni,
+      ...(uploadResult.shareUrl != null && { shareUrl: uploadResult.shareUrl }),
     }
 
     // Without IPFS indexing a provider has no index from the root to the private piece, so it is read by piece.
