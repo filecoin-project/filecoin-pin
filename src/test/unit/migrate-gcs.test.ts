@@ -1,0 +1,942 @@
+import { createHash, randomBytes } from 'node:crypto'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
+import { gzipSync } from 'node:zlib'
+import { deriveGroupKey, type WriteTarget, writeTarget } from '@filoz/keysmith'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { decryptToDirectory } from '../../common/encryption.js'
+import { ownerKeyResolver } from '../../common/group-key.js'
+import { createCarFromPath } from '../../core/unixfs/car-builder.js'
+import { MigrationDB } from '../../migrate/db.js'
+import {
+  adcFetch,
+  carBytesBound,
+  type GcsFetch,
+  type GcsObject,
+  gcsHasObjects,
+  gcsSource,
+  listGcsObjects,
+  parseGcsUrl,
+  rawGet,
+  stageGcsObject,
+} from '../../migrate/gcs.js'
+import { sourceGroupKeyId } from '../../migrate/migrate.js'
+import { GROUP_KEY, OWNER } from '../fixtures/group-key-grants.js'
+
+const adc = vi.hoisted(() => ({
+  headers: { authorization: 'Bearer token' } as Record<string, string>,
+  loadError: undefined as Error | undefined,
+}))
+vi.mock('google-auth-library', () => ({
+  GoogleAuth: class {
+    getClient = async () => {
+      if (adc.loadError != null) throw adc.loadError
+    }
+    getRequestHeaders = async () => new Headers(adc.headers)
+  },
+}))
+
+const MEMBER = {
+  pieceCid: 'bafkzcibpiece',
+  rawSize: 100,
+  gateway: 'gcs',
+  url: 'gs://b/a.pdf',
+  memberCarPath: '/tmp/a.car',
+  memberSha256: 'aa'.repeat(32),
+}
+
+/** A fake JSON API: listing pages of `pageSize`, media reads by object name. */
+function fakeBucket(objects: Record<string, Uint8Array<ArrayBuffer>>, pageSize = 2): GcsFetch {
+  const names = Object.keys(objects).sort()
+  return async (url) => {
+    const u = new URL(url)
+    const media = u.pathname.match(/^\/storage\/v1\/b\/([^/]+)\/o\/(.+)$/)
+    if (media != null) {
+      const bytes = objects[decodeURIComponent(media[2] ?? '')]
+      return bytes == null ? new Response('missing', { status: 404 }) : new Response(bytes)
+    }
+    const prefix = u.searchParams.get('prefix') ?? ''
+    const offset = u.searchParams.get('startOffset') ?? ''
+    const size = Number(u.searchParams.get('maxResults') ?? pageSize)
+    const matching = names.filter((n) => n.startsWith(prefix) && n >= offset)
+    const start = Number(u.searchParams.get('pageToken') ?? 0)
+    const page = matching.slice(start, start + size)
+    const next = start + size < matching.length ? String(start + size) : undefined
+    return Response.json({
+      items: page.map((name) => ({
+        name,
+        size: String(objects[name]?.length),
+        generation: `gen-${name}`,
+        ...(!name.startsWith('cmek-') && { crc32c: `crc-${name}` }),
+      })),
+      ...(next != null && { nextPageToken: next }),
+    })
+  }
+}
+
+async function listPages(source: { bucket: string; prefix: string }, fetchFn: GcsFetch, after?: string) {
+  const pages: GcsObject[][] = []
+  for await (const page of listGcsObjects(source, fetchFn, after)) pages.push(page)
+  return pages
+}
+const listAll = async (source: { bucket: string; prefix: string }, fetchFn: GcsFetch) =>
+  (await listPages(source, fetchFn)).flat()
+
+/** A complete listing of `objects`. */
+function list(db: MigrationDB, objects: Parameters<MigrationDB['addSources']>[0]): void {
+  db.addSources(objects)
+  db.finishListing()
+}
+
+describe('parseGcsUrl', () => {
+  it('splits a gs:// URL into bucket and prefix', () => {
+    expect(parseGcsUrl('gs://county-a')).toEqual({ bucket: 'county-a', prefix: '' })
+    expect(parseGcsUrl('gs://county-a/scans/2024/')).toEqual({ bucket: 'county-a', prefix: 'scans/2024/' })
+  })
+
+  it('keeps line separators in an object name', () => {
+    expect(parseGcsUrl('gs://county-a/a\u2028b')).toEqual({ bucket: 'county-a', prefix: 'a\u2028b' })
+  })
+
+  it('returns null for anything else, so the argument reads as a CID list file', () => {
+    expect(parseGcsUrl('cids.txt')).toBeNull()
+    expect(parseGcsUrl('s3://bucket')).toBeNull()
+  })
+})
+
+describe('listGcsObjects', () => {
+  it('follows page tokens and keeps the prefix', async () => {
+    const enc = new TextEncoder()
+    const bucket = fakeBucket({
+      'a/1': enc.encode('1'),
+      'a/2': enc.encode('22'),
+      'a/3': enc.encode('333'),
+      b: enc.encode('x'),
+    })
+    const objects = await listAll({ bucket: 'bk', prefix: 'a/' }, bucket)
+    expect(objects).toEqual([
+      { url: 'gs://bk/a/1', size: 1, generation: 'gen-a/1', crc32c: 'crc-a/1' },
+      { url: 'gs://bk/a/2', size: 2, generation: 'gen-a/2', crc32c: 'crc-a/2' },
+      { url: 'gs://bk/a/3', size: 3, generation: 'gen-a/3', crc32c: 'crc-a/3' },
+    ])
+  })
+
+  it('skips empty folder placeholders, which import under the upload floor', async () => {
+    const bucket = fakeBucket({ 'scans/': new Uint8Array(0), 'scans/a': new Uint8Array(1), empty: new Uint8Array(0) })
+    const objects = await listAll({ bucket: 'bk', prefix: '' }, bucket)
+    expect(objects.map((o) => o.url)).toEqual(['gs://bk/empty', 'gs://bk/scans/a'])
+  })
+
+  it('does not count an empty folder placeholder as an object', async () => {
+    const folder = { 'scans/': new Uint8Array(0) }
+    expect(await gcsHasObjects({ bucket: 'bk', prefix: '' }, fakeBucket(folder))).toBe(false)
+    const behind = fakeBucket({ ...folder, 'scans/a': new Uint8Array(1) })
+    expect(await gcsHasObjects({ bucket: 'bk', prefix: '' }, behind)).toBe(true)
+  })
+
+  it('resumes at the given object without asking for the pages before it', async () => {
+    const one = new Uint8Array(1)
+    const bucket = fakeBucket({ a: one, b: one, c: one, d: one, e: one })
+    const offsets: Array<string | null> = []
+    const counted: GcsFetch = (url) => {
+      offsets.push(new URL(url).searchParams.get('startOffset'))
+      return bucket(url)
+    }
+    const pages = await listPages({ bucket: 'bk', prefix: '' }, counted, 'gs://bk/c')
+    expect(pages.map((page) => page.map((o) => o.url))).toEqual([['gs://bk/c', 'gs://bk/d'], ['gs://bk/e']])
+    expect(offsets).toEqual(['c', 'c'])
+  })
+
+  it('reports the API error message, not the whole JSON body', async () => {
+    const body = JSON.stringify({ error: { code: 403, message: 'no storage.objects.list access', errors: [{}] } })
+    const refused: GcsFetch = async () => new Response(body, { status: 403 })
+    await expect(listAll({ bucket: 'bk', prefix: '' }, refused)).rejects.toThrow(
+      /^listing gs:\/\/bk\/ failed: HTTP 403 no storage.objects.list access$/
+    )
+  })
+
+  it('names the bucket when the listing is refused', async () => {
+    const refused: GcsFetch = async () => new Response('denied', { status: 403 })
+    await expect(listAll({ bucket: 'bk', prefix: '' }, refused)).rejects.toThrow(/gs:\/\/bk.*403/)
+  })
+
+  it('retries a listing page that failed with a server error', async () => {
+    const bucket = fakeBucket({ a: new Uint8Array(1), b: new Uint8Array(1), c: new Uint8Array(1) })
+    let calls = 0
+    const flaky: GcsFetch = async (url) => (++calls === 2 ? new Response('busy', { status: 503 }) : bucket(url))
+    vi.useFakeTimers()
+    try {
+      const listing = listAll({ bucket: 'bk', prefix: '' }, flaky)
+      await vi.runAllTimersAsync()
+      expect((await listing).map((o) => o.url)).toEqual(['gs://bk/a', 'gs://bk/b', 'gs://bk/c'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([403, 404])('fails a %i listing on the first attempt', async (status) => {
+    let calls = 0
+    const refused: GcsFetch = async () => {
+      calls++
+      return new Response('no', { status })
+    }
+    await expect(listAll({ bucket: 'bk', prefix: '' }, refused)).rejects.toThrow(new RegExp(`HTTP ${status}`))
+    expect(calls).toBe(1)
+  })
+
+  it('retries a 408 and waits the Retry-After it was given', async () => {
+    const bucket = fakeBucket({ a: new Uint8Array(1) })
+    let calls = 0
+    const slow: GcsFetch = async (url) =>
+      ++calls === 1 ? new Response('slow', { status: 408, headers: { 'retry-after': '7' } }) : bucket(url)
+    vi.useFakeTimers()
+    try {
+      const listing = listAll({ bucket: 'bk', prefix: '' }, slow)
+      await vi.advanceTimersByTimeAsync(6999)
+      expect(calls).toBe(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect((await listing).map((o) => o.url)).toEqual(['gs://bk/a'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('names the bucket when the listing cannot connect', async () => {
+    let calls = 0
+    const unreachable: GcsFetch = async () => {
+      calls++
+      throw new TypeError('fetch failed', { cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }) })
+    }
+    vi.useFakeTimers()
+    try {
+      const listing = expect(listAll({ bucket: 'bk', prefix: 'p/' }, unreachable)).rejects.toThrow(
+        /^listing gs:\/\/bk\/p\/ failed: ECONNRESET$/
+      )
+      await vi.runAllTimersAsync()
+      await listing
+      expect(calls).toBe(5)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('gives up on a 429 that never clears after five attempts', async () => {
+    let calls = 0
+    const throttled: GcsFetch = async () => {
+      calls++
+      return new Response('slow down', { status: 429 })
+    }
+    vi.useFakeTimers()
+    try {
+      const listing = expect(listAll({ bucket: 'bk', prefix: '' }, throttled)).rejects.toThrow(/HTTP 429/)
+      await vi.runAllTimersAsync()
+      await listing
+      expect(calls).toBe(5)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('retries a page whose body is cut off mid-read', async () => {
+    const bucket = fakeBucket({ a: new Uint8Array(1) })
+    let calls = 0
+    const cut: GcsFetch = async (url) => {
+      if (++calls > 1) return bucket(url)
+      const body = new ReadableStream({ start: (c) => c.error(new TypeError('terminated')) })
+      return new Response(body, { status: 200 })
+    }
+    vi.useFakeTimers()
+    try {
+      const listing = listAll({ bucket: 'bk', prefix: '' }, cut)
+      await vi.runAllTimersAsync()
+      expect((await listing).map((o) => o.url)).toEqual(['gs://bk/a'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('fails before any request when Application Default Credentials cannot load', async () => {
+    adc.loadError = new Error('Could not load the default credentials')
+    try {
+      await expect(adcFetch()).rejects.toThrow(/Could not load the default credentials/)
+    } finally {
+      adc.loadError = undefined
+    }
+  })
+
+  it('lists an object that has no crc32c, as CMEK-encrypted objects do', async () => {
+    const bucket = fakeBucket({ 'cmek-1': new Uint8Array(4) })
+    expect(await listAll({ bucket: 'bk', prefix: '' }, bucket)).toEqual([
+      { url: 'gs://bk/cmek-1', size: 4, generation: 'gen-cmek-1', crc32c: null },
+    ])
+  })
+})
+
+describe('stageGcsObject', () => {
+  let dir: string
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'fp-gcs-'))
+  })
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  it('stages no more than the reservation bound for an object of the listed size', async () => {
+    for (const size of [0, 1, 2 ** 20, 2 ** 20 + 1, 3 * 2 ** 20 + 7]) {
+      let counted = 0
+      await stageGcsObject(
+        'gs://bk/x',
+        dir,
+        { onBytes: (d) => (counted += d) },
+        fakeBucket({ x: randomBytes(size) }),
+        'g1'
+      )
+      expect(counted).toBeLessThanOrEqual(carBytesBound(size))
+    }
+  })
+
+  it('imports an object to the same root CID `add` gives the same bytes', async () => {
+    const bytes = new Uint8Array(3 * 1024 * 1024).map((_, i) => i % 251)
+    const local = join(dir, 'scan.tiff')
+    await writeFile(local, bytes)
+    const added = await createCarFromPath(local, { tempDir: dir })
+    const bucket = fakeBucket({ 'scans/scan.tiff': bytes })
+
+    let counted = 0
+    const member = await stageGcsObject(
+      'gs://bk/scans/scan.tiff',
+      dir,
+      { onBytes: (d) => (counted += d) },
+      bucket,
+      'g1'
+    )
+
+    expect(member.cid).toBe(added.rootCid.toString())
+    expect(member.url).toBe('gs://bk/scans/scan.tiff')
+    expect(member.rawSize).toBe((await readFile(member.memberCarPath)).length)
+    expect(counted).toBe(member.rawSize)
+  })
+
+  it('hashes the built CAR once for resume and skips the member commitment nothing reads', async () => {
+    const member = await stageGcsObject('gs://bk/a', dir, {}, fakeBucket({ a: randomBytes(3 * 2 ** 20) }), 'g1')
+    const onDisk = await readFile(member.memberCarPath)
+    expect(member.memberSha256).toBe(createHash('sha256').update(onDisk).digest('hex'))
+    expect(member.pieceCid).toBeNull()
+  })
+
+  /** A bucket whose one object streams `chunks`, then errors when `fail` is set. */
+  function streamingBucket(chunks: Uint8Array[], onPull: () => void, fail = false): GcsFetch {
+    return async () => {
+      let i = 0
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            onPull()
+            const chunk = chunks[i++]
+            if (chunk != null) controller.enqueue(chunk)
+            else if (fail) controller.error(new Error('connection reset'))
+            else controller.close()
+          },
+        })
+      )
+    }
+  }
+
+  it('counts bytes while the import is still reading the object', async () => {
+    let counted = 0
+    const countedAtPull: number[] = []
+    const chunks = [new Uint8Array(1000).fill(1), new Uint8Array(1000).fill(2)]
+    const bucket = streamingBucket(chunks, () => countedAtPull.push(counted))
+    await stageGcsObject('gs://bk/a', dir, { onBytes: (d) => (counted += d) }, bucket, 'g1')
+    expect(countedAtPull.at(-1)).toBeGreaterThan(0)
+  })
+
+  it('frees its bytes and its temp CAR when the import fails', async () => {
+    let counted = 0
+    const bucket = streamingBucket([new Uint8Array(3 * 1024 * 1024).fill(7)], () => undefined, true)
+    await expect(stageGcsObject('gs://bk/a', dir, { onBytes: (d) => (counted += d) }, bucket, 'g1')).rejects.toThrow(
+      /connection reset/
+    )
+    expect(counted).toBe(0)
+    expect(await readdir(dir)).toEqual([])
+  })
+
+  it('stops the import as soon as the budget refuses more bytes', async () => {
+    let counted = 0
+    let pulls = 0
+    const chunks = Array.from({ length: 10 }, () => new Uint8Array(1000))
+    const bucket = streamingBucket(chunks, () => pulls++)
+    const onBytes = (d: number): void => {
+      counted += d
+      if (d > 0 && counted > 2500) throw new Error('budget exhausted')
+    }
+    await expect(stageGcsObject('gs://bk/a', dir, { onBytes }, bucket, 'g1')).rejects.toThrow(/budget exhausted/)
+    expect(pulls).toBeLessThan(10)
+    expect(counted).toBe(0)
+    expect(await readdir(dir)).toEqual([])
+  })
+
+  it('downloads the generation that was listed, not whatever is current', async () => {
+    const requested: string[] = []
+    const bucket: GcsFetch = async (url) => {
+      requested.push(url)
+      return new Response(new Uint8Array(8))
+    }
+    await stageGcsObject('gs://bk/a', dir, {}, bucket, '1700000000000001')
+    expect(new URL(requested[0] ?? '').searchParams.get('generation')).toBe('1700000000000001')
+  })
+
+  it('fails as source_not_found when the object is gone', async () => {
+    const bucket = fakeBucket({})
+    await expect(stageGcsObject('gs://bk/gone', dir, {}, bucket, 'g1')).rejects.toMatchObject({
+      category: 'source_not_found',
+    })
+  })
+})
+
+describe('stageGcsObject with --encrypt', () => {
+  let dir: string
+  let target: WriteTarget
+  beforeAll(async () => {
+    const { groupKey: kk, descriptor } = await deriveGroupKey(OWNER, { owner: OWNER.address, groupKeyId: GROUP_KEY })
+    target = writeTarget(descriptor, kk)
+  })
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'fp-gcs-enc-'))
+  })
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  it('restores the exact object bytes the way add --encrypt content is restored', async () => {
+    const bytes = randomBytes(3 * 1024 * 1024 + 17)
+    const bucket = fakeBucket({ 'scans/2024/scan.tiff': bytes })
+    let counted = 0
+    const member = await stageGcsObject(
+      'gs://bk/scans/2024/scan.tiff',
+      dir,
+      { onBytes: (d) => (counted += d) },
+      bucket,
+      'g1',
+      target
+    )
+    expect(counted).toBe(member.rawSize)
+
+    const out = join(dir, 'out')
+    await decryptToDirectory(member.memberCarPath, out, ownerKeyResolver(OWNER))
+    expect((await readFile(join(out, 'scan.tiff'))).equals(bytes)).toBe(true)
+  })
+
+  it.each(['dir/.', 'dir/..', 'dir/a\\b.txt'])('refuses %s before downloading it', async (name) => {
+    let fetched = false
+    const bucket: GcsFetch = async () => {
+      fetched = true
+      return new Response(new Uint8Array(10))
+    }
+    await expect(stageGcsObject(`gs://bk/${name}`, dir, {}, bucket, 'g1', target)).rejects.toThrow(/cannot be restored/)
+    expect(fetched).toBe(false)
+  })
+
+  it("restores an object encrypted under its source's group key with the owner wallet", async () => {
+    const { groupKey: kk, descriptor } = await deriveGroupKey(OWNER, {
+      owner: OWNER.address,
+      groupKeyId: await sourceGroupKeyId(OWNER, OWNER.address, 'gs://bk/scans'),
+    })
+    const bytes = randomBytes(1024 * 1024 + 3)
+    const member = await stageGcsObject(
+      'gs://bk/scans/a.tiff',
+      dir,
+      {},
+      fakeBucket({ 'scans/a.tiff': bytes }),
+      'g1',
+      writeTarget(descriptor, kk)
+    )
+    const out = join(dir, 'out')
+    await decryptToDirectory(member.memberCarPath, out, ownerKeyResolver(OWNER))
+    expect((await readFile(join(out, 'a.tiff'))).equals(bytes)).toBe(true)
+  })
+
+  it('writes a keysmith format 2 envelope that names its group key and group', async () => {
+    const { groupKey, descriptor } = await deriveGroupKey(OWNER, { owner: OWNER.address, groupKeyId: GROUP_KEY })
+    const bytes = randomBytes(1024 * 1024 + 3)
+    const member = await stageGcsObject(
+      'gs://bk/a.bin',
+      dir,
+      {},
+      fakeBucket({ 'a.bin': bytes }),
+      'g1',
+      writeTarget(descriptor, groupKey, 'scans/2024')
+    )
+    let labels: unknown
+    const out = join(dir, 'out')
+    await decryptToDirectory(member.memberCarPath, out, (info) => {
+      labels = info.appMetadata
+      return ownerKeyResolver(OWNER)(info)
+    })
+    expect(labels).toEqual({
+      'foc/v': 2,
+      'foc/own': OWNER.address.toLowerCase(),
+      'foc/gkid': GROUP_KEY,
+      'foc/group': 'scans/2024',
+      'foc/salt': expect.stringMatching(/^0x[0-9a-f]{32}$/),
+    })
+    expect((await readFile(join(out, 'a.bin'))).equals(bytes)).toBe(true)
+  })
+
+  it('never writes plaintext to the staging directory', async () => {
+    const marker = randomBytes(64)
+    const bytes = Buffer.concat(Array.from({ length: 40_000 }, () => marker))
+    const leaked: string[] = []
+    const scan = async (): Promise<void> => {
+      for (const f of await readdir(dir)) {
+        const data = await readFile(join(dir, f)).catch(() => Buffer.alloc(0))
+        if (data.includes(marker)) leaked.push(f)
+      }
+    }
+    const bucket: GcsFetch = async () => {
+      let sent = 0
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            await scan()
+            if (sent >= bytes.length) return controller.close()
+            controller.enqueue(bytes.subarray(sent, sent + 256 * 1024))
+            sent += 256 * 1024
+          },
+        })
+      )
+    }
+    const member = await stageGcsObject('gs://bk/a.bin', dir, {}, bucket, 'g1', target)
+    await scan()
+    expect(leaked).toEqual([])
+    expect(await readdir(dir)).toEqual([basename(member.memberCarPath)])
+  })
+
+  it('downloads the object from GCS once', async () => {
+    const bytes = randomBytes(3 * 1024 * 1024 + 5)
+    const bucket = fakeBucket({ 'a.bin': bytes })
+    let fetches = 0
+    const counting: GcsFetch = async (url) => {
+      fetches++
+      return bucket(url)
+    }
+    await stageGcsObject('gs://bk/a.bin', dir, {}, counting, 'g1', target)
+    expect(fetches).toBe(1)
+  })
+
+  /** One object of `size` bytes; `beforeClose` runs once every byte has been read. */
+  function oneObject(size: number, beforeClose: () => Promise<void>, fail = false): GcsFetch {
+    return async () => {
+      let sent = false
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (!sent) {
+              sent = true
+              return controller.enqueue(randomBytes(size))
+            }
+            await beforeClose()
+            if (fail) return controller.error(new Error('connection reset'))
+            controller.close()
+          },
+        })
+      )
+    }
+  }
+
+  it('fails clearly when its temporary copy changes before encryption, and removes it', async () => {
+    let counted = 0
+    const bucket = oneObject(2 * 1024 * 1024, async () => {
+      const [spool] = await readdir(dir)
+      await writeFile(join(dir, String(spool)), randomBytes(1024 * 1024), { flag: 'r+' })
+    })
+    await expect(
+      stageGcsObject('gs://bk/a.bin', dir, { onBytes: (d) => (counted += d) }, bucket, 'g1', target)
+    ).rejects.toThrow(/gs:\/\/bk\/a\.bin: its temporary copy changed on disk; re-run/)
+    expect(counted).toBe(0)
+    expect(await readdir(dir)).toEqual([])
+  })
+
+  it('stages an encrypted object within what the source reserves for it', async () => {
+    for (const size of [1, 2 ** 20 + 1, 3 * 2 ** 20 + 7]) {
+      const db = new MigrationDB(':memory:', 'test:0xabc')
+      db.addSources([{ url: 'gs://bk/x', size, generation: 'g1', crc32c: null }], target.ref.groupKeyId)
+      const source = gcsSource(db, fakeBucket({ x: randomBytes(size) }), target)
+      let counted = 0
+      let peak = 0
+      const onBytes = (d: number): void => {
+        counted += d
+        peak = Math.max(peak, counted)
+      }
+      await source.stage('gs://bk/x', dir, { onBytes })
+      const reserved = source.size?.('gs://bk/x') ?? 0
+      expect(counted).toBeLessThanOrEqual(reserved)
+      expect(peak).toBeLessThanOrEqual(reserved + (source.tempSize?.('gs://bk/x') ?? 0))
+      db.close()
+    }
+  })
+
+  it('counts its temporary copy against the budget and removes it when the download fails', async () => {
+    let peak = 0
+    let counted = 0
+    const bucket = oneObject(1024 * 1024, async () => undefined, true)
+    const onBytes = (d: number): void => {
+      counted += d
+      peak = Math.max(peak, counted)
+    }
+    await expect(stageGcsObject('gs://bk/a.bin', dir, { onBytes }, bucket, 'g1', target)).rejects.toThrow(
+      /connection reset/
+    )
+    expect(peak).toBe(1024 * 1024)
+    expect(counted).toBe(0)
+    expect(await readdir(dir)).toEqual([])
+  })
+})
+
+describe('rawGet', () => {
+  it('returns the stored gzip bytes of a Content-Encoding: gzip object, not the unzipped content', async () => {
+    const stored = gzipSync('the real content')
+    // Like GCS: the stored bytes when the request accepts gzip, the unzipped content otherwise.
+    const server = createServer((req, res) => {
+      const acceptsGzip = req.headers['accept-encoding']?.includes('gzip') === true
+      if (acceptsGzip) res.setHeader('content-encoding', 'gzip')
+      res.end(acceptsGzip ? stored : 'the real content')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/o/a?alt=media`
+      expect(Buffer.from(await (await rawGet(url, {})).arrayBuffer())).toEqual(stored)
+      // The behaviour being replaced: fetch hands back the unzipped content.
+      expect(await (await fetch(url)).text()).toBe('the real content')
+      // The credentialed fetch must route object reads through rawGet.
+      expect(Buffer.from(await (await (await adcFetch())(url)).arrayBuffer())).toEqual(stored)
+    } finally {
+      server.close()
+    }
+  })
+
+  it('sends every header ADC builds, such as the quota project for Requester Pays buckets', async () => {
+    const seen: Array<string | undefined> = []
+    const server = createServer((req, res) => {
+      seen.push(req.headers['x-goog-user-project'] as string | undefined)
+      res.end('{}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    adc.headers = { authorization: 'Bearer token', 'x-goog-user-project': 'billing' }
+    try {
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/o/a`
+      const get = await adcFetch()
+      await (await get(`${base}?alt=media`)).arrayBuffer()
+      await (await get(base)).arrayBuffer()
+      expect(seen).toEqual(['billing', 'billing'])
+      adc.headers = {}
+      await expect(get(base)).rejects.toThrow(/no access token/)
+    } finally {
+      adc.headers = { authorization: 'Bearer token' }
+      server.close()
+    }
+  })
+
+  it('fails a download that stalls instead of waiting forever', async () => {
+    const server = createServer((_req, res) => {
+      res.write('partial')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/o/a?alt=media`
+      const dir = await mkdtemp(join(tmpdir(), 'fp-gcs-'))
+      await expect(stageGcsObject('gs://bk/a', dir, {}, () => rawGet(url, {}, 50), 'g1')).rejects.toMatchObject({
+        category: 'source_gateway_timeout',
+        message: expect.stringContaining('gs://bk/a'),
+      })
+      await rm(dir, { recursive: true, force: true })
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  it('records a reset in the middle of the body as a network failure', async () => {
+    const server = createServer((req, res) => {
+      res.write('partial')
+      setTimeout(() => req.socket.destroy(), 10)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/o/a?alt=media`
+      const dir = await mkdtemp(join(tmpdir(), 'fp-gcs-'))
+      await expect(stageGcsObject('gs://bk/a', dir, {}, () => rawGet(url, {}), 'g1')).rejects.toMatchObject({
+        category: 'source_gateway_network',
+      })
+      await rm(dir, { recursive: true, force: true })
+    } finally {
+      server.close()
+    }
+  })
+})
+
+describe('MigrationDB object sources', () => {
+  const obj = (name: string, generation = `gen-${name}`, crc32c: string | null = `crc-${name}`) => ({
+    url: `gs://b/${name}`,
+    size: 10,
+    generation,
+    crc32c,
+  })
+  const KEY_A = `0x${'aa'.repeat(16)}`
+  const KEY_B = `0x${'bb'.repeat(16)}`
+
+  it('queues new objects and skips ones already recorded with the same content', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf'), obj('b.pdf')])
+    expect(db.pendingSources()).toEqual(['gs://b/a.pdf', 'gs://b/b.pdf'])
+
+    expect(db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })).toBe(true)
+    db.addSources([obj('a.pdf'), obj('b.pdf')])
+    expect(db.pendingSources()).toEqual(['gs://b/b.pdf'])
+    expect(db.sources()).toContainEqual({
+      url: 'gs://b/a.pdf',
+      cid: 'bafkreia',
+      size: 10,
+      generation: 'gen-a.pdf',
+      crc32c: 'crc-a.pdf',
+      groupKeyId: null,
+    })
+    db.close()
+  })
+
+  it('re-queues an object whose content changed', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.addSources([obj('a.pdf', 'gen-new')])
+    expect(db.pendingSources()).toEqual(['gs://b/a.pdf'])
+    expect(db.sourceGeneration('gs://b/a.pdf')).toBe('gen-new')
+    db.close()
+  })
+
+  it('records an object the listing gave no crc32c for', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('cmek.pdf', 'gen-1', null)])
+    expect(db.pendingSources()).toEqual(['gs://b/cmek.pdf'])
+    expect(db.sources()).toContainEqual(expect.objectContaining({ url: 'gs://b/cmek.pdf', crc32c: null }))
+    db.close()
+  })
+
+  it('drops an unfinished old version when the object changes, so it cannot fail later runs', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.resetPieceToPending('bafkreia')
+    db.addSources([obj('a.pdf', 'gen-new')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreib' })
+    expect(db.counts()).toMatchObject({ total: 1, done: 1, pending: 0 })
+    db.close()
+  })
+
+  it('drops an oversized old version when the object changes', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.markOversized(['bafkreia'])
+    db.addSources([obj('a.pdf', 'gen-new')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreib' })
+    expect(db.counts()).toMatchObject({ total: 1, done: 1, oversized: 0 })
+    db.close()
+  })
+
+  it('drops an old version whose object failed to restage before it changed', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.resetPieceToPending('bafkreia')
+    db.recordSourceFailure('gs://b/a.pdf', 'HTTP 503', 'other')
+    db.addSources([obj('a.pdf', 'gen-new')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreib' })
+    expect(db.counts()).toMatchObject({ total: 1, done: 1, pending: 0 })
+    db.close()
+  })
+
+  it('drops an old version the startup sweep resets after the object changed', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.addSources([obj('a.pdf', 'gen-new')])
+    db.resetPieceToPending('bafkreia')
+    expect(gcsSource(db, fakeBucket({})).pending()).toEqual(['gs://b/a.pdf'])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreib' })
+    expect(db.counts()).toMatchObject({ total: 1, done: 1, pending: 0 })
+    db.close()
+  })
+
+  it('forgets a never-imported object the bucket no longer lists', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    list(db, [obj('gone.pdf'), obj('kept.pdf'), obj('done.pdf')])
+    db.recordSourceSuccess('gs://b/done.pdf', { ...MEMBER, cid: 'bafkreia' })
+    list(db, [obj('kept.pdf')])
+    expect(db.sources().map((s) => s.url)).toEqual(['gs://b/done.pdf', 'gs://b/kept.pdf'])
+    db.close()
+  })
+
+  it('keeps an old version that another object still maps to', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf'), obj('copy.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.recordSourceSuccess('gs://b/copy.pdf', { ...MEMBER, cid: 'bafkreia', url: 'gs://b/copy.pdf' })
+    db.resetPieceToPending('bafkreia')
+    db.addSources([obj('a.pdf', 'gen-new')])
+    expect(db.pendingSources()).toEqual(['gs://b/a.pdf', 'gs://b/copy.pdf'])
+    db.close()
+  })
+
+  it('drops the old entry when an object is staged again under a new CID', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')], KEY_A)
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.resetPieceToPending('bafkreia')
+    // An encrypted object gets a fresh key each time, so the same bytes stage to another CID.
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreib' })
+    expect(db.counts()).toMatchObject({ total: 1, done: 1, pending: 0 })
+    db.close()
+  })
+
+  it('maps a second object with the same content to the existing CID without restaging it', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf'), obj('copy.pdf')])
+    expect(db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })).toBe(true)
+    expect(db.recordSourceSuccess('gs://b/copy.pdf', { ...MEMBER, cid: 'bafkreia', url: 'gs://b/copy.pdf' })).toBe(
+      false
+    )
+    expect(db.pendingSources()).toEqual([])
+    expect(db.counts()).toMatchObject({ total: 1, done: 1 })
+    db.close()
+  })
+
+  it('re-queues an object whose piece the startup sweep reset', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.resetPieceToPending('bafkreia')
+    expect(db.pendingSources()).toEqual(['gs://b/a.pdf'])
+    db.close()
+  })
+
+  it('registers a listing all or nothing', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    const broken = { ...obj('b.pdf'), generation: undefined as unknown as string }
+    expect(() => db.addSources([obj('a.pdf'), broken])).toThrow()
+    expect(db.sources()).toEqual([])
+    db.close()
+  })
+
+  it('sweeps only the replaced CID when an object imports, not the whole scope', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    list(db, [obj('a.pdf'), obj('x.pdf')])
+    db.recordSourceSuccess('gs://b/x.pdf', { ...MEMBER, cid: 'bafkreix', url: 'gs://b/x.pdf' })
+    db.resetPieceToPending('bafkreix')
+    // x.pdf is deleted: its unfinished piece is an orphan the next listing sweeps.
+    list(db, [obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    expect(db.counts()).toMatchObject({ total: 2, pending: 1 })
+    db.addSources([obj('a.pdf')])
+    expect(db.counts()).toMatchObject({ total: 1, pending: 0 })
+    db.close()
+  })
+
+  it('keeps the last imported CID until the new generation lands', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.addSources([obj('a.pdf', 'gen-new')])
+    expect(db.pendingSources()).toEqual(['gs://b/a.pdf'])
+    db.recordSourceFailure('gs://b/a.pdf', 'HTTP 503', 'source_gateway_5xx')
+    expect(db.sources()[0]?.cid).toBe('bafkreia')
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreib' })
+    expect(db.sources()[0]?.cid).toBe('bafkreib')
+    expect(db.pendingSources()).toEqual([])
+    db.close()
+  })
+
+  it('keeps the imported version of a changed object the bucket then deleted', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    list(db, [obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    list(db, [obj('a.pdf', 'gen-new')])
+    list(db, [])
+    expect(db.pendingSources()).toEqual([])
+    expect(db.sources()[0]).toMatchObject({ cid: 'bafkreia', generation: 'gen-a.pdf' })
+    db.close()
+  })
+
+  it('forgets a deleted object whose import never finished', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    list(db, [obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.resetPieceToPending('bafkreia')
+    list(db, [])
+    expect(db.sources()).toEqual([])
+    // The run's first read of pending work sweeps the piece nothing maps to.
+    expect(gcsSource(db, fakeBucket({})).pending()).toEqual([])
+    expect(db.counts()).toMatchObject({ total: 0 })
+    db.close()
+  })
+
+  it('counts an object whose restage failed once', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.resetPieceToPending('bafkreia')
+    db.recordSourceFailure('gs://b/a.pdf', 'HTTP 503', 'source_gateway_5xx')
+    expect(db.counts()).toMatchObject({ total: 1 })
+    expect(db.failures()).toEqual([{ cid: 'gs://b/a.pdf', error: 'HTTP 503', category: 'source_gateway_5xx' }])
+    db.close()
+  })
+
+  it('counts a failed object as failed in the summary so the run exits non-zero', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf'), obj('b.pdf')])
+    db.recordSourceFailure('gs://b/a.pdf', 'HTTP 403', 'other')
+    expect(db.counts()).toMatchObject({ total: 2, failed: 1, pending: 1 })
+    expect(db.failures()).toEqual([{ cid: 'gs://b/a.pdf', error: 'HTTP 403', category: 'other' }])
+    expect(db.pendingSources()).toEqual(['gs://b/a.pdf', 'gs://b/b.pdf'])
+    db.close()
+  })
+
+  it('refuses to switch an object between plain and encrypted, registering nothing', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    const refusal = /gs:\/\/b\/a\.pdf was migrated without --encrypt.*re-run it that way$/
+    expect(() => db.assertSourceMode(KEY_A)).toThrow(refusal)
+    expect(() => db.addSources([obj('new.pdf'), obj('a.pdf')], KEY_A)).toThrow(refusal)
+    expect(db.sources().map((s) => s.url)).toEqual(['gs://b/a.pdf'])
+    db.close()
+  })
+
+  it("refuses the other mode while a deleted object's staged member is left", () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')])
+    db.recordSourceSuccess('gs://b/a.pdf', { ...MEMBER, cid: 'bafkreia' })
+    db.finishListing()
+    expect(() => db.addSources([obj('new.pdf')], KEY_A)).toThrow(/gs:\/\/b\/a\.pdf was migrated without --encrypt/)
+    expect(db.donePiecesFreeForPacking().map((p) => p.cid)).toEqual(['bafkreia'])
+    db.close()
+  })
+
+  it('records the group key id each object was encrypted under', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')], KEY_A)
+    expect(db.sources().map((s) => [s.url, s.groupKeyId])).toEqual([['gs://b/a.pdf', KEY_A]])
+    db.close()
+  })
+
+  it('refuses to move an object to another group key', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc')
+    db.addSources([obj('a.pdf')], KEY_A)
+    expect(() => db.addSources([obj('a.pdf')], KEY_B)).toThrow(
+      `gs://b/a.pdf was migrated with --encrypt under group key ${KEY_A}`
+    )
+    db.close()
+  })
+})

@@ -3,13 +3,13 @@
 Each `filecoin-pin add` reports two CIDs, and they fetch different things:
 
 - [IPFS Root CID](glossary.md#ipfs-root-cid) (`bafy...`) is the root of your content as an IPFS DAG. Use it with IPFS tooling and gateways, the [`/ipfs` retrieval](glossary.md#ipfs-retrieval) paths below.
-- [Piece CID](glossary.md#piece-cid) (`bafkzcib...`) commits the whole [CAR](glossary.md#car) that Filecoin Pin packed and stored on chain. Use it to pull those exact bytes back, the [`/piece` retrieval](glossary.md#piece-retrieval) path below.
+- [Piece CID](glossary.md#piece-cid) (`bafkzcib...`) commits the whole [CAR](glossary.md#car) that Filecoin Pin packed and stored on chain. Use it to pull those exact bytes back, the [piece retrieval](glossary.md#piece-retrieval) path below.
 
 These two CIDs are [related but distinct](glossary.md#relationship-between-piece-cid-and-ipfs-root-cid); neither can be derived from the other.
 
 Retrieval through IPFS gateways works once [IPNI](glossary.md#ipni) content routing is in place. Filecoin Pin waits for this before printing retrieval URLs. See the [Content Routing FAQ](content-routing-faq.md) for timing.
 
-The simplest way back from the command line is `filecoin-pin get`. Gateways and browsers return an [Encrypted Upload](glossary.md#encrypted-upload) as ciphertext, so use `get` (or `decrypt` on a downloaded file) to read one.
+The simplest way back from the command line is `filecoin-pin get`. Gateways and browsers return an [Encrypted Upload](glossary.md#encrypted-upload) as ciphertext, so use `get` (or `decrypt` on a downloaded file) to read one. They don't serve a private upload at all; see [Private uploads](#private-uploads).
 
 ## Fetch with `filecoin-pin get`
 
@@ -22,9 +22,24 @@ filecoin-pin get <root-cid> [output-dir]
 - **Saves** the file or folder into `[output-dir]` (default: the current directory) as `<root-cid>`, numbered `<root-cid>(1)` if that name is taken. Existing files are never touched, and the final path is printed.
 - **Decrypts** an Encrypted Upload with the owner wallet (`PRIVATE_KEY`), a session key's Grant, or a [Share Link](glossary.md#share-link) (`--share <link>` with `--access-key`), and saves it under its original name. Plain content needs no credentials.
 - **Limits:** lookups and providers have timeouts, and the download is capped at about Synapse's maximum upload size. A CID uploaded in the last few minutes may not be found through IPNI yet, since cid.contact remembers a miss for a while (see the [Content Routing FAQ](content-routing-faq.md)).
-- Uploads made with `--no-ipfs` can't be fetched by root CID: download the piece from the provider's `/piece` endpoint and use `filecoin-pin decrypt`.
+- Uploads made with `--no-ipfs` can't be fetched by root CID: download the piece from the provider's `/public/<piece-cid>` endpoint and use `filecoin-pin decrypt`, or, for a private upload, use `get --piece`.
 
 See the [README](../README.md#get) for details.
+
+## Private uploads
+
+An upload made with `filecoin-pin add --private` is stored on a [Private Data Set](glossary.md#private-data-set). Its provider serves it on the authenticated `/download/<cid>` path, to requests signed by the owner wallet, by a session key presenting a [Grant](glossary.md#grant) that covers it, or by the key of a private [Share Link](glossary.md#share-link). Read it with `get` rather than gateways, inbrowser.link, `/ipfs` or `/public/<piece-cid>`; `get` does not look it up through IPNI.
+
+```
+filecoin-pin get <root-cid> [output-dir]
+filecoin-pin get <root-cid> --piece <piece-cid> [output-dir]
+```
+
+- `get` finds it by its root CID among the owner's own private data sets, so it needs the owner wallet (`PRIVATE_KEY`) or a session key with a Grant; `VIEW_ADDRESS` is not enough.
+- `--piece <piece-cid>` fetches the piece directly. It is the only way to read a `--private --no-ipfs` upload, and `add` prints the command.
+- A recipient without a wallet opens a private upload's [Share Link](glossary.md#share-link) with `filecoin-pin get --share '<link>'`; the web viewer doesn't open private links yet.
+
+See [Reading private uploads](encryption.md#reading-private-uploads) in the Encryption guide.
 
 ## View it in a browser
 
@@ -52,8 +67,8 @@ Public gateways like [dweb.link/ipfs.io are rate-limited and best-effort](https:
 Each [Service Provider](glossary.md#service-provider) exposes two endpoints:
 
 - [`/ipfs`](glossary.md#ipfs-retrieval) serves a trustless gateway by IPFS Root CID, the same protocol the public gateways use.
-- [`/piece`](glossary.md#piece-retrieval) serves the [Piece CID](glossary.md#piece-cid): the exact CAR bytes stored and proven on chain, optionally a byte range.
+- [`/public/<piece-cid>`](glossary.md#piece-retrieval) serves the [Piece CID](glossary.md#piece-cid): the exact CAR bytes stored and proven on chain, optionally a byte range.
 
-Both return a CAR. `/piece` gives the stored bytes verbatim. `?format=car` on an `/ipfs` endpoint rebuilds a CAR from per-block retrieval, so the byte layout can differ, but the content and root CID match.
+Both return a CAR. `/public/<piece-cid>` gives the stored bytes verbatim. `?format=car` on an `/ipfs` endpoint rebuilds a CAR from per-block retrieval, so the byte layout can differ, but the content and root CID match.
 
 `filecoin-pin get` uses the `/ipfs` endpoint with `?format=car`. For an Encrypted Upload, either CAR can be passed to `filecoin-pin decrypt <file> <output-dir>`, which works offline.
