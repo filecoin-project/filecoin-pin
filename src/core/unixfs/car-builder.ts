@@ -91,28 +91,39 @@ async function createCar(
     blockstoreOptions.logger = logger
   }
   const blockstore = new CARWritingBlockstore(blockstoreOptions)
+  // The file backend reports write errors (EACCES, ENOSPC) as an event; unheard, they crash the process.
+  const writeFailed = new Promise<never>((_, reject) => blockstore.on('error', reject))
+  writeFailed.catch(() => undefined)
 
-  // Initialize blockstore (writes CAR header with placeholder)
-  await blockstore.initialize()
-
-  // Create UnixFS instance with our blockstore
-  const fs = unixfs({ blockstore })
-
-  // Add content using the provided function
-  const rootCid = await addContent(fs)
-
-  logger?.info({ rootCid: rootCid.toString() }, `Content added to UnixFS`)
-
-  // Finalize CAR (close writer, flush to disk)
-  await blockstore.finalize()
-
-  // Update the root CID in the CAR file
-  logger?.debug('Updating root CID in CAR file')
-  const fd = await open(tempCarPath, 'r+')
+  let rootCid: CID
   try {
-    await CarWriter.updateRootsInFile(fd, [rootCid])
-  } finally {
-    await fd.close()
+    // Initialize blockstore (writes CAR header with placeholder)
+    await Promise.race([blockstore.initialize(), writeFailed])
+
+    // Create UnixFS instance with our blockstore
+    const fs = unixfs({ blockstore })
+
+    // Add content using the provided function
+    rootCid = await Promise.race([addContent(fs), writeFailed])
+
+    logger?.info({ rootCid: rootCid.toString() }, `Content added to UnixFS`)
+
+    // Finalize CAR (close writer, flush to disk)
+    await Promise.race([blockstore.finalize(), writeFailed])
+
+    // Update the root CID in the CAR file
+    logger?.debug('Updating root CID in CAR file')
+    const fd = await open(tempCarPath, 'r+')
+    try {
+      await CarWriter.updateRootsInFile(fd, [rootCid])
+    } finally {
+      await fd.close()
+    }
+  } catch (err) {
+    // After a write error the writer's close never settles; don't wait on it.
+    await Promise.race([blockstore.cleanup(), writeFailed]).catch(() => undefined)
+    await unlink(tempCarPath).catch(() => undefined)
+    throw err
   }
 
   logger?.info(
@@ -154,6 +165,15 @@ async function createCarFromSingleFile(filePath: string, options: CreateCarOptio
     logger?.info({ filePath, name }, 'Adding file to UnixFS')
     return fs.addByteStream(webStream, importerOptions)
   })
+}
+
+/** Import a byte stream as a single UnixFS file, same profile as `add`. */
+export async function createCarFromStream(
+  stream: ReadableStream<Uint8Array>,
+  name: string,
+  options: CreateCarOptions = {}
+): Promise<CreateCarResult> {
+  return createCar(name, { ...options, name }, (fs) => fs.addByteStream(stream, importerOptions))
 }
 
 async function createCarFromDirectory(dirPath: string, options: CreateCarOptions = {}): Promise<CreateCarResult> {

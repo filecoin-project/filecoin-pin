@@ -80,7 +80,6 @@ let config: TelemetryConfiguration = {
   disabled: false,
   affordance: DEFAULT_AFFORDANCE,
 }
-let metricDriver: string | undefined
 const inFlight = new Set<Promise<void>>()
 
 /**
@@ -101,10 +100,6 @@ export function configureTelemetry(overrides: Partial<TelemetryConfiguration>): 
   config = { ...config, ...overrides }
   if (overrides.client !== undefined && !CLIENTS.includes(overrides.client)) {
     config.client = undefined
-  }
-  if ('driver' in overrides) {
-    metricDriver = overrides.driver
-    if (metricDriver !== undefined && !METRIC_DRIVERS.includes(metricDriver)) metricDriver = 'other'
   }
 }
 
@@ -165,10 +160,11 @@ export function recordUploadResult(
   if (config.disabled) return
 
   const points: MetricPoint[] = []
+  const { driver } = config
   const uploadTags = {
     network,
     encrypted: String(encrypted),
-    ...(metricDriver !== undefined && { driver: metricDriver }),
+    ...(driver !== undefined && { driver: METRIC_DRIVERS.includes(driver) ? driver : 'other' }),
   }
   const pushPair = (tags: Record<string, string>) => {
     points.push({ name: METRIC_UPLOAD_COPY_STATUS, type: 'counter', value: 1, tags })

@@ -22,7 +22,7 @@ import * as fee from 'filecoin-encryption-envelope'
 import { UnixFS } from 'ipfs-unixfs'
 import { CID } from 'multiformats/cid'
 import { isCar } from '../core/car/index.js'
-import { KeyAccessError, type PieceKey } from './group-key.js'
+import { format1Message, KeyAccessError, type PieceKey } from './group-key.js'
 import { CAR_CONTENT_TYPE, DAG_PB_CODEC, RAW_CODEC } from './unixfs-car-layout.js'
 import {
   type CarPayloadPlan,
@@ -99,10 +99,12 @@ class DecryptError extends Error {
 
 /**
  * The envelope bytes of a downloaded upload. A gateway's `/ipfs/<cid>?format=car` hands out the
- * outer CAR (a UnixFS file holding the envelope); a bare envelope is accepted as well.
+ * outer CAR (a UnixFS file holding the envelope); a bare envelope is accepted as well. `verifiedRoot` is
+ * the CID the CAR was verified against; without it (a local file) the CAR header's root is used.
  */
 async function openEnvelope(
-  inputPath: string
+  inputPath: string,
+  verifiedRoot?: CID
 ): Promise<{ stream: ReadableStream<Uint8Array>; close: () => Promise<void> }> {
   const sniff = createReadStream(inputPath)
   let car: boolean
@@ -119,7 +121,7 @@ async function openEnvelope(
   const reader = await CarIndexedReader.fromFile(inputPath).catch((error) => {
     throw new DecryptError(TRUNCATED, { cause: error })
   })
-  const [root] = await reader.getRoots()
+  const root = verifiedRoot ?? (await reader.getRoots())[0]
   if (root == null) {
     await reader.close()
     throw new DecryptError(NOT_OURS)
@@ -255,13 +257,15 @@ export function removeDecryptOutput(outDir: string, created: boolean, claimed: s
  * `ownerKeyResolver`). `onClaim` gets the entry's path as soon as it is claimed, before any
  * content is written. On failure only the claimed entry is removed (and `outDir` when this
  * run created it and it is left empty). Errors raised past the path checks never carry a
- * name or CID from inside the envelope.
+ * name or CID from inside the envelope. `root` is the CID a download was verified against
+ * (see `openEnvelope`).
  */
 export async function decryptToDirectory(
   inputPath: string,
   outDir: string,
   resolveKey: fee.KeyResolver,
-  onClaim?: (path: string) => void
+  onClaim?: (path: string) => void,
+  root?: CID
 ): Promise<UnpackResult> {
   const { outExists } = await checkDecryptPaths(inputPath, outDir)
   if (!outExists) {
@@ -270,7 +274,7 @@ export async function decryptToDirectory(
   let claimed: string | undefined
   let envelope: Awaited<ReturnType<typeof openEnvelope>> | undefined
   try {
-    envelope = await openEnvelope(inputPath)
+    envelope = await openEnvelope(inputPath, root)
     const plaintext = envelope.stream.pipeThrough(
       fee.decrypt((info) => {
         if (info.contentType !== CAR_CONTENT_TYPE) {
@@ -295,7 +299,8 @@ export async function decryptToDirectory(
       throw new DecryptError(error.cause.message, { cause: error })
     }
     if (error instanceof fee.errors.KeyResolutionError || error instanceof fee.errors.MalformedEnvelopeError) {
-      throw new DecryptError(NOT_OURS, { cause: error })
+      // An upload from filecoin-pin 2.3 or 2.4 (keysmith 0.1.0) is ours, in a format this version no longer reads.
+      throw new DecryptError(format1Message(error) ?? NOT_OURS, { cause: error })
     }
     if (error instanceof DecryptError || error instanceof fee.errors.EnvelopeError) {
       throw error
