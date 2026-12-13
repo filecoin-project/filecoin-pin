@@ -1,5 +1,63 @@
 # Changelog
 
+## [3.0.0](https://github.com/filecoin-project/filecoin-pin/compare/v2.4.0...v3.0.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* **encryption:** keysmith format 2 and group Grants ([#839](https://github.com/filecoin-project/filecoin-pin/issues/839))
+* **deps:** upgrade to Synapse SDK 3.1.0 ([#848](https://github.com/filecoin-project/filecoin-pin/issues/848))
+
+### Features
+
+* add backup alias for migrate ([#849](https://github.com/filecoin-project/filecoin-pin/issues/849)) ([4a92dad](https://github.com/filecoin-project/filecoin-pin/commit/4a92dadd023c2810f05271ee6903fd2b055406d9))
+* add gcs bucket source to migrate ([#830](https://github.com/filecoin-project/filecoin-pin/issues/830)) ([bfde6a6](https://github.com/filecoin-project/filecoin-pin/commit/bfde6a60f2c232f37e23e10e948f455bfa16ef37))
+* add migrate batched upload with resume ([#656](https://github.com/filecoin-project/filecoin-pin/issues/656)) ([8e0512f](https://github.com/filecoin-project/filecoin-pin/commit/8e0512fa794eb3c5c9e917efad04b97742864c5b))
+* add migrate command and pipeline ([#657](https://github.com/filecoin-project/filecoin-pin/issues/657)) ([75c9faf](https://github.com/filecoin-project/filecoin-pin/commit/75c9faf00838acde535f70e9f6d09c5d95a26a22))
+* **backup:** make backup the main command ([#889](https://github.com/filecoin-project/filecoin-pin/issues/889)) ([486fb3b](https://github.com/filecoin-project/filecoin-pin/commit/486fb3bf79abe5f0d829af8ead1a22e93f32e84d))
+* encrypt gcs objects in migrate ([#831](https://github.com/filecoin-project/filecoin-pin/issues/831)) ([10a4d3a](https://github.com/filecoin-project/filecoin-pin/commit/10a4d3afd621612273de7472ec8b9b78f59c108b))
+* **encryption:** keysmith format 2 and group Grants ([#839](https://github.com/filecoin-project/filecoin-pin/issues/839)) ([8f2a987](https://github.com/filecoin-project/filecoin-pin/commit/8f2a9873a2d6825d569536b8a4a868fe09a5d6d1))
+* **encryption:** private data sets with add --private ([#827](https://github.com/filecoin-project/filecoin-pin/issues/827)) ([8f2a987](https://github.com/filecoin-project/filecoin-pin/commit/8f2a9873a2d6825d569536b8a4a868fe09a5d6d1))
+* **get:** fetch private uploads by root CID, with --piece optional ([#840](https://github.com/filecoin-project/filecoin-pin/issues/840)) ([8f2a987](https://github.com/filecoin-project/filecoin-pin/commit/8f2a9873a2d6825d569536b8a4a868fe09a5d6d1))
+* **login:** log in against your own console on a local foc-devnet ([#838](https://github.com/filecoin-project/filecoin-pin/issues/838)) ([8f2a987](https://github.com/filecoin-project/filecoin-pin/commit/8f2a9873a2d6825d569536b8a4a868fe09a5d6d1))
+* **migrate:** resume an interrupted gcs listing ([#887](https://github.com/filecoin-project/filecoin-pin/issues/887)) ([bdca89f](https://github.com/filecoin-project/filecoin-pin/commit/bdca89fe37c7fbfd325b905bb6e02ba5adc9e0d8))
+* **share:** share links for private uploads ([#841](https://github.com/filecoin-project/filecoin-pin/issues/841)) ([8f2a987](https://github.com/filecoin-project/filecoin-pin/commit/8f2a9873a2d6825d569536b8a4a868fe09a5d6d1))
+
+
+### Bug Fixes
+
+* **add:** refuse --no-ipfs with private share ([#862](https://github.com/filecoin-project/filecoin-pin/issues/862)) ([8f2a987](https://github.com/filecoin-project/filecoin-pin/commit/8f2a9873a2d6825d569536b8a4a868fe09a5d6d1))
+* address backup alias review ([#858](https://github.com/filecoin-project/filecoin-pin/issues/858)) ([228dc43](https://github.com/filecoin-project/filecoin-pin/commit/228dc43ebeb71b6fa24f42e9a0fd82fcc0b378ff))
+* address encryption v2 review findings ([#863](https://github.com/filecoin-project/filecoin-pin/issues/863)) ([8f2a987](https://github.com/filecoin-project/filecoin-pin/commit/8f2a9873a2d6825d569536b8a4a868fe09a5d6d1))
+* close four deferred encryption v2 review findings ([#885](https://github.com/filecoin-project/filecoin-pin/issues/885)) ([8f2a987](https://github.com/filecoin-project/filecoin-pin/commit/8f2a9873a2d6825d569536b8a4a868fe09a5d6d1))
+* **deps:** upgrade to Synapse SDK 3.1.0 ([#848](https://github.com/filecoin-project/filecoin-pin/issues/848)) ([641fcd9](https://github.com/filecoin-project/filecoin-pin/commit/641fcd9a0c07f033df274acd90a56f8c2d6c2f2e))
+* fail pins when the DAG cannot be fully fetched ([#851](https://github.com/filecoin-project/filecoin-pin/issues/851)) ([ca9564a](https://github.com/filecoin-project/filecoin-pin/commit/ca9564a57144b90a332576d563d2971ace0a9b24))
+* link to approval alone when funds suffice ([#755](https://github.com/filecoin-project/filecoin-pin/issues/755)) ([830af77](https://github.com/filecoin-project/filecoin-pin/commit/830af7717917c289643b5a0145b590d46e213570))
+* **migrate:** close the spool and cancel the download when a gcs import fails ([#873](https://github.com/filecoin-project/filecoin-pin/issues/873)) ([fe7cedf](https://github.com/filecoin-project/filecoin-pin/commit/fe7cedf092425205f757dcd71fb604b85cfdb736))
+* **migrate:** flush parked pieces during a long store ([#890](https://github.com/filecoin-project/filecoin-pin/issues/890)) ([3d3e220](https://github.com/filecoin-project/filecoin-pin/commit/3d3e2207a23f0d93ae956ff5cfe7f59635ba88e7))
+* **migrate:** index unpacked members for free bytes ([#877](https://github.com/filecoin-project/filecoin-pin/issues/877)) ([c504deb](https://github.com/filecoin-project/filecoin-pin/commit/c504deb94132a4e39fdb6c77fd6cfb3f5759d018))
+* **migrate:** issues found in large piece test ([#795](https://github.com/filecoin-project/filecoin-pin/issues/795)) ([b8ab238](https://github.com/filecoin-project/filecoin-pin/commit/b8ab238e391cd4ed5f1ebab3b013380e74280926))
+* **migrate:** keep reserved downloads through a pack ([#876](https://github.com/filecoin-project/filecoin-pin/issues/876)) ([0fa1ec2](https://github.com/filecoin-project/filecoin-pin/commit/0fa1ec2e89c6711d4cf24ba18a769082c48c86a1))
+* **migrate:** key the gkid by owner wallet ([#880](https://github.com/filecoin-project/filecoin-pin/issues/880)) ([be5c9f9](https://github.com/filecoin-project/filecoin-pin/commit/be5c9f923fc3d27e65752531dcbf35a755d4b905))
+* **migrate:** reconcile an empty gcs listing instead of throwing ([#872](https://github.com/filecoin-project/filecoin-pin/issues/872)) ([4423f4f](https://github.com/filecoin-project/filecoin-pin/commit/4423f4f51a6f97ede5a6e6727dba4bae9707589f))
+* **migrate:** retry gcs listing pages ([#878](https://github.com/filecoin-project/filecoin-pin/issues/878)) ([c603494](https://github.com/filecoin-project/filecoin-pin/commit/c6034941b97ce3dd8bc402253f58938d4c74448a))
+* **migrate:** skip gs:// objects over the upload cap before downloading ([#870](https://github.com/filecoin-project/filecoin-pin/issues/870)) ([d5f4005](https://github.com/filecoin-project/filecoin-pin/commit/d5f4005f658e4fb4a82f5d24287da583e852440b))
+* **payments:** show storage service approval ([#756](https://github.com/filecoin-project/filecoin-pin/issues/756)) ([2321499](https://github.com/filecoin-project/filecoin-pin/commit/2321499b6f3527ad7626c37806bcc7f9bed74da0))
+
+
+### Chores
+
+* **deps:** bump @filoz/keysmith to 0.3 ([#883](https://github.com/filecoin-project/filecoin-pin/issues/883)) ([8f2a987](https://github.com/filecoin-project/filecoin-pin/commit/8f2a9873a2d6825d569536b8a4a868fe09a5d6d1))
+* **deps:** bump UnixFS and libp2p stack ([#824](https://github.com/filecoin-project/filecoin-pin/issues/824)) ([0552b43](https://github.com/filecoin-project/filecoin-pin/commit/0552b432349f15e6c40f22bf76971faaa7243a30))
+* **deps:** upgrade @sentry/node to 11 ([#786](https://github.com/filecoin-project/filecoin-pin/issues/786)) ([4d9cd81](https://github.com/filecoin-project/filecoin-pin/commit/4d9cd81fc6b5783315b83a0fcb5b6ae13ee78cc9))
+
+
+### Documentation
+
+* **encryption:** document encryption v2 (format 2, private uploads, groups) ([#864](https://github.com/filecoin-project/filecoin-pin/issues/864)) ([8f2a987](https://github.com/filecoin-project/filecoin-pin/commit/8f2a9873a2d6825d569536b8a4a868fe09a5d6d1))
+* **migrate:** note gs://b/x and gs://b/x/ are separate runs ([#879](https://github.com/filecoin-project/filecoin-pin/issues/879)) ([87be5f0](https://github.com/filecoin-project/filecoin-pin/commit/87be5f0aeadbae005e220942398cf91ad1c04a21))
+* **readme:** fix devnet login and upload size ([#888](https://github.com/filecoin-project/filecoin-pin/issues/888)) ([c86ae55](https://github.com/filecoin-project/filecoin-pin/commit/c86ae55f2c7cc9cef9d78672d24ac6873cd8cb39))
+
 ## [2.4.0](https://github.com/filecoin-project/filecoin-pin/compare/v2.3.0...v2.4.0) (2026-11-11)
 
 
