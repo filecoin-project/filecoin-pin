@@ -384,9 +384,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     const db = new MigrationDB(dbPath, dbScope)
     try {
       db.addCids(cids)
-      // Before anything changes: a refused mode switch must leave the rows as they were.
       const groupKeyId = groupKey?.target.ref.groupKeyId
-      db.assertSourceMode(groupKeyId)
       const objects =
         gcs != null && gcsFetch != null ? await registerListing(db, sourceArg, gcs, gcsFetch, groupKeyId) : 0
       cliLog.line(`Registered ${cids.length + objects} item(s) from ${sourceArg} (state: ${db.path})`)

@@ -150,9 +150,8 @@ export class MigrationDB {
   }
 
   #migrate(): void {
-    // No ALTERs: schema is unreleased, so each new column joins the CREATE
-    // statement directly. sub_pieces / sub_piece_members hold the packed
-    // multi-root CAR groups (each one is a single uploadable piece).
+    // sub_pieces / sub_piece_members hold the packed multi-root CAR groups
+    // (each one is a single uploadable piece).
     this.#db.exec(`
       CREATE TABLE IF NOT EXISTS pieces (
         scope            TEXT NOT NULL,
