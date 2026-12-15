@@ -83,7 +83,12 @@ describe('resolveDataSetIdsByMetadata', () => {
       { expectedCopies: 2 }
     )
 
-    expect(result).toEqual({ kind: 'too-few-matches', matchedIds: [1n], expected: 2 })
+    expect(result).toEqual({
+      kind: 'too-few-matches',
+      matchedIds: [1n],
+      matchedDataSets: [dataSet(1n, { source: 'storacha-migration' })],
+      expected: 2,
+    })
   })
 
   it('returns no-match when zero datasets match (lets SDK create new)', async () => {
