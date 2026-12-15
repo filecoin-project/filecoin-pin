@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { DatabaseSync } from 'node:sqlite'
+import { describe, expect, it, vi } from 'vitest'
 import { MigrationDB } from '../../migrate/db.js'
 import { parsePositiveInt, parseSize } from '../../utils/cli-helpers.js'
 
@@ -159,6 +160,18 @@ describe('MigrationDB resume transitions', () => {
     // The failed transaction must not half-commit: CID_B stays packable.
     expect(db.subPiecesByStatus('built')).toHaveLength(1)
     expect(db.donePiecesFreeForPacking().map((p) => p.cid)).toEqual([CID_B])
+  })
+
+  it('totals free member bytes from an index of unpacked members, not every piece', () => {
+    const db = openDb()
+    stageOne(db, CID_A, SUB_1)
+    const prepare = vi.spyOn(DatabaseSync.prototype, 'prepare')
+    expect(db.freeMemberBytes()).toBe(0)
+    const sql = prepare.mock.calls[0]?.[0]
+    const raw = prepare.mock.contexts[0] as DatabaseSync
+    prepare.mockRestore()
+    const plan = raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>
+    expect(plan.map((r) => r.detail)).toEqual([expect.stringMatching(/USING (COVERING )?INDEX idx_pieces_unpacked/)])
   })
 })
 

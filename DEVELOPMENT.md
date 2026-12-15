@@ -147,7 +147,7 @@ Devnet URLs shown in CLI output are rewritten so they're reachable from the
 host, they won't work outside the devnet network, but they're accurate for
 local inspection. Because IPNI is skipped on devnet, there is no global
 content routing; retrievals must go straight to a storage provider. The `add`
-command prints a `Retrieval URL` per copy ending in `/piece/<pieceCid>`. Swap
+command prints a `Retrieval URL` per copy ending in `/public/<pieceCid>`. Swap
 that for `/ipfs/<rootCid>` (also printed as `Root CID`) to hit the SP's IPFS
 endpoint directly, e.g. `?format=raw` for the root block or `?format=car`
 for the whole DAG. This is the same pattern foc-devnet's CI scenarios use

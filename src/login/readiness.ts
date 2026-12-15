@@ -2,8 +2,8 @@
  * Account readiness for uploads: the three-line scorecard `login` ends
  * with and `add` prints when it refuses an unfunded upload.
  *
- * Copy rule: plain words only. The storage service is "approved" or "not
- * approved yet"; the deposit is a USDFC amount. No contract or operator
+ * Copy rule: plain words only. The storage service is "approved", "approved
+ * with limits" or "not approved yet"; the deposit is a USDFC amount. No contract or operator
  * vocabulary, since the reader may never have seen the console.
  */
 
@@ -13,9 +13,27 @@ import { DEFAULT_LOCKUP_DAYS } from '../core/payments/constants.js'
 import { checkAllowances, getDepositedBalance } from '../core/payments/index.js'
 import { formatUSDFC } from '../core/utils/format.js'
 
+/** `limited`: approved, but below the unlimited allowances uploads need. */
+export type ServiceApproval = 'approved' | 'limited' | 'none'
+
+export const SERVICE_APPROVAL_COPY: Record<ServiceApproval, string> = {
+  approved: 'approved',
+  limited: 'approved with limits (uploads need unlimited)',
+  none: 'not approved yet',
+}
+
+/** The line printed above the approve link. */
+export const approvePrompt = (approval: ServiceApproval): string =>
+  `${approval === 'limited' ? 'Lift the limits' : 'Approve the storage service'} in the console:`
+
+export function serviceApproval(allowances: Awaited<ReturnType<typeof checkAllowances>>): ServiceApproval {
+  if (!allowances.needsUpdate) return 'approved'
+  return allowances.currentAllowances.isApproved ? 'limited' : 'none'
+}
+
 export interface AccountReadiness {
-  /** The storage service holds a usable approval on the owner's Filecoin Cloud balance. */
-  serviceApproved: boolean
+  /** Uploads need `approved`. */
+  serviceApproval: ServiceApproval
   /** USDFC deposited into Filecoin Cloud, in wei-scale units. */
   depositUsdfc: bigint
 }
@@ -23,7 +41,7 @@ export interface AccountReadiness {
 /** Read the readiness of `synapse`'s account (owner address) for uploads. */
 export async function checkAccountReadiness(synapse: Synapse): Promise<AccountReadiness> {
   const [allowances, depositUsdfc] = await Promise.all([checkAllowances(synapse), getDepositedBalance(synapse)])
-  return { serviceApproved: !allowances.needsUpdate, depositUsdfc }
+  return { serviceApproval: serviceApproval(allowances), depositUsdfc }
 }
 
 const OK = pc.green('✓')
@@ -52,7 +70,7 @@ export function formatReadinessLines(
 ): string[] {
   const lines = [
     sessionAuthorized ? `${OK} session key authorized` : `${NO} session key not authorized`,
-    readiness.serviceApproved ? `${OK} storage service approved` : `${NO} storage service not approved yet`,
+    `${readiness.serviceApproval === 'approved' ? OK : NO} storage service ${SERVICE_APPROVAL_COPY[readiness.serviceApproval]}`,
   ]
   if (funds === undefined) {
     const deposit = `USDFC deposit — ${formatUSDFC(readiness.depositUsdfc, 2)}`
