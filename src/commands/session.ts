@@ -6,7 +6,7 @@
  */
 
 import { Command } from 'commander'
-import { runSessionAuthorize, runSessionCreate, runSessionGenerate, runSessionRevoke } from '../session/index.js'
+import { runSessionAuthorize, runSessionCreate, runSessionRevoke } from '../session/index.js'
 import { addOwnerAuthOptions, scopesOption, sessionKeyOption } from '../utils/cli-options.js'
 
 export const sessionCommand = new Command('session').description(
@@ -66,10 +66,7 @@ sessionCommand.addCommand(revokeCommand)
 // session generate — deprecated. `login` now produces the same keypair.
 // Hidden from help; remove in the next major.
 const generateCommand = new Command('generate').description('Deprecated; use `filecoin-pin login`').action(() => {
-  try {
-    runSessionGenerate()
-  } catch {
-    process.exit(1)
-  }
+  console.error('`session generate` is deprecated; use `filecoin-pin login`')
+  process.exitCode = 1
 })
 sessionCommand.addCommand(generateCommand, { hidden: true })

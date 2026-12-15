@@ -361,8 +361,8 @@ describe('session generate', () => {
   it('exits 1 and redirects to login', T, async () => {
     const result = await runCli(['session', 'generate'])
     expect(result.exitCode).toBe(1)
-    expect(result.combined).toContain('use `filecoin-pin login`')
-    expect(result.combined).not.toContain('SESSION_KEY=0x')
+    expect(result.stderr).toContain('`session generate` is deprecated; use `filecoin-pin login`')
+    expect(result.stdout).toBe('')
   })
 })
 
