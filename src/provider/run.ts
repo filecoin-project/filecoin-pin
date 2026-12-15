@@ -200,11 +200,11 @@ export async function runProviderPing(
           `${pc.red('✖')} ${prefix} ${p.name || 'Unknown'}: ${pc.red('FAILED')} ${pc.gray(`(${err.message})`)} -> ${serviceUrl}`
         )
       } finally {
-        log.flush()
         if (timeout) clearTimeout(timeout)
       }
     }
 
+    log.flush()
     outro('Ping complete')
   } catch (error) {
     if (isCliFatal(error)) {

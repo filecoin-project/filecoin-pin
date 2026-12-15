@@ -206,7 +206,7 @@ describe('provider command', () => {
       '✔ [ID:1]   Provider 1: OK (42ms) -> http://p1.com/pdp/pdp/ping',
       '✔ [ID:2]   Provider 2: OK (42ms) -> http://p2.com/pdp/pdp/ping',
     ])
-    expect(log.flush).toHaveBeenCalled()
+    expect(log.flush).toHaveBeenCalledTimes(1)
   })
 
   it('ping writes the no-URL warning through the CLI logger', async () => {
