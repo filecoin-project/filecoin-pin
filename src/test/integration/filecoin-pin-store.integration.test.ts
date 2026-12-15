@@ -12,6 +12,25 @@ import { createTestHelia } from '../mocks/test-helia.js'
 // Mock the Synapse SDK - vi.mock requires async import for ES modules
 vi.mock('@filoz/synapse-sdk', async () => await import('../mocks/synapse-sdk.js'))
 
+// The real pinning node, except that a test can make its DAG fetch throw.
+const fetchFails = vi.hoisted(() => ({ on: false }))
+vi.mock('../../create-pinning-helia.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../create-pinning-helia.js')>()
+  return {
+    ...actual,
+    createPinningHeliaNode: async (...args: Parameters<typeof actual.createPinningHeliaNode>) => {
+      const node = await actual.createPinningHeliaNode(...args)
+      if (fetchFails.on) {
+        node.helia.pins.add = async function* () {
+          yield* []
+          throw new Error('block unavailable')
+        }
+      }
+      return node
+    },
+  }
+})
+
 describe('FilecoinPinStore', () => {
   let pinStore: FilecoinPinStore
   let contentOriginHelia: any
@@ -241,26 +260,19 @@ describe('FilecoinPinStore', () => {
   })
 
   describe('Error Handling', () => {
-    it('should handle pin processing failures gracefully', async () => {
-      // Create a CID for non-existent content
-      const nonExistentHash = await sha256.digest(new TextEncoder().encode('nonexistent'))
-      const nonExistentCID = CID.create(1, raw.code, nonExistentHash)
+    it('fails the stored pin when the DAG fetch fails', async () => {
+      fetchFails.on = true
+      try {
+        const failed = new Promise((resolve) => pinStore.once('pin:failed', resolve))
+        const pinResult = await pinStore.pin(testUser, testCID, { name: 'Failure Test' })
+        await failed
 
-      const events: any[] = []
-      pinStore.on('pin:failed', (data) => events.push({ type: 'pin:failed', data }))
-
-      const pinResult = await pinStore.pin(testUser, nonExistentCID, { name: 'Failure Test' })
-
-      // Wait for background processing to potentially fail
-      await new Promise((resolve) => setTimeout(resolve, 2000))
-
-      // Pin should be created and may process to completion (which is successful behavior for missing content)
-      expect(pinResult).toBeDefined()
-      expect(['queued', 'pinning', 'pinned'].includes(pinResult.status)).toBe(true)
-
-      // The pin may or may not fail depending on timing, but we should handle it gracefully
-      const retrieved = await pinStore.get(testUser, pinResult.id)
-      expect(retrieved).toBeDefined()
+        const stored = await pinStore.get(testUser, pinResult.id)
+        expect(stored?.status).toBe('failed')
+        expect(stored?.info?.error).toMatch(/^Failed to fetch DAG: /)
+      } finally {
+        fetchFails.on = false
+      }
     }, 10000)
 
     it('should clean up resources on stop', async () => {

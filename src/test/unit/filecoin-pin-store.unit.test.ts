@@ -1,9 +1,14 @@
 import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { Helia as HeliaClass } from '@helia/utils'
+import * as dagCbor from '@ipld/dag-cbor'
+import { MemoryDatastore } from 'datastore-core'
+import { createLibp2p } from 'libp2p'
 import { CID } from 'multiformats/cid'
 import * as raw from 'multiformats/codecs/raw'
 import { sha256 } from 'multiformats/hashes/sha2'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createConfig } from '../../config.js'
+import { CARWritingBlockstore } from '../../core/car/index.js'
 import { FilecoinPinStore } from '../../filecoin-pin-store.js'
 import { createLogger } from '../../logger.js'
 
@@ -271,6 +276,67 @@ describe('FilecoinPinStore (Unit)', () => {
       expect(mockBlockstore.cleanup).toHaveBeenCalledTimes(1)
       expect(mocks.unlink).toHaveBeenCalledWith(expect.stringContaining(`${testCID.toString()}-`))
       expect(mockHelia.stop).toHaveBeenCalledTimes(1)
+    })
+
+    /**
+     * Pins a two-block DAG through a real Helia node whose only block source fails,
+     * so the root is local but its linked child can never be fetched.
+     */
+    async function pinWithUnfetchableChild(): Promise<{ pinId: string; carPath: string | undefined }> {
+      const childCID = CID.create(1, dagCbor.code, await sha256.digest(dagCbor.encode({ data: 'unreachable' })))
+      const rootBytes = dagCbor.encode({ child: childCID })
+      const rootCID = CID.create(1, dagCbor.code, await sha256.digest(rootBytes))
+      let carPath: string | undefined
+
+      mocks.createPinningHeliaNode.mockImplementationOnce(async ({ outputPath }: { outputPath: string }) => {
+        carPath = outputPath
+        const blockstore = new CARWritingBlockstore({ rootCID, outputPath, logger: createLogger({}) })
+        const libp2p = await createLibp2p({ transports: [], connectionEncrypters: [], streamMuxers: [] })
+        const helia = new HeliaClass({
+          libp2p,
+          blockstore,
+          datastore: new MemoryDatastore(),
+          blockBrokers: [
+            () => ({
+              name: 'unavailable',
+              retrieve: async () => {
+                throw new Error('block unavailable')
+              },
+            }),
+          ],
+          routers: [],
+        })
+        await helia.start()
+        await helia.blockstore.put(rootCID, rootBytes)
+        return { helia, blockstore }
+      })
+
+      const { id } = await pinStore.pin(testUser, rootCID)
+      await vi.advanceTimersByTimeAsync(100)
+      await vi.waitFor(async () => {
+        expect((await pinStore.get(testUser, id))?.status).not.toMatch(/queued|pinning/)
+      })
+      return { pinId: id, carPath }
+    }
+
+    it('fails the pin and deletes the partial CAR without uploading when a linked block cannot be fetched', async () => {
+      const { pinId, carPath } = await pinWithUnfetchableChild()
+
+      const finalPin = await pinStore.get(testUser, pinId)
+      expect(finalPin?.status).toBe('failed')
+      expect(finalPin?.info?.error).toMatch(/^Failed to fetch DAG: /)
+      expect(mocks.uploadToSynapse).not.toHaveBeenCalled()
+      expect(mocks.unlink).toHaveBeenCalledWith(carPath)
+    })
+
+    it('reports the fetch error, not the cleanup error, when deleting the partial CAR fails', async () => {
+      mocks.unlink.mockRejectedValueOnce(new Error('EACCES'))
+
+      const { pinId } = await pinWithUnfetchableChild()
+
+      const finalPin = await pinStore.get(testUser, pinId)
+      expect(finalPin?.status).toBe('failed')
+      expect(finalPin?.info?.error).toMatch(/^Failed to fetch DAG: /)
     })
   })
 
