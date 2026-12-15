@@ -10,8 +10,8 @@
  * them. Everything staged counts against one byte budget, and a download may
  * only start while the budget has headroom for a pack assembly on top of it,
  * so the pipeline runs at the speed of its slowest stage with a hard bound on
- * disk. There is no rate measurement anywhere: a bounded pipeline finds the
- * bottleneck rate by itself and keeps adapting as conditions change.
+ * disk. A bounded pipeline finds the bottleneck rate by itself and keeps
+ * adapting as conditions change.
  */
 
 import { createHash } from 'node:crypto'

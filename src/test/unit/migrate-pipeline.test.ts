@@ -10,13 +10,19 @@ import toBuffer from 'it-to-buffer'
 import { CID } from 'multiformats/cid'
 import * as raw from 'multiformats/codecs/raw'
 import { sha256 } from 'multiformats/hashes/sha2'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { MigrationDB } from '../../migrate/db.js'
 import type { DirectUploadDeps, UploadContextLike } from '../../migrate/direct-upload.js'
 import { type GcsFetch, gcsSource, listGcsObjects } from '../../migrate/gcs.js'
 import { migrateIncomplete, resolveMigratePaths } from '../../migrate/migrate.js'
 import { type BinBuilder, MAX_UPLOAD_BYTES } from '../../migrate/pack-cars.js'
-import { type MemberSource, type MigrateRunOptions, runMigrate, stagingBudget } from '../../migrate/run-migrate.js'
+import {
+  type MemberSource,
+  type MigrateRunOptions,
+  type MigrateSummary,
+  runMigrate,
+  stagingBudget,
+} from '../../migrate/run-migrate.js'
 import { stageMember } from '../../migrate/verify-car.js'
 import { GROUP_KEY, OWNER } from '../fixtures/group-key-grants.js'
 
@@ -29,6 +35,15 @@ const fakeSynapse = { chain: { name: 'calibration' } } as unknown as Synapse
 async function cidFor(text: string): Promise<string> {
   const digest = await sha256.digest(new TextEncoder().encode(text))
   return CID.createV1(raw.code, digest).toString()
+}
+
+async function rawCar(bytes: Uint8Array) {
+  const cid = CID.createV1(raw.code, await sha256.digest(bytes))
+  const { writer, out } = CarWriter.create([cid])
+  const car = toBuffer(out)
+  await writer.put({ cid, bytes })
+  await writer.close()
+  return { cid: cid.toString(), car: await car }
 }
 
 interface HarnessOptions {
@@ -350,6 +365,75 @@ describe('runMigrate pipeline', () => {
     }
   }, 10_000)
 
+  it('unblocks a parked download when a trickling gateway times out and refunds its bytes', async () => {
+    const cids = await Promise.all(
+      [1, 2, 3].map(async (n) => ({ ...(await rawCar(new Uint8Array(600).fill(n))), rawSize: 600 }))
+    )
+    const h = await harness({ cids, budgetBytes: 3000, packTargetBytes: 1000 })
+    try {
+      const [slow, fast, last] = h.db.pendingCids()
+      const car = cids.find((c) => c.cid === slow)?.car
+      if (car == null) throw new Error('missing slow CAR')
+      for (const c of cids) if (c.cid === last) c.rawSize = 400
+      const stage = h.options.stageMemberFn as NonNullable<typeof h.options.stageMemberFn>
+      const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
+      const gateway = writable.getWriter()
+      // The first 401 bytes plus the fast member's 600 just exceed the start gate (3000 - 2 x 1000).
+      const prefix = gateway.write(car.subarray(0, 401))
+      const order: string[] = []
+      let markReady: () => void = () => undefined
+      const fastStaged = new Promise<void>((resolve) => {
+        markReady = resolve
+      })
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+      const stageMemberFn: typeof stageMember = async (cid, gateways, dir, opts) => {
+        if (cid !== slow) {
+          if (cid === last) order.push('start last')
+          await prefix
+          const member = await stage(cid, gateways, dir, opts)
+          // Let the worker record the member and park before advancing the clock.
+          if (cid === fast) setImmediate(markReady)
+          return member
+        }
+        const onBytes = (delta: number) => {
+          opts?.onBytes?.(delta)
+          if (delta < 0) order.push(`refund ${-delta}`)
+        }
+        return stageMember(cid, gateways, dir, { onBytes }, async () => ({ url: 'fake://gw', body: readable }))
+      }
+
+      const run = runMigrate(h.db, { ...h.options, concurrency: 2, stageMemberFn }, h.deps)
+      let summary: MigrateSummary
+      try {
+        await fastStaged
+        expect(h.db.freeMemberBytes()).toBe(600)
+        // Keep the connection active with one byte per minute.
+        for (let i = 401; i < 405; i++) {
+          await vi.advanceTimersByTimeAsync(60_000)
+          await gateway.write(car.subarray(i, i + 1))
+        }
+        expect(order).toEqual([])
+        expect(readable.locked).toBe(true)
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(readable.locked).toBe(false)
+      } finally {
+        // If the timeout regresses, end the stream so the pipeline can still settle.
+        if (readable.locked) await gateway.close().catch(() => undefined)
+        summary = await run
+      }
+      expect(order).toEqual(['refund 405', 'start last'])
+      expect(summary.failures).toMatchObject([{ cid: slow, category: 'source_gateway_timeout' }])
+      expect(summary.pieces).toEqual({ total: 3, succeeded: 2, failed: 1, pending: 0, oversized: 0 })
+      expect(summary.unpacked).toEqual([])
+      expect(h.events.filter((e) => e.startsWith('build:'))).toEqual(['build:2'])
+      expect(h.db.uploadsByStatus('p1', 'committed')).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+      h.db.close()
+      await rm(h.dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
   it('returns the bytes of a bin evicted before its pack call returns', async () => {
     // a and b pack as two bins in one call; c parks on the gate (3000 - 2 x 1000) until a's bin frees its 900 bytes.
     const cids = await Promise.all(['a', 'b', 'c'].map(async (t) => ({ cid: await cidFor(t), rawSize: 900 })))
@@ -431,14 +515,8 @@ describe('runMigrate pipeline', () => {
 
   it('fails a member bigger than the download ceiling instead of waiting on it', async () => {
     // hardCap is 4000 - 1000; the real stager refunds the overrun bytes before rethrowing.
-    const bytes = new Uint8Array(3500)
-    const cid = CID.createV1(raw.code, await sha256.digest(bytes))
-    const { writer, out } = CarWriter.create([cid])
-    const carP = toBuffer(out)
-    await writer.put({ cid, bytes })
-    await writer.close()
-    const car = await carP
-    const h = await harness({ cids: [{ cid: cid.toString() }], budgetBytes: 4000, packTargetBytes: 1000 })
+    const { cid, car } = await rawCar(new Uint8Array(3500))
+    const h = await harness({ cids: [{ cid }], budgetBytes: 4000, packTargetBytes: 1000 })
     try {
       const summary = await runMigrate(
         h.db,
