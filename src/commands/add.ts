@@ -23,10 +23,21 @@ export const addCommand = new Command('add')
     'Encrypt the file or directory before upload. Readable with the owner wallet (PRIVATE_KEY), a session key holding its group key Grant (see login), or any holder of a Share Link and associated Access Key. The piece is stored as encrypted.fee and the real name stays inside the ciphertext; --metadata name=<label> sets a public label instead.'
   )
   .option(
-    '--get-share-link',
-    'With --encrypt: print a Share link that opens the upload on its own (see get-share-link)'
+    '--private',
+    'Upload to private data sets (read=restricted): providers serve their pieces only on the authenticated path, to readers the owner authorized. Implies --encrypt. A data set is private from creation and never changes, so private uploads go only to private data sets of your group key.'
   )
-  .option('--get-share-link-restricted', 'With --encrypt: print a Share link and its Access key, to send separately')
+  .option(
+    '--group <path>',
+    'With --encrypt or --private: write under this group (a/b/c: up to 8 names of 1-32 lowercase a-z, 0-9, ".", "_" or "-") of the group key, so Grants for that group (or one above it) can read it. A session key needs a Grant that covers it (login --group). Group names are public in the envelope.'
+  )
+  .option(
+    '--get-share-link',
+    'With --encrypt or --private: print a Share link that opens the upload on its own (see get-share-link)'
+  )
+  .option(
+    '--get-share-link-restricted',
+    'With --encrypt or --private: print a Share link and its Access key, to send separately'
+  )
   .option(
     '--no-ipfs',
     'Do not index the upload in IPFS: use data sets without IPFS indexing (no IPNI announcement) and skip the IPNI wait'
