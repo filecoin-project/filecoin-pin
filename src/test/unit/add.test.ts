@@ -1031,11 +1031,22 @@ describe('Add Command', () => {
         })
       })
 
-      it('skips the IPNI wait, as private pieces are not announced in a form it reads', async () => {
+      it('waits for IPNI to list the root with the ACL protocol, as for a public upload', async () => {
         await runAdd({ ...auth, filePath: testFile, private: true })
 
         const { performUpload } = await import('../../common/upload-flow.js')
-        expect(vi.mocked(performUpload).mock.calls[0]?.[3]).toMatchObject({ skipIpniVerification: true })
+        expect(vi.mocked(performUpload).mock.calls[0]?.[3]).toMatchObject({
+          skipIpniVerification: false,
+          privateRoot: true,
+        })
+      })
+
+      it('still skips the IPNI wait with --skip-ipni-verification or --no-ipfs', async () => {
+        await runAdd({ ...auth, filePath: testFile, private: true, skipIpniVerification: true })
+        await runAdd({ ...auth, filePath: testFile, private: true, ipfs: false })
+
+        const { performUpload } = await import('../../common/upload-flow.js')
+        expect(vi.mocked(performUpload).mock.calls.map((call) => call[3]?.skipIpniVerification)).toEqual([true, true])
       })
 
       it('with --no-ipfs, prints the get command that reads it back by its piece', async () => {

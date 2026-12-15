@@ -77,6 +77,12 @@ vi.mock('../../core/data-set/index.js', async (importOriginal) => ({
   listDataSets: vi.fn(async () => []),
 }))
 
+const approvedIds = vi.hoisted(() => ({ read: vi.fn(async () => ({ items: [] as bigint[] })) }))
+vi.mock('@filoz/synapse-core/warm-storage', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@filoz/synapse-core/warm-storage')>()),
+  getApprovedProviderIds: approvedIds.read,
+}))
+
 vi.mock('../../utils/cli-auth.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../utils/cli-auth.js')>()),
   getCLILogger: vi.fn(),
@@ -181,6 +187,26 @@ function fakeNetwork(providers: Record<string, Handler>, ipni: string[] | Handle
   const fetched = (base: string): Call[] => calls.filter((c) => c.url.startsWith(`${base}/ipfs/`))
   return { fetch: fetchFn as unknown as typeof fetch, calls, fetched }
 }
+
+/** IPNI metadata of one protocol with no payload (`<varint code><varint 0>`), base64 as the indexer sends it. */
+const metadataOf = (code: number): string => Buffer.from([(code & 0x7f) | 0x80, code >> 7, 0]).toString('base64')
+const ACL = metadataOf(0x0922)
+const GATEWAY = metadataOf(0x0920)
+
+/** An IPNI answer with one record per `[address, metadata]`. */
+const ipniRecords =
+  (records: Array<[string, string?]>): Handler =>
+  async () =>
+    Response.json({
+      MultihashResults: [
+        {
+          ProviderResults: records.map(([addr, Metadata], i) => ({
+            Provider: { ID: `peer${i}`, Addrs: [addr] },
+            ...(Metadata != null && { Metadata }),
+          })),
+        },
+      ],
+    })
 
 const CAR_HEADERS = { 'content-type': `${CAR_CONTENT_TYPE}; version=1; order=dfs; dups=n` }
 
@@ -741,6 +767,39 @@ describe('get', () => {
       expect(network.calls[0]?.url).toBe(`https://cid.contact/cid/${upload.root}`)
     })
 
+    describe('IPNI records by retrieval protocol', () => {
+      const urls = (records: Array<[string, string?]>) =>
+        ipniProviderUrls(upload.root, { fetch: fakeNetwork({}, ipniRecords(records)).fetch })
+
+      it('skips a provider whose records advertise only the ACL protocol: it would 404 on /ipfs/', async () => {
+        await expect(
+          urls([
+            ['/dns/private.example/https', ACL],
+            ['/dns/public.example/https', GATEWAY],
+          ])
+        ).resolves.toEqual(['https://public.example'])
+      })
+
+      it('keeps a provider holding the CID both publicly and privately', async () => {
+        await expect(
+          urls([
+            ['/dns/both.example/https', ACL],
+            ['/dns/both.example/https', GATEWAY],
+          ])
+        ).resolves.toEqual(['https://both.example'])
+      })
+
+      it('keeps a provider with another public route, or with metadata it cannot read', async () => {
+        await expect(
+          urls([
+            ['/dns/piece.example/https', metadataOf(0x0930)],
+            ['/dns/odd.example/https', '!!'],
+            ['/dns/none.example/https'],
+          ])
+        ).resolves.toEqual(['https://piece.example', 'https://odd.example', 'https://none.example'])
+      })
+    })
+
     it('fails clearly when no provider serves the CID', async () => {
       const network = fakeNetwork({})
 
@@ -1011,7 +1070,7 @@ describe('get', () => {
         )
       }
 
-      it('is fetched from /download/<root>, signed over the root: no lookup, no IPNI', async () => {
+      it('is fetched from /download/<root>, signed over the root, with no registry read while IPNI names nothing', async () => {
         await writeFile(join(dir, 'tiny.txt'), 'tiny')
         const upload = await plainUpload(join(dir, 'tiny.txt'))
         await restricted()
@@ -1030,7 +1089,8 @@ describe('get', () => {
 
         await runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })
 
-        expect(urls).toEqual([`${PRIVATE}/download/${upload.root}`])
+        expect(urls).toEqual([`https://cid.contact/cid/${upload.root}`, `${PRIVATE}/download/${upload.root}`])
+        expect(approvedIds.read).not.toHaveBeenCalled()
         expect(signed).toEqual([upload.root.bytes])
         expect(await readFile(join(outDir, upload.root.toString()), 'utf8')).toBe('tiny')
       })
@@ -1059,7 +1119,7 @@ describe('get', () => {
 
         await runGet(outDir, undefined, { share: share.link })
 
-        expect(urls).toEqual([`${PRIVATE}/download/${upload.root}`])
+        expect(urls).toEqual([`https://cid.contact/cid/${upload.root}`, `${PRIVATE}/download/${upload.root}`])
         expect(await readFile(join(outDir, 'report.pdf'), 'utf8')).toBe('quarterly numbers')
       })
 
@@ -1090,6 +1150,136 @@ describe('get', () => {
           await arrange()
 
           await expect(find()).resolves.toEqual(HINT)
+        })
+      })
+
+      describe('found through IPNI private root ads', () => {
+        const APPROVED = 'https://approved.example'
+        const STRANGER_SP = 'https://stranger.example'
+        let upload: { root: CID; car: Uint8Array }
+        let downloads: Array<{ url: string; authorization: string | null }>
+
+        /** The registry approves `serviceUrls`; IPNI lists `records`; `/download/` serves the CAR at `serving`. */
+        const setup = async (
+          records: Array<[string, string?]>,
+          serviceUrls: string[],
+          serving: string[] = [APPROVED]
+        ) => {
+          await writeFile(join(dir, 'tiny.txt'), 'tiny')
+          upload = await plainUpload(join(dir, 'tiny.txt'))
+          const { initializeSynapse } = await import('../../core/synapse/index.js')
+          vi.mocked(initializeSynapse).mockResolvedValue({
+            chain: { id: 314159 },
+            client: {},
+            providers: {
+              getProviders: async ({ providerIds }: { providerIds: bigint[] }) =>
+                providerIds.map((id) => ({ id, pdp: { serviceURL: serviceUrls[Number(id)] } })),
+            },
+          } as never)
+          approvedIds.read.mockResolvedValue({ items: serviceUrls.map((_, i) => BigInt(i)) })
+          downloads = []
+          vi.stubGlobal(
+            'fetch',
+            vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+              const url = String(input)
+              if (url.startsWith('https://cid.contact/')) return ipniRecords(records)(init?.signal ?? undefined)
+              if (!url.includes('/download/')) return new Response('', { status: 404 })
+              downloads.push({ url, authorization: new Headers(init?.headers).get('authorization') })
+              return serving.some((base) => url.startsWith(base))
+                ? new Response(new Uint8Array(upload.car), { status: 200 })
+                : new Response('', { status: 404 })
+            })
+          )
+        }
+        /** Every `/download/` asked of a provider other than the owner's own data set. */
+        const sent = () => downloads.map((d) => d.url).filter((url) => !url.startsWith(PRIVATE))
+
+        it('tries an approved ACL provider at /download/<root> with a Grant', async () => {
+          await restricted()
+          await setup([['/dns/approved.example/tcp/443/https', ACL]], [APPROVED])
+
+          await runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })
+
+          expect(sent()).toEqual([`${APPROVED}/download/${upload.root}`])
+          expect(downloads.find((d) => d.url.startsWith(APPROVED))?.authorization).toMatch(/^FOC-Grant /)
+          expect(await readFile(join(outDir, upload.root.toString()), 'utf8')).toBe('tiny')
+        })
+
+        it('never sends a Grant to an ACL provider the registry does not approve', async () => {
+          await restricted()
+          await setup(
+            [
+              ['/dns/stranger.example/https', ACL],
+              // The same host over plain http is no match either.
+              ['/dns/approved.example/http', ACL],
+            ],
+            [APPROVED],
+            []
+          )
+
+          await expect(runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })).rejects.toThrow()
+
+          expect(sent()).toEqual([])
+        })
+
+        it('merges the data sets and IPNI, asking a provider both name only once', async () => {
+          await restricted()
+          await setup(
+            [
+              ['/dns/private.example/https', ACL],
+              ['/dns/approved.example/https', ACL],
+            ],
+            [PRIVATE, APPROVED],
+            []
+          )
+
+          await expect(runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })).rejects.toThrow()
+
+          expect(downloads.map((d) => d.url).sort()).toEqual([
+            `${APPROVED}/download/${upload.root}`,
+            `${PRIVATE}/download/${upload.root}`,
+          ])
+        })
+
+        it('trusts no IPNI provider when the registry cannot be read, and says so', async () => {
+          await restricted()
+          await setup([['/dns/approved.example/https', ACL]], [APPROVED])
+          approvedIds.read.mockRejectedValue(new Error('rpc down'))
+
+          await expect(runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })).rejects.toThrow()
+
+          expect(sent()).toEqual([])
+          expect(logs.join('')).toContain('could not check IPNI providers against the provider registry: rpc down')
+        })
+
+        it("for a share, keeps the link's hints a fallback for a failed chain lookup, and trusts no IPNI provider then", async () => {
+          await setup([['/dns/stranger.example/https', ACL]], [APPROVED], [])
+          const { listDataSets } = await import('../../core/data-set/index.js')
+          vi.mocked(listDataSets).mockRejectedValue(new Error('rpc down'))
+          approvedIds.read.mockRejectedValue(new Error('rpc down'))
+          const share = await createShare({
+            sender: { owner: OWNER },
+            rootCid: upload.root,
+            labels: (await encryptedUpload(join(dir, 'tiny.txt'))).labels,
+            mode: 'open',
+            private: { cid: upload.root.toString(), providers: ['https://hint.example'], chainId: 314159 },
+          })
+
+          await expect(runGet(outDir, undefined, { share: share.link })).rejects.toThrow()
+
+          expect(downloads.map((d) => d.url)).toEqual([`https://hint.example/download/${upload.root}`])
+        })
+
+        it('does not ask an ACL-only provider on the public /ipfs/ path', async () => {
+          await restricted()
+          await setup([['/dns/stranger.example/https', ACL]], [STRANGER_SP], [])
+
+          await expect(runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })).rejects.toThrow(
+            'No provider serves'
+          )
+
+          const asked = vi.mocked(fetch).mock.calls.map(([input]) => String(input))
+          expect(asked.filter((url) => url.startsWith(`${STRANGER_SP}/ipfs/`))).toEqual([])
         })
       })
 

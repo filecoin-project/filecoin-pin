@@ -1,6 +1,7 @@
 import type { PDPProvider, PieceCID } from '@filoz/synapse-sdk'
 import { multiaddr } from '@multiformats/multiaddr'
 import { multiaddrToUri } from '@multiformats/multiaddr-to-uri'
+import { varint } from 'multiformats'
 import type { CID } from 'multiformats/cid'
 import type { Logger } from 'pino'
 import { getErrorMessage } from './errors.js'
@@ -36,7 +37,43 @@ export interface ProviderResult {
     /** Multiaddrs where this provider can serve the content */
     Addrs?: string[]
   }
+  /** Base64 IPNI metadata of the advertisement: the retrieval protocols it offers (see {@link metadataProtocols}). */
+  Metadata?: string
 }
+
+/**
+ * The IPNI metadata protocol of Curio's ACL retrieval (`/download/<cid>`, Grant required): the
+ * `transport-ipfs-gateway-http` code (0x0920) plus 2. A private root or piece advertisement carries
+ * it and no public route.
+ */
+export const ACL_PROTOCOL = 0x0922
+
+/**
+ * The protocol codes in a record's base64 `Metadata`: entries of `<varint code><varint length><payload>`
+ * (the shape of every protocol Curio advertises). Undefined when it is absent or does not parse, so a
+ * caller treats the record as unknown rather than as any one protocol.
+ */
+export function metadataProtocols(metadata: string | undefined): number[] | undefined {
+  if (metadata == null || metadata === '') return undefined
+  try {
+    const bytes = Uint8Array.from(atob(metadata), (char) => char.charCodeAt(0))
+    const codes: number[] = []
+    for (let at = 0; at < bytes.length; ) {
+      const [code, codeBytes] = varint.decode(bytes, at)
+      const [length, lengthBytes] = varint.decode(bytes, at + codeBytes)
+      at += codeBytes + lengthBytes + length
+      if (at > bytes.length) return undefined
+      codes.push(code)
+    }
+    return codes
+  } catch {
+    return undefined
+  }
+}
+
+/** Whether the record advertises the ACL protocol. */
+export const isAclRecord = (record: ProviderResult): boolean =>
+  metadataProtocols(record.Metadata)?.includes(ACL_PROTOCOL) === true
 
 /** Response shape from Curio's `GET /pdp/piece/{pieceCid}/status`. Only `synced` is used. */
 interface PdpPieceStatusResponse {
@@ -118,6 +155,14 @@ export interface CheckIpniIndexerOptions {
    * Child blocks that must also be validated against expected providers.
    */
   childBlocks?: CID[] | undefined
+
+  /**
+   * Count only records that advertise the ACL protocol ({@link ACL_PROTOCOL}): a private upload's
+   * root is listed that way, and a record without it does not make the root retrievable.
+   *
+   * @default: false
+   */
+  aclOnly?: boolean | undefined
 }
 
 /**
@@ -319,7 +364,9 @@ async function checkIpniIndexerForCid(
         try {
           const body = (await response.json()) as IpniIndexerResponse
           // Extract provider results
-          providerResults = (body.MultihashResults ?? []).flatMap((r) => r.ProviderResults ?? [])
+          providerResults = (body.MultihashResults ?? [])
+            .flatMap((r) => r.ProviderResults ?? [])
+            .filter((record) => options?.aclOnly !== true || isAclRecord(record))
           // Extract raw multiaddrs for display and normalized URIs for comparison.
           // URI comparison is format-agnostic: both `/dns/host/tcp/443/https`
           // and `/dns/host/https` normalize to `https://host`.
@@ -616,6 +663,9 @@ export interface WaitForIndexingConfirmationOptions {
 
   /** Child blocks that must also be present in the final confirming indexer cross-check. */
   childBlocks?: CID[] | undefined
+
+  /** Count only ACL-protocol records in the final cross-check: a private upload's root ad. See {@link CheckIpniIndexerOptions.aclOnly}. */
+  aclOnly?: boolean | undefined
 }
 
 /**
@@ -773,6 +823,7 @@ function buildIndexerOptions(
     ipniIndexerUrl: options?.ipniIndexerUrl ?? 'https://cid.contact',
     expectedProviders,
     childBlocks: options?.childBlocks,
+    aclOnly: options?.aclOnly,
     signal: options?.signal,
     logger: options?.logger,
   }

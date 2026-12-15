@@ -246,6 +246,31 @@ describe('performUpload', () => {
     expect(mocks.executeUpload.mock.calls.at(-1)?.[3]).toMatchObject({ ipfsIndexing: false })
   })
 
+  it('asks executeUpload to wait for the ACL-protocol root ad of a private upload', async () => {
+    mocks.executeUpload.mockResolvedValue({
+      pieceCid: 'bafkzcibtest123',
+      size: 4,
+      copies: [],
+      failedAttempts: [],
+      network: 'calibration',
+    })
+    const spinner = { start: vi.fn(), message: vi.fn(), stop: vi.fn(), clear: vi.fn() }
+    const run = (extra: object) =>
+      performUpload({ chain: { id: 314159, name: 'calibration' } } as any, new Uint8Array([1]), TEST_CID, {
+        contextType: 'add',
+        fileSize: 1,
+        logger: createLogger({ logLevel: 'info' }),
+        spinner,
+        ...extra,
+      })
+
+    await run({ privateRoot: true })
+    expect(mocks.executeUpload.mock.calls.at(-1)?.[3]).toMatchObject({ ipniValidation: { aclOnly: true } })
+
+    await run({ privateRoot: true, skipIpniVerification: true })
+    expect(mocks.executeUpload.mock.calls.at(-1)?.[3]).toMatchObject({ ipniValidation: { enabled: false } })
+  })
+
   it('deduplicates spinner updates for unchanged and clamped upload percentages', async () => {
     const spinner = {
       start: vi.fn(),

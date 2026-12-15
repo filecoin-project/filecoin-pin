@@ -457,9 +457,19 @@ export interface UploadFlowOptions {
   /** Skip IPNI advertisement verification after upload */
   skipIpniVerification?: boolean
 
+  /**
+   * A private upload (`add --private`): IPNI verification waits for the root's ACL-protocol
+   * advertisement, which a Curio without private root ads never publishes.
+   */
+  privateRoot?: boolean
+
   /** Inject `withIPFSIndexing` into new or matched data sets (default true). */
   ipfsIndexing?: boolean
 }
+
+/** Why a private upload may go unlisted: not an upload failure, `get` still finds it through the wallet's data sets. */
+const PRIVATE_ROOT_NOTE =
+  'IPNI lists a private root only for a Curio version with private root advertisements; the upload is stored and `get` finds it through your data sets.'
 
 export interface UploadFlowResult extends SynapseUploadResult {
   network: string
@@ -909,6 +919,7 @@ export async function performUpload(
     ...(options.excludeProviderIds != null && { excludeProviderIds: options.excludeProviderIds }),
     ...(options.metadata != null && { metadata: options.metadata }),
     ...(options.skipIpniVerification && { ipniValidation: { enabled: false } }),
+    ...(options.privateRoot === true && !options.skipIpniVerification && { ipniValidation: { aclOnly: true } }),
     ...(options.ipfsIndexing != null && { ipfsIndexing: options.ipfsIndexing }),
     onProgress(event) {
       switch (event.type) {
@@ -1053,6 +1064,12 @@ export async function performUpload(
           break
         }
         case 'ipniProviderResults:complete': {
+          if (options.privateRoot === true) {
+            flow.completeOperation('ipni', 'IPNI lists the private root. `get` can find it by its root CID.', {
+              type: 'success',
+            })
+            break
+          }
           flow.completeOperation('ipni', 'IPNI provider records found. IPFS retrieval possible.', {
             type: 'success',
             details: {
@@ -1078,7 +1095,7 @@ export async function performUpload(
           flow.discardOperation('ipni')
           flow.printSection(
             pc.yellow('⚠ Storage provider reported sync, but a direct indexer lookup still disagrees'),
-            [pc.gray(event.data.error.message)]
+            [pc.gray(event.data.error.message), ...(options.privateRoot === true ? [pc.gray(PRIVATE_ROOT_NOTE)] : [])]
           )
           break
         }

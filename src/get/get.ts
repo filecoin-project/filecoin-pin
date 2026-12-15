@@ -17,7 +17,10 @@ import { checkOutputDir, removeDecryptOutput } from '../common/encryption.js'
 import { ownerAuthorizations } from '../common/group-key.js'
 import { credentialKeyResolver, grantAuthorizations } from '../common/group-key-grant.js'
 import {
+  type ApprovedProviders,
   type Authorizations,
+  approvedAclProviderUrls,
+  approvedProviders,
   FetchFailedError,
   ipniProviderUrls,
   NoProviderError,
@@ -86,6 +89,19 @@ export async function sharedProviders(
     logger.debug({ reason: reasonOf(error) }, 'Sharer lookup failed; using the Share link providers')
   }
   return hints
+}
+
+/**
+ * IPNI as a source of private providers for `cid` (what the requests are signed over: the root, or
+ * the piece CID): the approved providers advertising it with the ACL protocol, at their registry URLs.
+ */
+export function privateIpniSource(cid: string, approved: ApprovedProviders): ProviderSource {
+  return { name: 'IPNI', find: (signal) => approvedAclProviderUrls(CID.parse(cid), approved, { signal }) }
+}
+
+/** The approved-provider list for one run, read from the registry by the first source that needs it. */
+export function approvedFor(auth: SynapseSetupConfig, address: Address, logger: Logger): ApprovedProviders {
+  return approvedProviders(() => readOnlySynapse(auth, address, logger))
 }
 
 export interface GetCommandOptions extends CLIAuthOptions {
@@ -209,20 +225,25 @@ export async function runGet(
           find: () => sharedProviders(auth, sharer, share?.providers ?? [], logger),
         },
       ]
+      // IPNI lists the upload where the link's `s=` hints and the chain do not; only approved providers count.
+      const approver = sharer ?? address
+      if (approver != null) sources.push(privateIpniSource(shared.cid, approvedFor(auth, approver, logger)))
       spinner.start('Downloading the shared private upload...')
       result = await fetchFrom(sources, shared)
       spinner.stop()
     } else if (privateAccess != null && address != null) {
       // A private upload is not served on the public /ipfs path: only its own gated data sets serve
       // it, at /download/<root> (or /download/<piece> with --piece), each request signed over that CID.
+      // Found by the data sets, and by IPNI's ACL records for approved providers.
+      const target = piece ?? cid.toString()
       spinner.start('Looking among your private uploads...')
       try {
         result = await fetchFrom(
-          [{ name: 'Private data set', find: () => ownProviders(auth, address, logger, true) }],
-          {
-            cid: piece ?? cid.toString(),
-            authorizations: privateAccess,
-          }
+          [
+            { name: 'Private data set', find: () => ownProviders(auth, address, logger, true) },
+            privateIpniSource(target, approvedFor(auth, address, logger)),
+          ],
+          { cid: target, authorizations: privateAccess }
         )
       } catch (error) {
         // Not among them (or none to search): it may still be public. --piece names a private upload only.

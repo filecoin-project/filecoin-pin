@@ -26,6 +26,8 @@ import { GRANT_LOGIN_COMMAND } from '../common/group-key.js'
 import { loadGroupKeyGrants } from '../common/group-key-grant.js'
 import {
   type Authorizations,
+  approvedAclProviderUrls,
+  approvedProviders,
   DISCOVERY_TIMEOUT_MS,
   FetchFailedError,
   fetchVerifiedCar,
@@ -74,7 +76,17 @@ async function findPrivateUpload(
   const target = piece ?? cid.toString()
   let providers: string[]
   try {
-    providers = [...new Set(await ownProviderUrls(await synapse(), logger, true))]
+    // The data sets, then IPNI's ACL records for approved providers; a failed IPNI lookup only narrows the list.
+    const [own, listed] = await Promise.all([
+      ownProviderUrls(await synapse(), logger, true),
+      approvedAclProviderUrls(CID.parse(target), approvedProviders(synapse), {
+        signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+      }).catch((error: unknown) => {
+        logger.warn({ reason: reasonOf(error) }, 'IPNI lookup of private providers failed')
+        return []
+      }),
+    ])
+    providers = [...new Set([...own, ...listed])]
   } catch (error) {
     // Unsearched private uploads: the upload is taken as public, unless --piece says it is private.
     if (piece != null) throw new Error(`Could not list your private data sets: ${reasonOf(error)}`)
