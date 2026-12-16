@@ -10,9 +10,9 @@ import type {
   CopyResult,
   FailedAttempt,
   PieceCID,
+  PullAuthorization,
   PullStatus,
   Synapse,
-  PullAuthorization,
   UploadResult,
 } from '@filoz/synapse-sdk'
 import { METADATA_KEYS, type PDPProvider } from '@filoz/synapse-sdk'

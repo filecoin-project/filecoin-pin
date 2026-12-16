@@ -10,8 +10,8 @@ import {
   type CopyResult,
   type FailedAttempt,
   METADATA_KEYS,
-  type Synapse,
   type PullAuthorization,
+  type Synapse,
   type UploadCosts,
 } from '@filoz/synapse-sdk'
 import type { CID } from 'multiformats/cid'
