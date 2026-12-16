@@ -17,7 +17,7 @@ jobs:
     permissions:
       pull-requests: read
     steps:
-      - uses: amannn/action-semantic-pull-request@48f256284bd46cdaab1048c3721360e808335d50 # v6.1.1
+      - uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6.1.4
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -40,6 +40,10 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # Merge commits are skipped: neither a squash nor a rebase merge publishes them.
+        # One commit per call: commitlint 21 ignores --git-log-args with --from/--to.
         run: |
-          npx --yes -p @commitlint/cli@21.2.2 -p @commitlint/config-conventional@21.2.2 -- \
-            commitlint -x @commitlint/config-conventional --from "$BASE_SHA" --to "$HEAD_SHA" --verbose
+          git log --no-merges --format=%H "$BASE_SHA..$HEAD_SHA" | while read -r sha; do
+            git log -1 --format=%B "$sha" | npx --yes -p @commitlint/cli@21.2.2 -p @commitlint/config-conventional@21.2.2 -- \
+              commitlint -x @commitlint/config-conventional --verbose || exit 1
+          done

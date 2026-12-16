@@ -79,7 +79,7 @@ export interface UploadContextLike {
   dataSetId: string | null
   store(
     data: ReadableStream | Uint8Array,
-    options: { pieceCid?: unknown; onProgress?: (bytes: number) => void }
+    options: { pieceCid?: unknown; signal?: AbortSignal; onProgress?: (bytes: number) => void }
   ): Promise<{ pieceCid: unknown; size: number }>
   /** EIP-712 authorization for pulls/commits of these pieces on this provider. */
   presignForCommit(pieces: Array<{ pieceCid: unknown }>): Promise<unknown>
@@ -203,7 +203,7 @@ const pieceRoot = (cid: string): string => Buffer.from(CID.parse(cid).multihash.
 /** Consecutive non-GC commit failures before the run stops. */
 const MAX_COMMIT_FAILURES = 3
 
-/** How often a pipeline wait wakes to re-check flush deadlines. */
+/** How often a long wait wakes to re-check flush deadlines. */
 const FLUSH_POLL_MS = 60_000
 
 export interface DirectUploadSummary {
@@ -432,6 +432,38 @@ export async function runDirectUpload(
     })
     queuedPulls.push(pulls)
   }
+  /**
+   * Checks flush deadlines every FLUSH_POLL_MS until `pending` settles. A
+   * rejected `pending` is left to the caller. A flush error aborts the store
+   * behind `pending` and is thrown once `pending` has settled.
+   */
+  const flushWhilePending = async (pending: Promise<unknown>, abort: AbortController): Promise<void> => {
+    let settled = false
+    const done = pending.then(
+      () => {
+        settled = true
+      },
+      () => {
+        settled = true
+      }
+    )
+    try {
+      while (!settled) {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const tick = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, FLUSH_POLL_MS)
+        })
+        await Promise.race([done, tick])
+        clearTimeout(timer)
+        if (!settled) await maybeFlush(false)
+      }
+    } catch (err) {
+      stopping = true
+      abort.abort()
+      await done
+      throw err
+    }
+  }
   const drain = async (): Promise<void> => {
     await maybeFlush(true)
     // Flush after each pull, so an early secondary does not wait out the whole queue.
@@ -475,11 +507,21 @@ export async function runDirectUpload(
         // path; reaching this is a query bug.
         throw new Error(`sub-piece ${next.subPieceCid} has no local CAR path`)
       }
-
       const storeTimer = new Timer()
+      const abort = new AbortController()
+      const storing = storeCar(primary, deps, next.carPath, next.subPieceCid, abort.signal)
+      const parked = storing.then((stored) => {
+        db.recordUploadParked(next.subPieceCid, primary.providerId, 'primary', primary.dataSetId)
+        log.message(
+          `parked ${next.subPieceCid} (${formatFileSize(stored.size)}) on primary ${primary.providerId} ` +
+            `in ${formatDuration(storeTimer.stop())}`
+        )
+        queuePulls(next.subPieceCid)
+      })
+      await flushWhilePending(parked, abort)
       let stored: { size: number }
       try {
-        stored = await storeCar(primary, deps, next.carPath, next.subPieceCid)
+        stored = await storing
       } catch (err) {
         if (err instanceof CommPMismatchError) {
           db.markUploadFailed(next.subPieceCid, primary.providerId, 'primary', err.message)
@@ -493,13 +535,8 @@ export async function runDirectUpload(
         )
         continue
       }
+      await parked
       storedBytes += stored.size
-      db.recordUploadParked(next.subPieceCid, primary.providerId, 'primary', primary.dataSetId)
-      log.message(
-        `parked ${next.subPieceCid} (${formatFileSize(stored.size)}) on primary ${primary.providerId} ` +
-          `in ${formatDuration(storeTimer.stop())}`
-      )
-      queuePulls(next.subPieceCid)
       await maybeFlush(false)
     }
 
@@ -534,6 +571,9 @@ export async function runDirectUpload(
       log.message(
         `retrying ${retries.length + missingSecondaries.length} piece(s) that did not land (attempt ${attempt + 1})`
       )
+      // Normal flush checks after every transfer, not only after the whole
+      // backlog: a long recovery pass must not age its own early re-stores past
+      // the GC window while later pieces are still transferring.
       for (const { ctx, subPieceCid } of missingSecondaries) {
         await pullToSecondary(db, primary, ctx, subPieceCid)
         await maybeFlush(false)
@@ -549,13 +589,19 @@ export async function runDirectUpload(
           log.message(`error: ${subPieceCid} has no local CAR; cannot store it`)
           continue
         }
-        try {
-          const stored = await storeCar(ctx, deps, sub.carPath, sub.subPieceCid)
-          storedBytes += stored.size
+        const abort = new AbortController()
+        const storing = storeCar(ctx, deps, sub.carPath, sub.subPieceCid, abort.signal)
+        const parked = storing.then(() => {
           db.recordUploadParked(sub.subPieceCid, ctx.providerId, role, ctx.dataSetId)
           // Same fanout as the main loop, or a store that only lands on the last
           // attempt leaves the secondaries without a copy.
           queuePulls(sub.subPieceCid)
+        })
+        await flushWhilePending(parked, abort)
+        try {
+          const stored = await storing
+          await parked
+          storedBytes += stored.size
         } catch (err) {
           if (err instanceof CommPMismatchError) {
             db.markUploadFailed(sub.subPieceCid, ctx.providerId, role, err.message)
@@ -651,9 +697,10 @@ async function storeCar(
   ctx: UploadContextLike,
   deps: DirectUploadDeps,
   carPath: string,
-  subPieceCid: string
+  subPieceCid: string,
+  signal: AbortSignal
 ): Promise<{ size: number }> {
-  const result = await ctx.store(deps.openCar(carPath), { pieceCid: CID.parse(subPieceCid) })
+  const result = await ctx.store(deps.openCar(carPath), { pieceCid: CID.parse(subPieceCid), signal })
   // The committed CID must be the commitment over the bytes the provider
   // actually holds; trusting the SDK to throw on divergence is not enough.
   const got = String(result.pieceCid)

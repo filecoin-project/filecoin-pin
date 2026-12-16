@@ -31,7 +31,7 @@ import {
   runDirectUpload,
 } from './direct-upload.js'
 import { failureCategoryOf, StagingError } from './gateway.js'
-import { type BinBuilder, runPackCars } from './pack-cars.js'
+import { type BinBuilder, MAX_UPLOAD_BYTES, runPackCars } from './pack-cars.js'
 import { type StagedMember, stageMember, type VerifyCarOptions } from './verify-car.js'
 
 export interface MigrateRunOptions {
@@ -55,10 +55,25 @@ export interface MigrateRunOptions {
   assumedWindowMs?: number | undefined
   dataSetMetadata?: Record<string, string> | undefined
   withCDN?: boolean | undefined
+  /** Where members come from; defaults to the registered CIDs fetched from `gateways`. */
+  source?: MemberSource | undefined
   /** Test seam: replaces the gateway member stager. */
   stageMemberFn?: typeof stageMember | undefined
   /** Test seam: replaces the per-bin CAR assembler. */
   buildBin?: BinBuilder | undefined
+}
+
+/** Work items and how each one stages into a member CAR. */
+export interface MemberSource {
+  pending(): string[]
+  /** Bytes the item will stage, when the source knows it before downloading. */
+  size?(item: string): number
+  /** Bytes of a temporary copy that sits on disk beside the staged item while it is built. */
+  tempSize?(item: string): number
+  stage(item: string, memberDir: string, opts: VerifyCarOptions): Promise<StagedMember>
+  /** False when the member's CID is already staged or stored; the caller drops the copy. */
+  recordSuccess(item: string, member: StagedMember): boolean
+  recordFailure(item: string, error: string, category: FailureCategory): void
 }
 
 export interface MigrateSummary extends DirectUploadSummary {
@@ -91,13 +106,15 @@ class PipelineStuckError extends Error {
  * The staged-byte counter and its wait queue. Downloads gate on
  * `waitToStart`; eviction and member deletion call `free`, which wakes
  * waiters. The assembly reservation is implicit in the thresholds: new
- * downloads need `2x packTarget` of headroom and running downloads abort at
- * `total - packTarget`, so one pack assembly always fits under `total`.
+ * downloads need `2x packTarget` of headroom and a running download that has written past its own
+ * reservation aborts at `total - packTarget`, so one pack assembly always fits under `total`.
  */
 class StagingBudget {
   used = 0
   /** Extra bytes solo assemblies of free and in-flight members will write, held until the member is evicted. */
   reserved = 0
+  /** Downloads admitted and not yet settled, counted from the moment they reserve. */
+  inFlight = 0
   #waiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = []
   #failedWith: Error | null = null
   constructor(
@@ -140,8 +157,10 @@ class StagingBudget {
     return this.#waiters.length
   }
 
-  async waitToStart(onParked: () => void): Promise<void> {
-    while (this.used + this.reserved > this.startGate) {
+  async waitToStart(onParked: () => void, need = 0): Promise<void> {
+    const claimed = (): number => this.used + this.reserved
+    // A known size waits for its own room instead of starting, overrunning and downloading again.
+    while (claimed() > this.startGate || (claimed() > 0 && claimed() + need > this.hardCap)) {
       // A budget already declared dead must reject late arrivals too, or a
       // worker parking after failAll would wait forever.
       if (this.#failedWith != null) throw this.#failedWith
@@ -151,6 +170,8 @@ class StagingBudget {
       })
     }
     if (this.#failedWith != null) throw this.#failedWith
+    this.reserved += need
+    this.inFlight++
   }
 
   /** Park until something frees space, regardless of the start gate. */
@@ -169,7 +190,7 @@ class StagingBudget {
  * whose member file is missing or truncated go back to `pending`, and the
  * budget counter starts from what is actually still on disk.
  */
-async function sha256File(filePath: string): Promise<string> {
+export async function sha256File(filePath: string): Promise<string> {
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(filePath)) {
     hash.update(chunk as Uint8Array)
@@ -292,6 +313,15 @@ export async function runMigrate(
   deps: DirectUploadDeps = defaultDirectUploadDeps
 ): Promise<MigrateSummary> {
   const stage = opts.stageMemberFn ?? stageMember
+  const source: MemberSource = opts.source ?? {
+    pending: () => db.pendingCids(),
+    stage: (cid, memberDir, verifyOpts) => stage(cid, opts.gateways, memberDir, verifyOpts),
+    recordSuccess: (cid, member) => {
+      db.recordPieceSuccess(cid, member)
+      return true
+    },
+    recordFailure: (cid, error, category) => db.recordPieceFailure(cid, error, category),
+  }
 
   // Resolve the storage contexts once; the upload loop reuses them (and a
   // test fake sees a single setup call).
@@ -373,7 +403,6 @@ export async function runMigrate(
   // staged is stuck in unresolved commits, stop the producers so the run
   // finishes incomplete and resumable instead of hanging.
   let stuck = false
-  let inFlightDownloads = 0
   // Free-member bytes when a pack last built nothing; repacking the same members would loop.
   let idlePackFree = -1
   const checkStuck = (): void => {
@@ -385,7 +414,7 @@ export async function runMigrate(
       return
     }
     // An in-flight download re-evaluates when it lands; packing now would split its bin.
-    if (inFlightDownloads > 0) return
+    if (budget.inFlight > 0) return
     const free = db.freeMemberBytes()
     if (free > 0 && free !== idlePackFree) {
       void packNow()
@@ -444,8 +473,8 @@ export async function runMigrate(
 
   const producer = (async () => {
     try {
-      const pending = db.pendingCids()
-      log.message(`downloading ${pending.length} CID(s) (concurrency ${opts.concurrency}, budget-gated)...`)
+      const pending = source.pending()
+      log.message(`downloading ${pending.length} item(s) (concurrency ${opts.concurrency}, budget-gated)...`)
       let cursor = 0
       const worker = async (): Promise<void> => {
         while (cursor < pending.length) {
@@ -454,51 +483,81 @@ export async function runMigrate(
           // Retry the same CID until it stages, fails terminally, or the
           // pipeline is declared stuck.
           let overran = false
+          const size = source.size?.(cid) ?? 0
+          const need = size + Math.max(assemblyExtra(size), source.tempSize?.(cid) ?? 0)
+          if (size > MAX_UPLOAD_BYTES) {
+            source.recordFailure(
+              cid,
+              `${formatFileSize(size)} exceeds the ${formatFileSize(MAX_UPLOAD_BYTES)} per-piece upload cap; not backed up`,
+              'oversized'
+            )
+            continue
+          }
+          if (need > budget.hardCap) {
+            source.recordFailure(
+              cid,
+              `needs ${formatFileSize(need)} of staging, over the staging budget's ${formatFileSize(budget.hardCap)} download ceiling; raise --max-staged-bytes and re-run`,
+              'staging_budget'
+            )
+            continue
+          }
           for (;;) {
             try {
               // The same bytes would overrun again until something frees space.
               if (overran) await budget.waitForFree(checkStuck)
-              await budget.waitToStart(checkStuck)
+              await budget.waitToStart(checkStuck, need)
             } catch (err) {
               if (err instanceof PipelineStuckError) return
               throw err
             }
             let written = 0
-            let reservedHere = 0
-            // The stager refunds `written` to 0 before rethrowing; keep the peak for the ceiling check.
+            let temp = 0
+            let reservedHere = need
+            // The stager refunds its bytes to 0 before rethrowing; keep the peak for the ceiling check.
             let peak = 0
+            const account = (delta: number): void => {
+              if (delta < 0) budget.free(-delta)
+              else budget.add(delta)
+              // A temporary copy is gone before packing, so its space covers that much of the assembly reserve.
+              const reserve = Math.max(0, assemblyExtra(written) - temp, need - written - temp)
+              peak = Math.max(peak, written + temp + reserve)
+              budget.reserved += reserve - reservedHere
+              reservedHere = reserve
+              // A refund never throws, and bytes inside the object's own reservation never overran.
+              if (delta > 0 && written + temp + reserve > need && budget.used + budget.reserved > budget.hardCap) {
+                throw new StagingError(
+                  `staging budget exhausted while downloading ${cid}; retrying once space frees`,
+                  'staging_budget'
+                )
+              }
+            }
             const verifyOpts: VerifyCarOptions = {
               onBytes: (delta) => {
-                budget.add(delta)
                 written += delta
-                peak = Math.max(peak, written)
-                budget.reserved += assemblyExtra(written) - reservedHere
-                reservedHere = assemblyExtra(written)
-                if (budget.used + budget.reserved > budget.hardCap) {
-                  throw new StagingError(
-                    `staging budget exhausted while downloading ${cid}; retrying once space frees`,
-                    'staging_budget'
-                  )
-                }
+                account(delta)
+              },
+              onTempBytes: (delta) => {
+                temp += delta
+                account(delta)
               },
             }
             let member: StagedMember
-            inFlightDownloads++
             try {
-              member = await stage(cid, opts.gateways, opts.memberDir, verifyOpts)
+              member = await source.stage(cid, opts.memberDir, verifyOpts)
             } catch (err) {
               // The temp file is gone either way; return its bytes.
               budget.reserved -= reservedHere
+              budget.inFlight--
               budget.free(written)
               if (failureCategoryOf(err) === 'staging_budget') {
                 // A member whose own bytes overran the hard cap can never
                 // fit no matter how much eviction frees; retrying would spin
                 // on the same download forever.
-                if (peak + assemblyExtra(peak) > budget.hardCap) {
-                  db.recordPieceFailure(
+                if (peak > budget.hardCap) {
+                  source.recordFailure(
                     cid,
-                    `member CAR exceeds the staging budget's ${formatFileSize(budget.hardCap)} download ceiling; ` +
-                      `raise --max-staged-bytes and re-run`,
+                    `needs at least ${formatFileSize(peak)} of staging (the CAR, or for an encrypted GCS object the object plus its encrypted temporary copy), ` +
+                      `over the staging budget's ${formatFileSize(budget.hardCap)} download ceiling; raise --max-staged-bytes and re-run`,
                     'staging_budget'
                   )
                   break
@@ -507,12 +566,24 @@ export async function runMigrate(
                 continue
               }
               const message = err instanceof Error ? err.message : String(err)
-              db.recordPieceFailure(cid, message, failureCategoryOf(err))
+              source.recordFailure(cid, message, failureCategoryOf(err))
               break
-            } finally {
-              inFlightDownloads--
             }
-            db.recordPieceSuccess(cid, member)
+            // The object may have taken less room than its listed size claimed up front.
+            const shrank = assemblyExtra(written) < reservedHere
+            budget.reserved += assemblyExtra(written) - reservedHere
+            reservedHere = assemblyExtra(written)
+            if (!source.recordSuccess(cid, member)) {
+              await unlink(member.memberCarPath).catch(() => undefined)
+              budget.reserved -= reservedHere
+              budget.inFlight--
+              // As with eviction: bytes return only once the file is off the disk.
+              const gone = (await stat(member.memberCarPath).catch(() => null)) == null
+              budget.free(gone ? written : 0)
+              break
+            }
+            budget.inFlight--
+            if (shrank) budget.wakeAll()
             if (db.freeMemberBytes() >= opts.packTargetBytes) {
               // Kick the packer without awaiting it: parking a download
               // worker behind an assembly would serialize the stages this
