@@ -140,7 +140,7 @@ Filecoin Pin collects telemetry.  A few things:
 
 What we collect:
 * **Per-upload copy outcomes** posted directly to [BetterStack's HTTP metrics ingestion endpoint](https://betterstack.com/docs/logs/ingesting-data/http/metrics/), so we can measure the success rate of multi-copy uploads and identify which storage providers (or pipeline steps) are failing. See [`documentation/events-and-metrics.md`](documentation/events-and-metrics.md) for the full schema, including the underlying events and the relationship between this metric and the Synapse SDK's upload result.
-* **Console link attribution.** The Filecoin Cloud console links the CLI prints (`login`, funding top-up, `logout`, `dashboard`) carry `utm_source`, `utm_medium`, `utm_term`, and `utm_content` (the agent name from [`@vercel/detect-agent`](https://www.npmjs.com/package/@vercel/detect-agent), `human`, or `automation`), so the console's web analytics can attribute visits to the CLI and split human from agent traffic. Nothing is sent by filecoin-pin itself; the params travel in the URL you open. See [Console Link Attribution](documentation/events-and-metrics.md#console-link-attribution).
+* **Console link attribution.** The Filecoin Cloud console links the CLI prints (`login`, funding top-up, `logout`, `dashboard`) carry `utm_source`, `utm_medium`, `utm_term`, and `utm_content` (the agent name from [`@vercel/detect-agent`](https://www.npmjs.com/package/@vercel/detect-agent), `human`, or `automation`), so the console's web analytics can attribute visits to the CLI and split human from agent traffic. These parameters travel in the URL you open. Upload metrics separately send the known agent, `human`, `automation`, or `other` as a driver label. See [Console Link Attribution](documentation/events-and-metrics.md#console-link-attribution).
 
 
   **Delivery model.** Each `executeUpload` fires its own HTTP POST containing one [`uploadCopyStatus`](documentation/events-and-metrics.md#uploadCopyStatus) counter and one paired [`uploadCopyBytes`](documentation/events-and-metrics.md#uploadCopyBytes) gauge per resolved copy outcome — there is no in-memory buffer or periodic flush. The CLI, pinning server, and GitHub Action `await flushTelemetry()` before exit so any in-flight request finishes. **Long-running consumers that terminate via `process.exit()`, `SIGINT`, or `SIGTERM` should do the same** (`flushTelemetry` is exported from `filecoin-pin/core/telemetry`). To silence subsequent `recordUploadResult` calls without exiting the process, call `configureTelemetry({ disabled: true })`.
@@ -282,12 +282,14 @@ filecoin-pin add myfile.txt
 * `-v`, `--verbose`: Verbose output
 * `--private-key`: Ethereum-style (`0x`) private key (wallet and signer), funded with USDFC
 * `--wallet-address`: Session key mode: owner wallet address
-* `--session-key`: Session key mode: the session key's **private key** (printed as `SESSION_KEY` by `filecoin-pin session create` / `session generate`), not the session address. Each command checks only the permissions it needs; see [Session-Key Permissions](#session-key-permissions) below.
+* `--session-key`: Session key mode: the session key's **private key** (saved as `SESSION_KEY` in `session.env` by `filecoin-pin login`, or printed by `filecoin-pin session create`), not the session address. Each command checks only the permissions it needs; see [Session-Key Permissions](#session-key-permissions) below.
 * `--network`: Filecoin network to use: `mainnet`, `calibration`, or `devnet` (default: `mainnet`). Mutually exclusive with `--rpc-url`.
 * `--rpc-url`: Filecoin RPC endpoint. Filecoin Pin probes its `eth_chainId` to derive the chain. Mutually exclusive with `--network`.
 * `--credentials-file <path>`: Load credentials (e.g. `SESSION_KEY`, `WALLET_ADDRESS`) from a dotenv-style file, e.g. a downloaded credentials file. Flags and environment variables always win over the file, across auth modes too: `PRIVATE_KEY` in the shell beats a session key pair in the file.
 
 Other arguments are possible for individual commands, use `--help` to find out more.
+
+If `add` or `import` finds fewer data sets than requested with `--data-set-metadata`, keep the metadata and add one `--provider-id <id>` per requested copy. Include the provider IDs shown in the error, then choose distinct IDs for the remaining copies from the [service provider registry](https://filecoin.cloud/service-providers). Filecoin Pin resolves or creates a data set on each selected provider. Use `--data-set-id` instead to target existing data sets directly. Add `--dry-run` first to see how many data sets the upload would create and estimate its cost.
 
 ### Login
 
