@@ -25,10 +25,17 @@ import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, rename, unlink } from 'node:fs/promises'
 import path from 'node:path'
+import { Readable } from 'node:stream'
+import type { WriteTarget } from '@filoz/keysmith'
 import { hasher } from '@filoz/synapse-core/piece'
 import { SIZE_CONSTANTS } from '@filoz/synapse-sdk'
 import { CarBlockIterator, CarWriter } from '@ipld/car'
+import * as fee from 'filecoin-encryption-envelope'
 import { CID } from 'multiformats/cid'
+import { ENCRYPTED_FILE_NAME } from '../common/encryption.js'
+import { newPieceKey } from '../common/group-key.js'
+import { CAR_CONTENT_TYPE } from '../common/unixfs-car-layout.js'
+import { createCarFromStream } from '../core/unixfs/car-builder.js'
 import { log } from '../utils/cli-logger.js'
 import type { MigrationDB, PieceRow } from './db.js'
 import { createFileSink } from './verify-car.js'
@@ -482,5 +489,48 @@ async function buildOneBin(
     await file.destroy()
     if (await unlinkGone(tmpPath)) onBytes?.(-written)
     throw err
+  }
+}
+
+/**
+ * `--private`: a builder that seals each assembled pack under one fresh key of `target` and wraps
+ * the envelope as a single-root `encrypted.fee` CAR, the only shape a private data set accepts.
+ */
+export function sealedBinBuilder(target: WriteTarget, inner: BinBuilder = buildOneBin): BinBuilder {
+  return async (bin, carStore, memberPaths, onBytes) => {
+    const pack = await inner(bin, carStore, memberPaths, onBytes)
+    const key = newPieceKey(target)
+    let sealedPath: string | undefined
+    try {
+      const envelope = (Readable.toWeb(createReadStream(pack.filePath)) as ReadableStream<Uint8Array>).pipeThrough(
+        fee.encrypt({
+          cek: key.cek,
+          contentLength: pack.assembledBytes,
+          contentType: CAR_CONTENT_TYPE,
+          appMetadata: key.appMetadata,
+        })
+      )
+      sealedPath = (await createCarFromStream(envelope, ENCRYPTED_FILE_NAME, { tempDir: carStore })).carPath
+      const pieceHasher = hasher()
+      const sha = createHash('sha256')
+      let assembledBytes = 0
+      for await (const chunk of createReadStream(sealedPath)) {
+        pieceHasher.write(chunk)
+        sha.update(chunk)
+        assembledBytes += chunk.length
+      }
+      const pieceCid = pieceHasher.finalize().toString()
+      const filePath = path.join(carStore, `${pieceCid}.car`)
+      await rename(sealedPath, filePath)
+      onBytes?.(assembledBytes)
+      if (await unlinkGone(pack.filePath)) onBytes?.(-pack.assembledBytes)
+      return { pieceCid, assembledBytes, sha256: sha.digest('hex'), filePath }
+    } catch (err) {
+      if (sealedPath != null) await unlinkGone(sealedPath)
+      if (await unlinkGone(pack.filePath)) onBytes?.(-pack.assembledBytes)
+      throw err
+    } finally {
+      key.cek.fill(0)
+    }
   }
 }

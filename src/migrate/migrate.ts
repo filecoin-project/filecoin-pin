@@ -16,7 +16,7 @@ import pino, { type Logger } from 'pino'
 import { type Address, concat, type Hex, keccak256, slice, toHex } from 'viem'
 import { CliFatal, isCliFatal } from '../common/cli-errors.js'
 import { assertUploadFunds, rerunHint } from '../common/funds-preflight.js'
-import { type OwnerGroupKey, ownerGroupKey, ownerSigner } from '../common/group-key.js'
+import { type OwnerGroupKey, ownerGroupKey, ownerSigner, READ_KEY, READ_RESTRICTED } from '../common/group-key.js'
 import { assertExplicitDataSets, uploadExcludedKeys, validatePaymentSetup } from '../common/upload-flow.js'
 import { getDataDirectory } from '../config.js'
 import { DEFAULT_COPIES, IPFS_INDEXED_METADATA } from '../core/synapse/constants.js'
@@ -43,7 +43,7 @@ import { chainSupportsFilbeam, printEgressNotice } from '../utils/cli-options-eg
 import { MigrationDB } from './db.js'
 import { DEFAULT_ASSUMED_WINDOW_MS } from './gc-window.js'
 import { adcFetch, type GcsFetch, gcsHasObjects, gcsSource, listGcsObjects, parseGcsUrl } from './gcs.js'
-import { DEFAULT_PACK_TARGET_BYTES, MAX_UPLOAD_BYTES, MIN_UPLOAD_BYTES } from './pack-cars.js'
+import { DEFAULT_PACK_TARGET_BYTES, MAX_UPLOAD_BYTES, MIN_UPLOAD_BYTES, sealedBinBuilder } from './pack-cars.js'
 import { type MigrateSummary, runMigrate } from './run-migrate.js'
 import { parseCidList } from './util.js'
 
@@ -72,6 +72,8 @@ export interface NormalizedMigrateOptions {
   maxStagedBytes: number | null
   /** `--encrypt`: each object is uploaded as its `add --encrypt` envelope. */
   encrypt: boolean
+  /** `--private`: each pack is sealed again as one envelope and stored on private data sets. */
+  private: boolean
 }
 
 /**
@@ -118,9 +120,18 @@ export function normalizeMigrateOptions(options: Record<string, unknown>, gcs = 
         `raise it or lower --pack-target-size`
     )
   }
-  const encrypt = options.encrypt === true
+  const isPrivate = options.private === true
+  const encrypt = options.encrypt === true || isPrivate
   if (encrypt && !gcs) {
-    throw new Error('--encrypt applies only to a gs:// source: content in a CID list is already public on IPFS')
+    throw new Error(
+      `${isPrivate ? '--private' : '--encrypt'} applies only to a gs:// source: content in a CID list is already public on IPFS`
+    )
+  }
+  if (isPrivate && egressProvider === 'beam') {
+    throw new Error("--private can't be used with --egress-provider beam: FilBeam serves pieces publicly")
+  }
+  if (isPrivate && copies !== 1) {
+    throw new Error('--private stores one copy for now: pass --copies 1')
   }
   return {
     packTargetBytes,
@@ -131,6 +142,7 @@ export function normalizeMigrateOptions(options: Record<string, unknown>, gcs = 
     withCDN: egressProvider === 'beam',
     maxStagedBytes,
     encrypt,
+    private: isPrivate,
   }
 }
 
@@ -173,13 +185,14 @@ export async function assertMigrateDataSets(
   synapse: Synapse,
   dataSetIds: bigint[],
   groupKey: OwnerGroupKey | undefined,
-  logger: Logger
+  logger: Logger,
+  isPrivate = false
 ): Promise<void> {
   await assertExplicitDataSets(
     synapse,
     dataSetIds,
-    { ...groupKey?.dataSetMetadata, ...IPFS_INDEXED_METADATA },
-    uploadExcludedKeys({ encrypted: groupKey != null, ipfsIndexing: true }),
+    { ...groupKey?.dataSetMetadata, ...(isPrivate && { [READ_KEY]: READ_RESTRICTED }), ...IPFS_INDEXED_METADATA },
+    uploadExcludedKeys({ encrypted: groupKey != null, restricted: isPrivate, ipfsIndexing: true }),
     logger
   )
 }
@@ -231,10 +244,11 @@ export async function registerListing(
   sourceArg: string,
   gcs: GcsScope,
   fetchFn: GcsFetch,
-  groupKeyId?: string
+  groupKeyId?: string,
+  isPrivate = false
 ): Promise<number> {
   // Up front: a resumed listing can come back empty, and `stage` holds every object to the recorded mode.
-  db.recordSourceMode(groupKeyId)
+  db.recordSourceMode(groupKeyId, isPrivate)
   const cursor = db.listingCursor()
   if (cursor != null) cliLog.line(`Resuming the interrupted listing of ${sourceArg} at ${cursor}`)
   for await (const page of listGcsObjects(gcs, fetchFn, cursor)) db.addSources(page, groupKeyId)
@@ -339,9 +353,13 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
       spinner.stop(`${pc.green('✓')} Encryption key derived`)
     }
     if (contextSelection.dataSetIds != null) {
-      await assertMigrateDataSets(synapse, contextSelection.dataSetIds, groupKey, logger)
+      await assertMigrateDataSets(synapse, contextSelection.dataSetIds, groupKey, logger, normalized.private)
     }
-    const dataSetMetadata = { ...MIGRATE_DATA_SET_METADATA, ...groupKey?.dataSetMetadata }
+    const dataSetMetadata = {
+      ...MIGRATE_DATA_SET_METADATA,
+      ...groupKey?.dataSetMetadata,
+      ...(normalized.private && { [READ_KEY]: READ_RESTRICTED }),
+    }
 
     // The total upload size is unknown until CIDs download, so the check
     // here is "can the account pay for one packed piece"; per-batch capacity
@@ -386,7 +404,9 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
       db.addCids(cids)
       const groupKeyId = groupKey?.target.ref.groupKeyId
       const objects =
-        gcs != null && gcsFetch != null ? await registerListing(db, sourceArg, gcs, gcsFetch, groupKeyId) : 0
+        gcs != null && gcsFetch != null
+          ? await registerListing(db, sourceArg, gcs, gcsFetch, groupKeyId, normalized.private)
+          : 0
       cliLog.line(`Registered ${cids.length + objects} item(s) from ${sourceArg} (state: ${db.path})`)
       cliLog.flush()
 
@@ -406,6 +426,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
         dataSetMetadata: contextSelection.dataSetIds == null ? dataSetMetadata : undefined,
         withCDN,
         source: gcsFetch == null ? undefined : gcsSource(db, gcsFetch, groupKey?.target),
+        ...(normalized.private && groupKey != null && { buildBin: sealedBinBuilder(groupKey.target) }),
       })
 
       printSummary(summary)
