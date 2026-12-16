@@ -1,15 +1,17 @@
 import { noise } from '@chainsafe/libp2p-noise'
 import { yamux } from '@chainsafe/libp2p-yamux'
-import { bitswap } from '@helia/block-brokers'
+import { withBitswap } from '@helia/bitswap'
 import type { Helia } from '@helia/interface'
-import { httpGatewayRouting, libp2pRouting } from '@helia/routers'
-import { Helia as HeliaClass } from '@helia/utils'
+import { withLibp2pLight } from '@helia/libp2p/light'
+import * as dagCbor from '@ipld/dag-cbor'
+import * as dagJson from '@ipld/dag-json'
 import { identify } from '@libp2p/identify'
 import { tcp } from '@libp2p/tcp'
 import { multiaddr } from '@multiformats/multiaddr'
-import { MemoryDatastore } from 'datastore-core'
-import { createLibp2p } from 'libp2p'
+import { createHeliaLight } from 'helia/light'
 import type { CID } from 'multiformats/cid'
+import * as json from 'multiformats/codecs/json'
+import { sha512 } from 'multiformats/hashes/sha2'
 import type { Logger } from 'pino'
 import { CARWritingBlockstore } from './core/car/index.js'
 import type { Config } from './core/synapse/index.js'
@@ -46,19 +48,6 @@ export async function createPinningHeliaNode(options: PinningHeliaOptions): Prom
     })
     .filter((addr) => addr != null)
 
-  const libp2p = await createLibp2p({
-    addresses: {
-      listen: ['/ip4/0.0.0.0/tcp/0'], // Random port
-    },
-    transports: [tcp()],
-    connectionEncrypters: [noise()],
-    streamMuxers: [yamux()],
-    services: {
-      identify: identify({ maxMessageSize: IDENTIFY_MAX_MESSAGE_SIZE }),
-    },
-    // No bootstrap or mdns - we'll connect directly to origins
-  })
-
   // Create CAR-writing blockstore
   const carBlockstore = new CARWritingBlockstore({
     rootCID,
@@ -75,18 +64,24 @@ export async function createPinningHeliaNode(options: PinningHeliaOptions): Prom
     logger.warn({ cid: data.cid.toString() }, 'Block not found during fetch')
   })
 
-  // The `helia` meta-package's createHelia statically imports its default
-  // libp2p config, including @libp2p/webrtc and its node-datachannel native
-  // module. This node supplies its own TCP-only libp2p, so Helia is
-  // constructed directly from @helia/utils. libp2pRouting and
-  // httpGatewayRouting are the same routers createHelia configures.
-  const helia = new HeliaClass({
-    libp2p,
-    blockstore: carBlockstore,
-    datastore: new MemoryDatastore(),
-    blockBrokers: [bitswap()],
-    routers: [libp2pRouting(libp2p), httpGatewayRouting()],
-  })
+  // light entry points skip @libp2p/webrtc (node-datachannel); codecs/hashers match createHelia
+  const helia = withBitswap(
+    withLibp2pLight(
+      createHeliaLight({ blockstore: carBlockstore, codecs: [dagCbor, dagJson, json], hashers: [sha512] }),
+      {
+        addresses: {
+          listen: ['/ip4/0.0.0.0/tcp/0'], // Random port
+        },
+        transports: [tcp()],
+        connectionEncrypters: [noise()],
+        streamMuxers: [yamux()],
+        services: {
+          identify: identify({ maxMessageSize: IDENTIFY_MAX_MESSAGE_SIZE }),
+        },
+        // No bootstrap or mdns - we'll connect directly to origins
+      }
+    )
+  )
   await helia.start()
 
   logger.info(`Pinning Helia node started with peer ID: ${helia.libp2p.peerId.toString()}`)
