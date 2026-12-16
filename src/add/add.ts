@@ -10,7 +10,7 @@ import { rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { authorizationHeader, type PieceMetadata } from '@filoz/keysmith'
+import { type PieceMetadata, scopeAuthorizationHeader } from '@filoz/keysmith'
 import { AddPiecesPermission, CreateDataSetPermission } from '@filoz/synapse-core/session-key'
 import { SIZE_CONSTANTS } from '@filoz/synapse-core/utils'
 import type { Synapse, TransformSourceUrl } from '@filoz/synapse-sdk'
@@ -115,19 +115,36 @@ async function copyServiceUrls(synapse: Synapse, copies: readonly { providerId: 
   return providers.flatMap((provider) => provider?.pdp?.serviceURL ?? [])
 }
 
+/** How long a pull grant lives, and how much of that must be left to reuse it, in seconds. */
+const PULL_GRANT_LIFETIME = 240
+const PULL_GRANT_MIN_LEFT = 60
+
 /**
- * Adds a grant for the piece to a pull source URL, as the userinfo `FOC%20Grant:<token>@` that Curio forwards to
- * the source provider as basic auth. The grant is signed with the uploader's read claim, as that claim's bearer,
- * and is valid for Keysmith's default few minutes, so each call signs a fresh one.
+ * Adds a grant to a pull source URL, as the userinfo `FOC%20Grant:<token>@` that Curio forwards to the source
+ * provider as basic auth. The grant is a scope request signed with the uploader's read claim, as that claim's
+ * bearer: one signature reads every piece of the upload, so a batch of secondary copies needs only one. It lives a
+ * few minutes and is signed again once less than a minute is left.
  */
 function grantSigner(bearer: OwnerSigner, groupKey: OwnerGroupKey): TransformSourceUrl | undefined {
   const claim = groupKey.readClaim
   if (claim == null) return undefined
-  return async (url, pieceCid) => {
-    const header = await authorizationHeader(bearer, claim, { pieceCid: pieceCid.bytes })
+  let grant: { token: Promise<string>; expires: number } | undefined
+  return async (url) => {
+    const now = Math.floor(Date.now() / 1000)
+    if (grant == null || grant.expires - now < PULL_GRANT_MIN_LEFT) {
+      const signing = scopeAuthorizationHeader(bearer, claim, { expiresIn: PULL_GRANT_LIFETIME, now }).then((header) =>
+        header.slice('FOC-Grant '.length)
+      )
+      const current = { token: signing, expires: now + PULL_GRANT_LIFETIME }
+      grant = current
+      // A failed signature is not reused: the next call signs again.
+      signing.catch(() => {
+        if (grant === current) grant = undefined
+      })
+    }
     const withGrant = new URL(url)
     withGrant.username = 'FOC%20Grant'
-    withGrant.password = header.slice('FOC-Grant '.length)
+    withGrant.password = await grant.token
     return withGrant.toString()
   }
 }
