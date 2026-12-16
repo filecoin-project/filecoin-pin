@@ -1,4 +1,4 @@
-import type { FilecoinChain, PDPProvider, PieceCID, Synapse, TransformSourceUrl } from '@filoz/synapse-sdk'
+import type { FilecoinChain, PDPProvider, PieceCID, Synapse, PullAuthorization } from '@filoz/synapse-sdk'
 import { calibration, mainnet } from '@filoz/synapse-sdk'
 import type { StorageContext } from '@filoz/synapse-sdk/storage'
 import type { CID } from 'multiformats/cid'
@@ -305,11 +305,11 @@ export interface UploadExecutionOptions {
   ipfsIndexing?: boolean
 
   /**
-   * Rewrites the URL secondary providers pull each piece from, such as to add a grant so they can copy a
+   * Returns the `Authorization` header for secondary providers' pull requests, such as a grant so they can copy a
    * private (`read: restricted`) piece from the primary's `/download`. Required for a private upload with
    * more than one copy.
    */
-  transformSourceUrl?: TransformSourceUrl
+  pullAuthorization?: PullAuthorization
 }
 
 export interface UploadExecutionResult extends SynapseUploadResult {
@@ -459,8 +459,8 @@ export async function executeUpload(
   if (options.ipfsIndexing != null) {
     uploadOptions.ipfsIndexing = options.ipfsIndexing
   }
-  if (options.transformSourceUrl != null) {
-    uploadOptions.transformSourceUrl = options.transformSourceUrl
+  if (options.pullAuthorization != null) {
+    uploadOptions.pullAuthorization = options.pullAuthorization
   }
 
   const uploadResult = await uploadToSynapse(synapse, carData, rootCid, logger, uploadOptions)

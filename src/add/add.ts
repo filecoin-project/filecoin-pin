@@ -13,7 +13,7 @@ import { Readable } from 'node:stream'
 import { type PieceMetadata, scopeAuthorizationHeader } from '@filoz/keysmith'
 import { AddPiecesPermission, CreateDataSetPermission } from '@filoz/synapse-core/session-key'
 import { SIZE_CONSTANTS } from '@filoz/synapse-core/utils'
-import type { Synapse, TransformSourceUrl } from '@filoz/synapse-sdk'
+import type { Synapse, PullAuthorization } from '@filoz/synapse-sdk'
 import pc from 'picocolors'
 import pino, { type Logger } from 'pino'
 import type { Hex } from 'viem'
@@ -120,32 +120,27 @@ const PULL_GRANT_LIFETIME = 240
 const PULL_GRANT_MIN_LEFT = 60
 
 /**
- * Adds a grant to a pull source URL, as the userinfo `FOC%20Grant:<token>@` that Curio forwards to the source
- * provider as basic auth. The grant is a scope request signed with the uploader's read claim, as that claim's
- * bearer: one signature reads every piece of the upload, so a batch of secondary copies needs only one. It lives a
- * few minutes and is signed again once less than a minute is left.
+ * Returns the `Authorization` header for secondary providers' pull requests, which Curio passes on to the primary's
+ * `/download`. The grant is a scope request signed with the uploader's read claim, as that claim's bearer: one
+ * signature reads every piece of the upload, so each batch of secondary copies needs only one. It lives a few minutes
+ * and is signed again once less than a minute is left.
  */
-function grantSigner(bearer: OwnerSigner, groupKey: OwnerGroupKey): TransformSourceUrl | undefined {
+function grantSigner(bearer: OwnerSigner, groupKey: OwnerGroupKey): PullAuthorization | undefined {
   const claim = groupKey.readClaim
   if (claim == null) return undefined
-  let grant: { token: Promise<string>; expires: number } | undefined
-  return async (url) => {
+  let grant: { header: Promise<string>; expires: number } | undefined
+  return async () => {
     const now = Math.floor(Date.now() / 1000)
     if (grant == null || grant.expires - now < PULL_GRANT_MIN_LEFT) {
-      const signing = scopeAuthorizationHeader(bearer, claim, { expiresIn: PULL_GRANT_LIFETIME, now }).then((header) =>
-        header.slice('FOC-Grant '.length)
-      )
-      const current = { token: signing, expires: now + PULL_GRANT_LIFETIME }
+      const signing = scopeAuthorizationHeader(bearer, claim, { expiresIn: PULL_GRANT_LIFETIME, now })
+      const current = { header: signing, expires: now + PULL_GRANT_LIFETIME }
       grant = current
       // A failed signature is not reused: the next call signs again.
       signing.catch(() => {
         if (grant === current) grant = undefined
       })
     }
-    const withGrant = new URL(url)
-    withGrant.username = 'FOC%20Grant'
-    withGrant.password = await grant.token
-    return withGrant.toString()
+    return grant.header
   }
 }
 
@@ -253,7 +248,7 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
   // Declared here so the finally below zeroes its key on every exit path.
   let groupKey: OwnerGroupKey | undefined
   // A private upload's secondary copies pull from the primary's /download, each URL carrying a fresh grant.
-  let transformSourceUrl: TransformSourceUrl | undefined
+  let pullAuthorization: PullAuthorization | undefined
 
   try {
     // Checked by keysmith's rules before any signature or upload.
@@ -339,13 +334,13 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
           readClaim: options.private === true,
         })
         spinner.stop(`${pc.green('✓')} Encryption key derived`)
-        if (options.private === true) transformSourceUrl = grantSigner(signer, groupKey)
+        if (options.private === true) pullAuthorization = grantSigner(signer, groupKey)
       } else if ('sessionKey' in config && config.sessionKey != null) {
         spinner.start("Opening this session key's group key Grant...")
         groupKey = await sessionGroupKey(synapse, config.sessionKey, group, logger)
         spinner.stop(`${pc.green('✓')} Group key Grant opened`)
         if (options.private === true)
-          transformSourceUrl = grantSigner(privateKeyToAccount(config.sessionKey as Hex), groupKey)
+          pullAuthorization = grantSigner(privateKeyToAccount(config.sessionKey as Hex), groupKey)
       } else {
         // A plain Error, so the catch below prints it (a CliFatal is taken as already shown).
         throw new Error(OWNER_WALLET_REQUIRED)
@@ -524,7 +519,7 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
       ...(pieceMetadata && { pieceMetadata }),
       ...(effectiveDataSetMetadata && { metadata: effectiveDataSetMetadata }),
       ...(options.copies != null && { copies: options.copies }),
-      ...(transformSourceUrl != null && { transformSourceUrl }),
+      ...(pullAuthorization != null && { pullAuthorization }),
     }
     if (contextSelection.providerIds) {
       uploadOptions.providerIds = contextSelection.providerIds

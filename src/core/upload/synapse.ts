@@ -12,7 +12,7 @@ import type {
   PieceCID,
   PullStatus,
   Synapse,
-  TransformSourceUrl,
+  PullAuthorization,
   UploadResult,
 } from '@filoz/synapse-sdk'
 import { METADATA_KEYS, type PDPProvider } from '@filoz/synapse-sdk'
@@ -119,11 +119,11 @@ export interface SynapseUploadOptions {
   ipfsIndexing?: boolean
 
   /**
-   * Rewrites the URL secondary providers pull each piece from, such as to add a grant so they can copy a
+   * Returns the `Authorization` header for secondary providers' pull requests, such as a grant so they can copy a
    * private (`read: restricted`) piece from the primary's `/download`. Required for a private upload with
    * more than one copy.
    */
-  transformSourceUrl?: TransformSourceUrl
+  pullAuthorization?: PullAuthorization
 }
 
 export interface SynapseUploadResult {
@@ -374,8 +374,8 @@ export async function uploadToSynapse(
   if (options.signal != null) {
     uploadOptions.signal = options.signal
   }
-  if (options.transformSourceUrl != null) {
-    uploadOptions.transformSourceUrl = options.transformSourceUrl
+  if (options.pullAuthorization != null) {
+    uploadOptions.pullAuthorization = options.pullAuthorization
   }
 
   const synapseResult: UploadResult = await synapse.storage.upload(carData, uploadOptions)

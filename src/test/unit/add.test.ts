@@ -1113,32 +1113,25 @@ describe('Add Command', () => {
         expect(final?.bearer).toBe(privateKeyToAccount(share.accessKey ?? '0x').address)
       })
 
-      it('signs one scope grant that secondary copies use to pull every piece from /download', async () => {
+      it('signs one scope grant that secondary copies send to pull every piece from /download', async () => {
         await runAdd({ ...auth, filePath: testFile, private: true })
 
         const { performUpload } = await import('../../common/upload-flow.js')
-        const transformSourceUrl = vi.mocked(performUpload).mock.calls[0]?.[3]?.transformSourceUrl
-        expect(transformSourceUrl).toBeTypeOf('function')
-        const pieces = [
-          CID.parse('bafkzcibcgmcfzo4vnay2rysh5udpp4ut7lprug3enpwikqvmnjgnekjjcnrwsjy'),
-          CID.create(1, raw.code, await sha256.digest(new Uint8Array([1]))),
-        ]
-        const urls = await Promise.all(
-          pieces.map((piece) => transformSourceUrl?.(`https://sp1.test/download/${piece}`, piece as never))
-        )
-        for (const url of urls) expect(url).toMatch(/^https:\/\/FOC%20Grant:[A-Za-z0-9_-]+@sp1\.test\/download\//)
-        // One signature serves both pieces: a scope request, which names no piece
-        const tokens = urls.map((url) => new URL(url ?? '').password)
-        expect(tokens[1]).toBe(tokens[0])
-        const { request } = decodePresentation(Buffer.from(tokens[0] ?? '', 'base64url'))
+        const pullAuthorization = vi.mocked(performUpload).mock.calls[0]?.[3]?.pullAuthorization
+        expect(pullAuthorization).toBeTypeOf('function')
+        // One signature serves every pull request: a scope request, which names no piece
+        const headers = await Promise.all([pullAuthorization?.(), pullAuthorization?.()])
+        expect(headers[0]).toMatch(/^FOC-Grant [A-Za-z0-9_-]+$/)
+        expect(headers[1]).toBe(headers[0])
+        const { request } = decodePresentation(Buffer.from(headers[0]?.slice('FOC-Grant '.length) ?? '', 'base64url'))
         expect(request.pieceCid).toBeUndefined()
       })
 
-      it('passes no transformSourceUrl for an encrypted upload that is not private', async () => {
+      it('passes no pullAuthorization for an encrypted upload that is not private', async () => {
         await runAdd({ ...auth, filePath: testFile, encrypt: true })
 
         const { performUpload } = await import('../../common/upload-flow.js')
-        expect(vi.mocked(performUpload).mock.calls[0]?.[3]).not.toHaveProperty('transformSourceUrl')
+        expect(vi.mocked(performUpload).mock.calls[0]?.[3]).not.toHaveProperty('pullAuthorization')
       })
 
       it('refuses read in --data-set-metadata on a plain upload too', async () => {
@@ -1214,11 +1207,8 @@ describe('Add Command', () => {
         await runAdd({ ...session, filePath: testFile, private: true })
 
         const { performUpload } = await import('../../common/upload-flow.js')
-        const transformSourceUrl = vi.mocked(performUpload).mock.calls[0]?.[3]?.transformSourceUrl
-        const piece = CID.parse('bafkzcibcgmcfzo4vnay2rysh5udpp4ut7lprug3enpwikqvmnjgnekjjcnrwsjy')
-        expect(await transformSourceUrl?.(`https://sp1.test/download/${piece}`, piece as never)).toMatch(
-          /^https:\/\/FOC%20Grant:[A-Za-z0-9_-]+@sp1\.test\/download\//
-        )
+        const pullAuthorization = vi.mocked(performUpload).mock.calls[0]?.[3]?.pullAuthorization
+        expect(await pullAuthorization?.()).toMatch(/^FOC-Grant [A-Za-z0-9_-]+$/)
       })
 
       it("reuses only the Grant's group key, and only when its data sets agree with the Grant", async () => {
