@@ -388,9 +388,12 @@ export async function resolveUploadTargets(
 
   if (resolution.kind === 'too-few-matches') {
     spinner.stop(`${pc.red('✗')} --data-set-metadata matched too few data sets`)
+    const matches = resolution.matchedDataSets.map((dataSet) => `${dataSet.dataSetId} (provider ${dataSet.providerId})`)
     throw new Error(
-      `--data-set-metadata matched only ${resolution.matchedIds.length} data set(s) (${resolution.matchedIds.join(', ')}) ` +
-        `but expected ${resolution.expected} (lower --copies, widen the filter, or pass --data-set-id).`
+      `--data-set-metadata matched only ${matches.length} data set(s) (${matches.join(', ')}) ` +
+        `but expected ${resolution.expected}. Keep the same --data-set-metadata and repeat --provider-id once per requested copy. ` +
+        'Include the listed providers and choose distinct providers for any remaining copies. ' +
+        'To target existing data sets directly, pass --data-set-id instead.'
     )
   }
 
@@ -453,6 +456,9 @@ export interface UploadFlowOptions {
 
   /** Data set metadata applied when creating or matching contexts. */
   metadata?: Record<string, string>
+
+  /** Whether the caller encrypted the input, for upload metrics. */
+  encrypted?: boolean
 
   /** Skip IPNI advertisement verification after upload */
   skipIpniVerification?: boolean
@@ -912,6 +918,7 @@ export async function performUpload(
   const uploadResult = await executeUpload(synapse, carData, rootCid, {
     logger,
     contextId: `${contextType}-${Date.now()}`,
+    ...(options.encrypted !== undefined && { encrypted: options.encrypted }),
     ...(pieceMetadata && { pieceMetadata }),
     ...(options.copies != null && { copies: options.copies }),
     ...(options.providerIds != null && { providerIds: options.providerIds }),
