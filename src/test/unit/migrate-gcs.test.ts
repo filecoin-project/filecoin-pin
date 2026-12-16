@@ -7,8 +7,9 @@ import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { gzipSync } from 'node:zlib'
 import { deriveGroupKey, type WriteTarget, writeTarget } from '@filoz/keysmith'
+import { CID } from 'multiformats/cid'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { decryptToDirectory } from '../../common/encryption.js'
+import { decryptToDirectory, unsealPack } from '../../common/encryption.js'
 import { ownerKeyResolver } from '../../common/group-key.js'
 import { createCarFromPath } from '../../core/unixfs/car-builder.js'
 import { MigrationDB } from '../../migrate/db.js'
@@ -25,6 +26,7 @@ import {
   stageGcsObject,
 } from '../../migrate/gcs.js'
 import { sourceGroupKeyId } from '../../migrate/migrate.js'
+import { sealedBinBuilder } from '../../migrate/pack-cars.js'
 import { GROUP_KEY, OWNER } from '../fixtures/group-key-grants.js'
 
 const adc = vi.hoisted(() => ({
@@ -429,6 +431,24 @@ describe('stageGcsObject with --encrypt', () => {
     const out = join(dir, 'out')
     await decryptToDirectory(member.memberCarPath, out, ownerKeyResolver(OWNER))
     expect((await readFile(join(out, 'scan.tiff'))).equals(bytes)).toBe(true)
+  })
+
+  it('restores each object from a sealed --private pack', async () => {
+    const objects = { 'a/deed.pdf': randomBytes(70_000), 'b/scan.tiff': randomBytes(300_000) }
+    const bucket = fakeBucket(objects)
+    const staged = await Promise.all(
+      Object.keys(objects).map((name) => stageGcsObject(`gs://bk/${name}`, dir, {}, bucket, 'g1', target))
+    )
+    const bin = { memberCids: staged.map((m) => m.cid).sort(), totalRawSize: 0 }
+    const sealed = await sealedBinBuilder(target)(bin, dir, new Map(staged.map((m) => [m.cid, m.memberCarPath])))
+
+    const pack = join(dir, 'pack.car')
+    await unsealPack(sealed.filePath, pack, ownerKeyResolver(OWNER))
+    for (const [i, name] of Object.keys(objects).entries()) {
+      const out = join(dir, `out-${i}`)
+      await decryptToDirectory(pack, out, ownerKeyResolver(OWNER), undefined, CID.parse(staged[i]?.cid ?? ''))
+      expect((await readFile(join(out, basename(name)))).equals(objects[name as keyof typeof objects])).toBe(true)
+    }
   })
 
   it.each(['dir/.', 'dir/..', 'dir/a\\b.txt'])('refuses %s before downloading it', async (name) => {
