@@ -476,6 +476,19 @@ describe('stageGcsObject with --encrypt', () => {
     for (const name of names) {
       expect((await readFile(join(out, name))).equals(objects[name as keyof typeof objects])).toBe(true)
     }
+
+    // A re-run skips what is there and never replaces a file that differs.
+    await writeFile(join(out, 'top.bin'), 'mine')
+    const again = await restoreFromPack(
+      pack.filePath,
+      names.map((name, i) => ({ name, cid: staged[i]?.cid ?? '', encrypted: false })),
+      out,
+      ownerKeyResolver(OWNER)
+    )
+    expect(again.skipped).toEqual(['a/deed.pdf'])
+    expect(again.failed.map((f) => f.name)).toEqual(['top.bin'])
+    expect(await readFile(join(out, 'top.bin'), 'utf8')).toBe('mine')
+    expect(await readdir(out)).toEqual(['a', 'top.bin'])
   })
 
   it.each(['dir/.', 'dir/..', 'dir/a\\b.txt'])('refuses %s before downloading it', async (name) => {
