@@ -26,7 +26,7 @@ import {
 } from '../../migrate/gcs.js'
 import { sourceGroupKeyId } from '../../migrate/migrate.js'
 import { buildOneBin, sealedBinBuilder } from '../../migrate/pack-cars.js'
-import { fetchPack, restoreFromPack } from '../../migrate/restore.js'
+import { fetchPack, restoreFromPack, runRestore } from '../../migrate/restore.js'
 import { GROUP_KEY, OWNER } from '../fixtures/group-key-grants.js'
 
 const adc = vi.hoisted(() => ({
@@ -500,6 +500,63 @@ describe('stageGcsObject with --encrypt', () => {
     expect(again.failed.map((f) => f.name)).toEqual(['top.bin'])
     expect(await readFile(join(out, 'top.bin'), 'utf8')).toBe('mine')
     expect(await readdir(out)).toEqual(['a', 'top.bin'])
+  })
+
+  it('restores a prefix from the state database, and resumes without downloading again', async () => {
+    const objects = { 'scans/a/deed.pdf': randomBytes(70_000), 'scans/top.bin': randomBytes(30_000) }
+    const names = Object.keys(objects)
+    const dbPath = join(dir, 'state.db')
+    const db = new MigrationDB(dbPath, 'calibration:0xabc:gs://bk/')
+    db.addSources(names.map((name) => ({ url: `gs://bk/${name}`, size: 1, generation: 'g1', crc32c: null })))
+    db.addSources([{ url: 'gs://bk/scans/pending.bin', size: 1, generation: 'g1', crc32c: null }])
+    const staged = await Promise.all(
+      names.map((name) => stageGcsObject(`gs://bk/${name}`, dir, {}, fakeBucket(objects), 'g1'))
+    )
+    for (const member of staged) db.recordSourceSuccess(member.url, member)
+    const bin = { memberCids: staged.map((m) => m.cid).sort(), totalRawSize: 0 }
+    const pack = await buildOneBin(bin, dir, new Map(staged.map((m) => [m.cid, m.memberCarPath])))
+    db.recordBuiltSubPiece({
+      subPieceCid: pack.pieceCid,
+      assembledCarLength: pack.assembledBytes,
+      targetSizeBytes: 1,
+      carPath: pack.filePath,
+      assembledSha256: pack.sha256,
+      members: staged.map((m) => ({ cid: m.cid, rawSize: m.rawSize, sha256: m.memberSha256 })),
+    })
+    db.recordUploadParked(pack.pieceCid, '9', 'primary', '1')
+    db.markUploadCommitted(pack.pieceCid, '9', { dataSetId: '1', pieceId: '1', txHash: null })
+    db.close()
+
+    const bytes = await readFile(pack.filePath)
+    let downloads = 0
+    const provider = (async () => {
+      downloads++
+      return new Response(bytes)
+    }) as typeof fetch
+    const out = join(dir, 'restored')
+    const options = {
+      dbPath,
+      owner: 'calibration:0xabc:',
+      source: 'gs://bk/scans/',
+      outDir: out,
+      providers: async () => ['https://sp'],
+      resolveKey: ownerKeyResolver(OWNER),
+      fetch: provider,
+    }
+    const first = await runRestore(options)
+    expect(first.restored.sort()).toEqual(['a/deed.pdf', 'top.bin'])
+    expect(first.notBackedUp).toBe(1)
+    expect((await readFile(join(out, 'a/deed.pdf'))).equals(objects['scans/a/deed.pdf'])).toBe(true)
+    expect((await readdir(out)).sort()).toEqual(['a', 'top.bin'])
+
+    const again = await runRestore(options)
+    expect(again.skipped.sort()).toEqual(['a/deed.pdf', 'top.bin'])
+    expect(downloads).toBe(1)
+
+    const one = await runRestore({ ...options, source: 'gs://bk/scans/top.bin', outDir: join(dir, 'one') })
+    expect(one.restored).toEqual(['top.bin'])
+    await expect(runRestore({ ...options, source: 'gs://other/' })).rejects.toThrow(/recorded there: gs:\/\/bk\//)
+    await expect(runRestore({ ...options, dbPath: join(dir, 'missing.db') })).rejects.toThrow(/pass --db/)
   })
 
   it.each(['dir/.', 'dir/..', 'dir/a\\b.txt'])('refuses %s before downloading it', async (name) => {

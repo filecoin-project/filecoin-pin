@@ -201,7 +201,7 @@ type GcsScope = { bucket: string; prefix: string }
 
 const gcsSourceKey = (gcs: GcsScope): string => `gs://${gcs.bucket}/${gcs.prefix}`
 
-function migrateDbPath(dataDir: string, dbFlag: string | undefined, gcs: boolean): string {
+export function migrateDbPath(dataDir: string, dbFlag: string | undefined, gcs: boolean): string {
   return dbFlag ?? join(dataDir, 'migrate', gcs ? 'migrate-gcs.db' : 'migrate.db')
 }
 

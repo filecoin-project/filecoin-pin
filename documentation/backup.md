@@ -20,6 +20,14 @@ State for a `gs://` source lives in its own `migrate-gcs.db`, apart from the CID
 
 `--private` implies `--encrypt` and stores the backup on [private data sets](glossary.md#private-data-set), which providers serve only to readers the owner authorized. A private data set takes one sealed file per piece, so each pack of objects is sealed again as one [Envelope](glossary.md#envelope) under a fresh key of the source's Group Key and uploaded as a single piece: packing still keeps a million small objects to a few pieces. The objects inside keep their own envelopes and keys. `--private` takes `--copies 1` for now, cannot be combined with `--egress-provider beam`, and like `--encrypt` is fixed for a source once any of its objects is staged.
 
+## Restoring from a backup
+
+`filecoin-pin restore gs://bucket[/prefix-or-object] <output-dir>` writes backed-up objects back to disk under their object paths. It works for plain, `--encrypt` and `--private` backups, with the same wallet and `--network` as the backup. Name one object to restore just that object, or a prefix to restore everything under it; paths are relative to the folder the source you type ends in, so `gs://bucket/scans/` restores `scans/a.tiff` as `<output-dir>/a.tiff`.
+
+Restore reads the state database the backup wrote, which maps each object to the pack holding it. Keep that file: run restore on the machine that has it, or copy it and pass `--db`. Without it, a single object can still be fetched with `filecoin-pin get <cid>` if you know its CID.
+
+Whole packs are downloaded, about 1000 MiB each, and checked against their piece CID before anything is written, so restoring one object needs room for its pack. A file already in `<output-dir>` is never replaced: one of the same size is skipped, so re-running after a failure resumes, and one of another size fails that object. The run ends with a `Restore summary:` line and exits 0 only when every matching object is on disk.
+
 ## Why not just run `add` in a loop
 
 Two reasons: cost and throughput. Each on-chain `addPieces` transaction can carry up to 40 pieces, and each piece can hold up to 1016 MiB. Uploading a 2 MiB CID as its own piece wastes both dimensions. Backup packs many source CIDs into one ~1000 MiB multi-root [CAR](glossary.md#car) and commits up to 40 of those pieces per transaction, so a million small files does not mean a million transactions.
