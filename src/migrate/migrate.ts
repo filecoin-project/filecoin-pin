@@ -5,6 +5,7 @@
  */
 
 import { createHash, createHmac } from 'node:crypto'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { deriveGroupKey, type TypedDataSigner } from '@filoz/keysmith'
@@ -222,6 +223,39 @@ export function resolveMigratePaths(
   }
 }
 
+const isRunning = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+/**
+ * Take `stagingDir` for this run and return the release. A second run's startup sweep would delete
+ * this run's in-flight files, so it is refused; a lock left by a run that died is taken over.
+ */
+export function lockStaging(stagingDir: string): () => void {
+  const lock = join(stagingDir, 'run.lock')
+  mkdirSync(stagingDir, { recursive: true })
+  for (const retry of [true, false]) {
+    try {
+      writeFileSync(lock, String(process.pid), { flag: 'wx' })
+      break
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+      const pid = Number(readFileSync(lock, 'utf8'))
+      // ponytail: a reused pid looks alive; delete run.lock by hand if that ever bites.
+      if (!retry || isRunning(pid)) {
+        throw new Error(`another backup of this source is running (pid ${pid}); wait for it to finish, then re-run`)
+      }
+      rmSync(lock, { force: true })
+    }
+  }
+  return () => rmSync(lock, { force: true })
+}
+
 /**
  * List the bucket into the DB page by page, resuming an interrupted listing, and reconcile once it
  * completes. Fails only when nothing is left to resume. Returns how many objects are registered.
@@ -379,6 +413,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
       options.db as string | undefined,
       gcs
     )
+    const unlock = lockStaging(stagingDir)
     await mkdir(memberDir, { recursive: true })
     await mkdir(carStore, { recursive: true })
     const db = new MigrationDB(dbPath, dbScope)
@@ -418,6 +453,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
       return summary
     } finally {
       db.close()
+      unlock()
     }
   } catch (error) {
     if (isCliFatal(error)) {

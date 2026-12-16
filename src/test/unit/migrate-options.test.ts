@@ -6,6 +6,7 @@ import { migrateCommand } from '../../commands/migrate.js'
 import { MigrationDB } from '../../migrate/db.js'
 import {
   dedupeCids,
+  lockStaging,
   MIGRATE_DATA_SET_METADATA,
   normalizeMigrateOptions,
   registerListing,
@@ -231,5 +232,24 @@ describe('registerListing', () => {
     expect(db.sources().map((s) => s.groupKeyId)).toEqual([key, key])
     expect(() => db.assertSourceMode(key, true)).not.toThrow()
     db.close()
+  })
+})
+
+describe('lockStaging', () => {
+  it('lets one run at a time use a staging directory', async () => {
+    const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const dir = mkdtempSync(join(tmpdir(), 'fp-lock-'))
+    try {
+      const release = lockStaging(dir)
+      expect(() => lockStaging(dir)).toThrow(`another backup of this source is running (pid ${process.pid})`)
+      release()
+      // A run that crashed leaves its lock behind: a dead pid does not block the next run.
+      writeFileSync(join(dir, 'run.lock'), '2147483646')
+      lockStaging(dir)()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

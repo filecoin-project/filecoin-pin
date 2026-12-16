@@ -57,7 +57,7 @@ State lives in `migrate.db` under the filecoin-pin data directory (`--db` overri
 - Nothing staged is deleted until the piece it belongs to is committed for every copy that still needs the local bytes.
 - Unfinished uploads are finished on the provider that holds them. If a resumed run would pick a different provider (for example, one failed the SDK's health check), it stops before downloading and names the `--provider-id` flags to re-run with.
 
-Two runs against the same `migrate.db` at the same time are not supported.
+Only one run per source works at a time: a second one started while the first is still going (a schedule overtaking a long first backup, say) exits with `another backup of this source is running` and changes nothing. A lock left behind by a run that was killed is taken over by the next run.
 
 ## Data sets and cost
 
