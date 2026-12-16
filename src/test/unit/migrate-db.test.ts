@@ -201,3 +201,18 @@ describe('parsePositiveInt', () => {
     expect(() => parsePositiveInt(input, '--n')).toThrow(/--n/)
   })
 })
+
+describe('pendingSourceBytes', () => {
+  it('sums the listed objects not yet imported', () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc:gs://bk/')
+    try {
+      db.addSources([
+        { url: 'gs://bk/a', size: 100, generation: 'g1', crc32c: null },
+        { url: 'gs://bk/b', size: 250, generation: 'g1', crc32c: null },
+      ])
+      expect(db.pendingSourceBytes()).toBe(350)
+    } finally {
+      db.close()
+    }
+  })
+})

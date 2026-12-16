@@ -30,13 +30,17 @@ import { GROUP_KEY, OWNER } from '../fixtures/group-key-grants.js'
 const adc = vi.hoisted(() => ({
   headers: { authorization: 'Bearer token' } as Record<string, string>,
   loadError: undefined as Error | undefined,
+  headersError: undefined as Error | undefined,
 }))
 vi.mock('google-auth-library', () => ({
   GoogleAuth: class {
     getClient = async () => {
       if (adc.loadError != null) throw adc.loadError
     }
-    getRequestHeaders = async () => new Headers(adc.headers)
+    getRequestHeaders = async () => {
+      if (adc.headersError != null) throw adc.headersError
+      return new Headers(adc.headers)
+    }
   },
 }))
 
@@ -256,6 +260,15 @@ describe('listGcsObjects', () => {
       expect((await listing).map((o) => o.url)).toEqual(['gs://bk/a'])
     } finally {
       vi.useRealTimers()
+    }
+  })
+
+  it('names the gcloud login when the saved Google login has expired', async () => {
+    adc.headersError = new Error('invalid_grant')
+    try {
+      await expect(adcFetch()).rejects.toThrow(/expired \(invalid_grant\): run `gcloud auth application-default login`/)
+    } finally {
+      adc.headersError = undefined
     }
   })
 

@@ -433,6 +433,16 @@ export class MigrationDB {
       .run(this.scope, cid, cid)
   }
 
+  /** Bytes of listed objects not yet imported at their current generation. */
+  pendingSourceBytes(): number {
+    const row = this.#db
+      .prepare(
+        'SELECT COALESCE(SUM(size), 0) AS n FROM sources WHERE scope = ? AND (cid IS NULL OR generation IS NOT cid_generation)'
+      )
+      .get(this.scope)
+    return Number((row as { n: number }).n)
+  }
+
   sourceSize(url: string): number {
     const row = this.#db.prepare('SELECT size FROM sources WHERE scope = ? AND url = ?').get(this.scope, url)
     return (row as { size: number }).size
