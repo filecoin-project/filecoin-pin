@@ -4,8 +4,8 @@
  *
  * The only one so far is `UPLOADS=private` (`login --private-uploads`, #825): every `add` is
  * private unless `--public` says otherwise. `FILECOIN_PIN_UPLOADS` overrides the file, so a CI job
- * can set it without a login. Both are read fail-closed: an unreadable file or an unknown value
- * stops the command rather than letting an upload go public.
+ * can set it without a login. Both are read fail-closed: an unreadable file, a line that does not
+ * parse, an unknown key or an unknown value stops the command rather than letting an upload go public.
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -21,11 +21,44 @@ export function getSettingsFilePath(dataDir: string = getDataDirectory()): strin
   return join(dataDir, SETTINGS_FILE_NAME)
 }
 
-/** The file's entries; empty when there is no file. Throws when it exists but cannot be read. */
-function readSettings(path: string): Record<string, string> {
-  if (!existsSync(path)) return {}
+/** Keys the file may hold. Anything else is a typo, refused rather than read as unset. */
+const KNOWN_KEYS = new Set(['UPLOADS'])
+
+/** `KEY=…` (optionally after `export`), capturing the key. Blank lines and `#` comments are skipped before this. */
+const ENTRY = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/
+
+/** The file's text; empty when there is no file. Throws when it exists but cannot be read. */
+function readText(path: string): string {
+  if (!existsSync(path)) return ''
   try {
-    return { ...parseEnv(readFileSync(path, 'utf8')) } as Record<string, string>
+    return readFileSync(path, 'utf8')
+  } catch (error) {
+    throw new Error(
+      `Cannot read ${path} (${error instanceof Error ? error.message : String(error)}): fix or remove it, or set ${UPLOADS_ENV}`
+    )
+  }
+}
+
+/** Whether a line holds no entry: blank or a `#` comment. */
+function isBlankOrComment(line: string): boolean {
+  const trimmed = line.trim()
+  return trimmed === '' || trimmed.startsWith('#')
+}
+
+/**
+ * The file's entries; empty when there is no file. Throws when it cannot be read, or holds a line that
+ * is not `KEY=value` or a key other than {@link KNOWN_KEYS}.
+ */
+function readSettings(path: string): Record<string, string> {
+  const text = readText(path)
+  try {
+    for (const [index, line] of text.split(/\r?\n/).entries()) {
+      if (isBlankOrComment(line)) continue
+      const key = ENTRY.exec(line)?.[1]
+      if (key === undefined) throw new Error(`line ${index + 1} is not KEY=value`)
+      if (!KNOWN_KEYS.has(key)) throw new Error(`line ${index + 1} has unknown key ${key}`)
+    }
+    return { ...parseEnv(text) } as Record<string, string>
   } catch (error) {
     throw new Error(
       `Cannot read ${path} (${error instanceof Error ? error.message : String(error)}): fix or remove it, or set ${UPLOADS_ENV}`
@@ -57,14 +90,17 @@ export function privateUploadsByDefault(
 }
 
 /**
- * Save the setting (true writes `UPLOADS=private`, false removes it), keeping any other entries.
- * The file is removed once it holds nothing.
+ * Save the setting (true writes `UPLOADS=private`, false removes it). Every other line, comments
+ * included, is kept as written. The file is removed once it holds nothing but blank lines.
  */
 export function writePrivateUploads(on: boolean, path: string = getSettingsFilePath()): void {
-  const { UPLOADS: _, ...rest } = readSettings(path)
-  const entries = on ? { ...rest, UPLOADS: 'private' } : rest
-  const lines = Object.entries(entries).map(([key, value]) => `${key}=${value}`)
-  if (lines.length === 0) {
+  readSettings(path) // refuses a file it could not read back
+  const kept = readText(path)
+    .split(/\r?\n/)
+    .filter((line) => isBlankOrComment(line) || ENTRY.exec(line)?.[1] !== 'UPLOADS')
+  while (kept.length > 0 && kept.at(-1)?.trim() === '') kept.pop()
+  const lines = on ? [...kept, 'UPLOADS=private'] : kept
+  if (lines.every((line) => line.trim() === '')) {
     rmSync(path, { force: true })
     return
   }

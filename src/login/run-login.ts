@@ -67,7 +67,7 @@ import { promptForGrant, readGrantArgument } from './grant-input.js'
 import { openBrowser } from './open-browser.js'
 import { approvePrompt, checkAccountReadiness, formatReadinessLines } from './readiness.js'
 import { getSessionFilePath, readSessionFile, type SavedSession, writeSessionFile } from './session-file.js'
-import { writePrivateUploads } from './settings-file.js'
+import { UPLOADS_ENV, writePrivateUploads } from './settings-file.js'
 import type { LoginOptions } from './types.js'
 
 const DEFAULT_LOGIN_PERMISSIONS: Permission[] = [CreateDataSetPermission, AddPiecesPermission]
@@ -523,18 +523,31 @@ export async function runLogin(
   if (options.privateUploads !== undefined) {
     // A preference, not part of the session: saved now, whatever the login does next.
     writePrivateUploads(options.privateUploads)
-    log.line(
-      options.privateUploads
-        ? `${pc.green('✓')} Uploads are private by default (add --public for one that isn't)`
-        : `${pc.green('✓')} Uploads are public unless add --private says otherwise`
-    )
-    // Only the setting: nothing to log in, so no console link, browser or wait.
+    const saved = options.privateUploads ? 'private' : 'public'
+    const fromEnv = process.env[UPLOADS_ENV]
+    if (fromEnv !== undefined && fromEnv !== '' && fromEnv !== saved) {
+      // The variable overrides the file, so the saved setting does nothing while it is set.
+      log.line(
+        `${pc.yellow('⚠')} Saved uploads=${saved}, but ${UPLOADS_ENV}=${fromEnv} overrides it: unset it for the saved setting to apply`
+      )
+    } else {
+      log.line(
+        options.privateUploads
+          ? `${pc.green('✓')} Uploads are private by default (add --public for one that isn't)`
+          : `${pc.green('✓')} Uploads are public unless add --private says otherwise`
+      )
+    }
+    // Only the setting, with a login already saved: nothing to log in, so no console link, browser or wait.
+    // With no saved login, or a network named, it carries on and logs in.
     const settingOnly =
       options.fresh !== true &&
       options.grant === undefined &&
       options.scopes === undefined &&
       options.group === undefined &&
-      options.delegationDepth === undefined
+      options.delegationDepth === undefined &&
+      options.network === undefined &&
+      options.rpcUrl === undefined &&
+      readSessionFile(getSessionFilePath()) !== undefined
     if (settingOnly) {
       log.flush()
       return 0

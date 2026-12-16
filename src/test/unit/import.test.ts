@@ -767,6 +767,19 @@ describe('runCarImportFromCli egress glue', () => {
     }
   })
 
+  it('imports with --public while uploads are private by default', async () => {
+    const carPath = join(testDir, 'public-anyway.car')
+    await createTestCarFile(carPath, [], [{ content: 'public anyway' }])
+    vi.stubEnv('FILECOIN_PIN_UPLOADS', 'private')
+    try {
+      await runCarImportFromCli(carPath, { privateKey: testPrivateKey, rpcUrl: 'wss://test.rpc.url', public: true })
+    } finally {
+      vi.unstubAllEnvs()
+    }
+    const { initializeSynapse } = await import('../../core/synapse/index.js')
+    expect(vi.mocked(initializeSynapse)).toHaveBeenCalled()
+  })
+
   it('defaults to no egress (withCDN unset) when --egress-provider is omitted', async () => {
     const carPath = join(testDir, 'default-none.car')
     await createTestCarFile(carPath, [], [{ content: 'default none content' }])

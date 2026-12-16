@@ -66,7 +66,7 @@ ${pc.bold('EXAMPLES')}
   $ filecoin-pin login --group team/design                        # a Grant for one group (and beneath it)
   $ filecoin-pin login --group backups/ci --delegation-depth 0    # one that cannot be delegated further
   $ filecoin-pin login --no-browser --no-wait                     # print the link, approve later, rerun to check
-  $ filecoin-pin login --private-uploads                          # every add private from now on (no console step)
+  $ filecoin-pin login --private-uploads                          # every add private from now on (logs in first if there is no saved login)
   $ filecoin-pin login --grant fgr1_…                             # finish: import the Grant the console showed
   $ pbpaste | filecoin-pin login --grant -                        # the same, reading the Grant from stdin
 

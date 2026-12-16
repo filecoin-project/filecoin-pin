@@ -27,11 +27,23 @@ describe('settings file: private uploads by default', () => {
     expect(privateUploadsByDefault(path, {})).toBe(false)
   })
 
-  it("keeps the file's other entries", () => {
-    writeFileSync(path, 'OTHER=kept\n')
+  it('keeps comments as written when it saves', () => {
+    writeFileSync(path, '# my settings\nUPLOADS=public # for now\n')
     writePrivateUploads(true, path)
+    expect(readFileSync(path, 'utf8')).toBe('# my settings\nUPLOADS=private\n')
     writePrivateUploads(false, path)
-    expect(readFileSync(path, 'utf8')).toBe('OTHER=kept\n')
+    expect(readFileSync(path, 'utf8')).toBe('# my settings\n')
+  })
+
+  it.each([
+    ['uploads=private\n', /line 1 has unknown key uploads/],
+    ['UPLOADS private\n', /line 1 is not KEY=value/],
+    ['# ok\nOTHER=x\n', /line 2 has unknown key OTHER/],
+  ])('fails closed: a typo in the file (%j) is refused, not read as public', (text, reason) => {
+    writeFileSync(path, text)
+    expect(() => privateUploadsByDefault(path, {})).toThrow(reason)
+    expect(() => privateUploadsByDefault(path, {})).toThrow(/fix or remove it, or set FILECOIN_PIN_UPLOADS/)
+    expect(() => writePrivateUploads(true, path)).toThrow(reason)
   })
 
   it.each([

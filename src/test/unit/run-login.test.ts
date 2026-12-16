@@ -130,18 +130,50 @@ describe('runLogin', () => {
   describe('--private-uploads', () => {
     const saved = () => privateUploadsByDefault(getSettingsFilePath(dataDir), {})
 
-    it('saves the setting in settings.env and stops, with no login at all: no console link, browser or wait', async () => {
+    const saveSession = () =>
+      writeSessionFile(
+        { sessionKey: KEY, sessionAddress: privateKeyToAccount(KEY).address, network: 'calibration' },
+        sessionPath()
+      )
+
+    it('with a login saved, saves the setting in settings.env and stops: no console link, browser or wait', async () => {
+      saveSession()
+
       expect(await runLogin({ privateUploads: true })).toBe(0)
 
       expect(saved()).toBe(true)
-      expect(existsSync(sessionPath())).toBe(false)
       expect(output()).toContain('Uploads are private by default')
       expect(output()).not.toContain('console/setup')
       expect(vi.mocked(resolveNetwork)).not.toHaveBeenCalled()
       expect(vi.mocked(openBrowser)).not.toHaveBeenCalled()
     })
 
+    it('with no login saved, saves the setting and logs in on the network it was given', async () => {
+      vi.mocked(resolveNetwork).mockResolvedValue(networkFor(314159, 'calibration'))
+
+      await runLogin({ privateUploads: true, network: 'calibration', wait: false, browser: false })
+
+      expect(saved()).toBe(true)
+      expect(vi.mocked(resolveNetwork).mock.calls[0]?.[0]).toMatchObject({ network: 'calibration' })
+      expect(readSessionFile(sessionPath())?.network).toBe('calibration')
+      expect(output()).toContain('console.test')
+    })
+
+    it.each([
+      [true, 'public'],
+      [false, 'private'],
+    ])('with %s, says when FILECOIN_PIN_UPLOADS=%s overrides what it saved', async (on, value) => {
+      saveSession()
+      vi.stubEnv('FILECOIN_PIN_UPLOADS', value)
+
+      expect(await runLogin({ privateUploads: on })).toBe(0)
+
+      expect(output()).toContain(`FILECOIN_PIN_UPLOADS=${value} overrides it`)
+      expect(output()).not.toContain('✓')
+    })
+
     it('--no-private-uploads turns it off again', async () => {
+      saveSession()
       await runLogin({ privateUploads: true })
 
       expect(await runLogin({ privateUploads: false })).toBe(0)
@@ -151,6 +183,7 @@ describe('runLogin', () => {
     })
 
     it('is not part of the session: a --fresh login keeps it, and leaves it out of session.env', async () => {
+      saveSession()
       await runLogin({ privateUploads: true })
       vi.mocked(resolveNetwork).mockResolvedValue(networkFor(314159, 'calibration'))
 
