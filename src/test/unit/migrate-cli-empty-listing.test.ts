@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MigrationDB } from '../../migrate/db.js'
-import { MIGRATE_OWNER_WALLET_REQUIRED, runMigrateFromCli } from '../../migrate/migrate.js'
+import { runMigrateFromCli } from '../../migrate/migrate.js'
 import { OTHER_SESSION_KEY, OWNER } from '../fixtures/group-key-grants.js'
 
 const fake = vi.hoisted(() => ({ dataDir: '', initializeSynapse: vi.fn(), adcFetch: vi.fn() }))
@@ -45,11 +45,10 @@ describe('migrate gs:// with an empty listing', () => {
     await expect(runMigrateFromCli('gs://empty/', {})).rejects.toThrow(/wallet work started/)
   })
 
-  it('refuses --encrypt with a session key before the bucket is listed', async () => {
+  it('lets a session key use --encrypt: it gets as far as listing the bucket', async () => {
     const auth = { sessionKey: OTHER_SESSION_KEY, walletAddress: OWNER.address }
     await expect(runMigrateFromCli('gs://empty/', { encrypt: true, ...auth })).rejects.toThrow(
-      MIGRATE_OWNER_WALLET_REQUIRED
+      /no objects found under gs:\/\/empty\//
     )
-    expect(fake.adcFetch).not.toHaveBeenCalled()
   })
 })

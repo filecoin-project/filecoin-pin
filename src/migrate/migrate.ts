@@ -17,6 +17,7 @@ import { type Address, concat, type Hex, keccak256, slice, toHex } from 'viem'
 import { CliFatal, isCliFatal } from '../common/cli-errors.js'
 import { assertUploadFunds, rerunHint } from '../common/funds-preflight.js'
 import { type OwnerGroupKey, ownerGroupKey, ownerSigner } from '../common/group-key.js'
+import { grantGroupKey, loadGroupKeyGrants } from '../common/group-key-grant.js'
 import { assertExplicitDataSets, uploadExcludedKeys, validatePaymentSetup } from '../common/upload-flow.js'
 import { getDataDirectory } from '../config.js'
 import { DEFAULT_COPIES, IPFS_INDEXED_METADATA } from '../core/synapse/constants.js'
@@ -304,7 +305,6 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     const contextSelection = parseContextSelectionOptions(options)
 
     const config = parseCLIAuth(options)
-    if (normalized.encrypt && isSessionKeyConfig(config)) throw new Error(MIGRATE_OWNER_WALLET_REQUIRED)
 
     // Read the source before any Synapse work so a bad path or missing credentials fail fast.
     let cids: string[] = []
@@ -335,7 +335,17 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     // Settled before any data set is chosen: encrypted objects land in data sets tagged with it.
     if (normalized.encrypt) {
       spinner.start('Deriving the encryption key...')
-      groupKey = await migrateGroupKey(synapse, sourceArg, logger)
+      groupKey = isSessionKeyConfig(config)
+        ? await grantGroupKey(
+            synapse,
+            await loadGroupKeyGrants(
+              { sessionKey: config.sessionKey as Hex, walletAddress: getClientAddress(synapse) },
+              synapse.chain.id
+            ),
+            undefined,
+            logger
+          )
+        : await migrateGroupKey(synapse, sourceArg, logger)
       spinner.stop(`${pc.green('✓')} Encryption key derived`)
     }
     if (contextSelection.dataSetIds != null) {
