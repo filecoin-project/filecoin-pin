@@ -446,7 +446,7 @@ export async function runPackCars(
   return summary
 }
 
-async function buildOneBin(
+export async function buildOneBin(
   bin: PackedBin,
   carStore: string,
   memberPaths: Map<string, string>,

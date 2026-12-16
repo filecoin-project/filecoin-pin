@@ -7,7 +7,6 @@ import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { gzipSync } from 'node:zlib'
 import { deriveGroupKey, type WriteTarget, writeTarget } from '@filoz/keysmith'
-import { CID } from 'multiformats/cid'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { decryptToDirectory, unsealPack } from '../../common/encryption.js'
 import { ownerKeyResolver } from '../../common/group-key.js'
@@ -26,7 +25,8 @@ import {
   stageGcsObject,
 } from '../../migrate/gcs.js'
 import { sourceGroupKeyId } from '../../migrate/migrate.js'
-import { sealedBinBuilder } from '../../migrate/pack-cars.js'
+import { buildOneBin, sealedBinBuilder } from '../../migrate/pack-cars.js'
+import { restoreFromPack } from '../../migrate/restore.js'
 import { GROUP_KEY, OWNER } from '../fixtures/group-key-grants.js'
 
 const adc = vi.hoisted(() => ({
@@ -444,10 +444,37 @@ describe('stageGcsObject with --encrypt', () => {
 
     const pack = join(dir, 'pack.car')
     await unsealPack(sealed.filePath, pack, ownerKeyResolver(OWNER))
-    for (const [i, name] of Object.keys(objects).entries()) {
-      const out = join(dir, `out-${i}`)
-      await decryptToDirectory(pack, out, ownerKeyResolver(OWNER), undefined, CID.parse(staged[i]?.cid ?? ''))
-      expect((await readFile(join(out, basename(name)))).equals(objects[name as keyof typeof objects])).toBe(true)
+    const names = Object.keys(objects)
+    const out = join(dir, 'out')
+    await restoreFromPack(
+      pack,
+      names.map((name, i) => ({ name, cid: staged[i]?.cid ?? '', encrypted: true })),
+      out,
+      ownerKeyResolver(OWNER)
+    )
+    for (const name of names) {
+      expect((await readFile(join(out, name))).equals(objects[name as keyof typeof objects])).toBe(true)
+    }
+    expect((await readdir(out)).sort()).toEqual(['a', 'b'])
+  })
+
+  it('restores plain objects from a pack under their object paths', async () => {
+    const objects = { 'a/deed.pdf': randomBytes(70_000), 'top.bin': randomBytes(300_000) }
+    const names = Object.keys(objects)
+    const staged = await Promise.all(
+      names.map((name) => stageGcsObject(`gs://bk/${name}`, dir, {}, fakeBucket(objects), 'g1'))
+    )
+    const bin = { memberCids: staged.map((m) => m.cid).sort(), totalRawSize: 0 }
+    const pack = await buildOneBin(bin, dir, new Map(staged.map((m) => [m.cid, m.memberCarPath])))
+    const out = join(dir, 'out')
+    await restoreFromPack(
+      pack.filePath,
+      names.map((name, i) => ({ name, cid: staged[i]?.cid ?? '', encrypted: false })),
+      out,
+      ownerKeyResolver(OWNER)
+    )
+    for (const name of names) {
+      expect((await readFile(join(out, name))).equals(objects[name as keyof typeof objects])).toBe(true)
     }
   })
 
