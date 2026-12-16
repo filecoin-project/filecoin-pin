@@ -26,7 +26,7 @@ import {
 } from '../../migrate/gcs.js'
 import { sourceGroupKeyId } from '../../migrate/migrate.js'
 import { buildOneBin, sealedBinBuilder } from '../../migrate/pack-cars.js'
-import { restoreFromPack } from '../../migrate/restore.js'
+import { fetchPack, restoreFromPack } from '../../migrate/restore.js'
 import { GROUP_KEY, OWNER } from '../fixtures/group-key-grants.js'
 
 const adc = vi.hoisted(() => ({
@@ -476,6 +476,17 @@ describe('stageGcsObject with --encrypt', () => {
     for (const name of names) {
       expect((await readFile(join(out, name))).equals(objects[name as keyof typeof objects])).toBe(true)
     }
+
+    // The pack comes back from a provider only when its bytes hash to the piece CID.
+    const bytes = await readFile(pack.filePath)
+    const provider = (async (url: string | URL | Request) =>
+      String(url).startsWith('https://bad') ? new Response('junk') : new Response(bytes)) as typeof fetch
+    const fetched = join(dir, 'fetched.car')
+    await fetchPack(pack.pieceCid, ['https://bad', 'https://good'], fetched, { fetch: provider })
+    expect((await readFile(fetched)).equals(bytes)).toBe(true)
+    await expect(fetchPack(pack.pieceCid, ['https://bad'], fetched, { fetch: provider })).rejects.toThrow(
+      /do not match the piece CID/
+    )
 
     // A re-run skips what is there and never replaces a file that differs.
     await writeFile(join(out, 'top.bin'), 'mine')

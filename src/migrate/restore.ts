@@ -1,8 +1,13 @@
+import { createWriteStream } from 'node:fs'
 import { link, mkdir, mkdtemp, rm, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { Readable, Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { hasher } from '@filoz/synapse-core/piece'
 import type * as fee from 'filecoin-encryption-envelope'
 import { CID } from 'multiformats/cid'
 import { decryptToDirectory } from '../common/encryption.js'
+import { type Authorizations, gatedDownload, reasonOf } from '../common/ipfs-car-fetch.js'
 import { extractUnixfs } from '../common/ipfs-get.js'
 import { insideDir } from '../common/unixfs-car-unpack.js'
 
@@ -12,6 +17,43 @@ export interface PackedObject {
   /** The root CID the object imported to. */
   cid: string
   encrypted: boolean
+}
+
+/**
+ * Download the piece `pieceCid` to `dest` from the first of `providers` (PDP service URLs) whose
+ * bytes hash to it. With `authorizations` it is a private piece, fetched from the gated path.
+ */
+export async function fetchPack(
+  pieceCid: string,
+  providers: string[],
+  dest: string,
+  { authorizations, fetch: doFetch = fetch }: { authorizations?: Authorizations; fetch?: typeof fetch } = {}
+): Promise<void> {
+  const reasons: string[] = []
+  for (const base of providers) {
+    try {
+      const response =
+        authorizations == null
+          ? await doFetch(`${base}/piece/${pieceCid}`)
+          : await gatedDownload(doFetch, base, pieceCid, authorizations, undefined)
+      if (!response.ok || response.body == null) throw new Error(`HTTP ${response.status}`)
+      const commitment = hasher()
+      const hashing = new Transform({
+        transform(chunk: Uint8Array, _encoding, done) {
+          commitment.write(chunk)
+          done(null, chunk)
+        },
+      })
+      const body = Readable.fromWeb(response.body as import('node:stream/web').ReadableStream<Uint8Array>)
+      await pipeline(body, hashing, createWriteStream(dest, { mode: 0o600 }))
+      if (commitment.finalize().toString() !== pieceCid) throw new Error('the bytes do not match the piece CID')
+      return
+    } catch (error) {
+      await rm(dest, { force: true })
+      reasons.push(`${base}: ${reasonOf(error)}`)
+    }
+  }
+  throw new Error(`could not download piece ${pieceCid} (${reasons.join('; ') || 'no provider holds it'})`)
 }
 
 export interface RestoreResult {
