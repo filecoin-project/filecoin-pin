@@ -435,10 +435,10 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
   }
 }
 
-/** Says how to get past a failing default provider. */
+/** Says how to pick providers when no default one is available. */
 export function providerDownHint(msg: string): string {
   if (!msg.includes('No endorsed provider available')) return msg
-  return `${msg}\nThe default provider is not answering. List providers with \`filecoin-pin provider list\`, then re-run with --provider-id <id> for each one to use.`
+  return `${msg}\nList providers with \`filecoin-pin provider list\`, then re-run with --provider-id <id> for each one to use.`
 }
 
 /**
