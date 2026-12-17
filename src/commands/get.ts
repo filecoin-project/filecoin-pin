@@ -26,7 +26,8 @@ export const getCommand = new Command('get')
 Providers are found through IPNI (cid.contact) and, when an address is known (PRIVATE_KEY,
 WALLET_ADDRESS or VIEW_ADDRESS), the providers of that address's own data sets; with --share,
 also the sharer's. A private upload (add --private) is found by its root CID among your own
-read-restricted data sets and fetched from their gated /download/, authorized by the owner wallet
+read-restricted data sets (and, with a Curio that publishes private root ads, from the approved providers
+IPNI lists for it with the ACL protocol) and fetched from their gated /download/, authorized by the owner wallet
 or your session key's Grants; --piece names its piece directly. Every block
 is verified against the CID before anything is written; a bad download is discarded and the
 next provider is tried.
@@ -38,7 +39,7 @@ Nothing in <output-dir> is overwritten: a taken name is numbered like a browser 
 (<cid> -> "<cid>(1)", report.pdf -> "report(1).pdf"). Plain content needs no credentials.
 
 A private upload (add --private) is served only on the authenticated path: it is fetched from
-/download/<cid> on your own read-restricted data sets (the root CID, or --piece's piece CID),
+/download/<cid> on your own read-restricted data sets and IPNI's approved ACL providers (the root CID, or --piece's piece CID),
 with an Authorization header from each of your session key's Grants in turn, until one reaches
 the upload's group. Content they do not serve is then looked for publicly. The owner wallet
 (PRIVATE_KEY) authorizes itself instead: it signs, once per group key of its private data sets,

@@ -3,6 +3,7 @@ import { CID } from 'multiformats/cid'
 import type { Logger } from 'pino'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { APPLICATION_SOURCE } from '../../core/synapse/constants.js'
+import { configureTelemetry } from '../../core/telemetry/index.js'
 import { executeUpload } from '../../core/upload/index.js'
 import { uploadToSynapse } from '../../core/upload/synapse.js'
 import { waitForIndexingConfirmation } from '../../core/utils/validate-ipni-advertisement.js'
@@ -160,6 +161,17 @@ describe('upload option validation', () => {
       expect(passedOptions).not.toHaveProperty('contexts')
       expect(passedOptions?.providerIds).toEqual([1n])
       expect(passedOptions?.copies).toBe(3)
+    })
+
+    it('records the encrypted tag when executeUpload receives encrypted data', async ({ onTestFinished }) => {
+      const post = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response())
+      onTestFinished(() => post.mockRestore())
+      configureTelemetry({ disabled: false })
+
+      await executeUpload(mockSynapse as any, new Uint8Array([1]), TEST_CID, { logger, encrypted: true })
+
+      const [point] = JSON.parse(String(post.mock.calls[0]?.[1]?.body))
+      expect(point.tags.encrypted).toBe('true')
     })
 
     it('forwards ReadableStream data through executeUpload', async () => {
@@ -323,6 +335,19 @@ describe('upload option validation', () => {
 
       const metadata = uploadSpy.mock.calls[0]?.[1]?.metadata
       expect(metadata).toEqual({ [METADATA_KEYS.SOURCE]: APPLICATION_SOURCE, custom: 'value' })
+    })
+
+    it('passes pullAuthorization from executeUpload to the SDK upload', async () => {
+      const uploadSpy = vi.spyOn(mockSynapse.storage, 'upload')
+      const pullAuthorization = async () => 'FOC-Grant x'
+
+      await executeUpload(mockSynapse as any, new Uint8Array([1]), TEST_CID, {
+        logger,
+        pullAuthorization,
+        ipniValidation: { enabled: false },
+      })
+
+      expect(uploadSpy.mock.calls[0]?.[1]?.pullAuthorization).toBe(pullAuthorization)
     })
   })
 })

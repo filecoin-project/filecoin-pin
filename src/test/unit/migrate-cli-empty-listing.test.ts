@@ -3,9 +3,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MigrationDB } from '../../migrate/db.js'
-import { runMigrateFromCli } from '../../migrate/migrate.js'
+import { MIGRATE_OWNER_WALLET_REQUIRED, runMigrateFromCli } from '../../migrate/migrate.js'
+import { OTHER_SESSION_KEY, OWNER } from '../fixtures/group-key-grants.js'
 
-const fake = vi.hoisted(() => ({ dataDir: '', initializeSynapse: vi.fn() }))
+const fake = vi.hoisted(() => ({ dataDir: '', initializeSynapse: vi.fn(), adcFetch: vi.fn() }))
 vi.mock('../../config.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../config.js')>()),
   getDataDirectory: () => fake.dataDir,
@@ -17,13 +18,14 @@ vi.mock('../../core/synapse/index.js', async (importOriginal) => ({
 // A fake bucket whose listing comes back empty.
 vi.mock('../../migrate/gcs.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../migrate/gcs.js')>()),
-  adcFetch: async () => async () => Response.json({}),
+  adcFetch: fake.adcFetch,
 }))
 
 describe('migrate gs:// with an empty listing', () => {
   beforeEach(async () => {
     fake.dataDir = await mkdtemp(join(tmpdir(), 'fp-empty-listing-'))
     fake.initializeSynapse.mockReset().mockRejectedValue(new Error('wallet work started'))
+    fake.adcFetch.mockReset().mockResolvedValue(async () => Response.json({}))
   })
   afterEach(async () => {
     await rm(fake.dataDir, { recursive: true, force: true })
@@ -41,5 +43,13 @@ describe('migrate gs:// with an empty listing', () => {
     db.addSources([{ url: 'gs://empty/a', size: 1, generation: '1', crc32c: null }])
     db.close()
     await expect(runMigrateFromCli('gs://empty/', {})).rejects.toThrow(/wallet work started/)
+  })
+
+  it('refuses --encrypt with a session key before the bucket is listed', async () => {
+    const auth = { sessionKey: OTHER_SESSION_KEY, walletAddress: OWNER.address }
+    await expect(runMigrateFromCli('gs://empty/', { encrypt: true, ...auth })).rejects.toThrow(
+      MIGRATE_OWNER_WALLET_REQUIRED
+    )
+    expect(fake.adcFetch).not.toHaveBeenCalled()
   })
 })

@@ -224,7 +224,7 @@ describe('performUpload', () => {
     expect(spinner.stop).toHaveBeenCalledWith(expect.stringContaining('Stored on provider 1'))
   })
 
-  it('passes ipfsIndexing down to executeUpload', async () => {
+  it('passes indexing, encryption and pull grant options down to executeUpload', async () => {
     mocks.executeUpload.mockResolvedValueOnce({
       pieceCid: 'bafkzcibtest123',
       size: 4,
@@ -233,6 +233,7 @@ describe('performUpload', () => {
       network: 'calibration',
     })
     const spinner = { start: vi.fn(), message: vi.fn(), stop: vi.fn(), clear: vi.fn() }
+    const pullAuthorization = async () => 'FOC-Grant x'
 
     await performUpload({ chain: { id: 314159, name: 'calibration' } } as any, new Uint8Array([1]), TEST_CID, {
       contextType: 'add',
@@ -241,9 +242,15 @@ describe('performUpload', () => {
       spinner,
       skipIpniVerification: true,
       ipfsIndexing: false,
+      encrypted: true,
+      pullAuthorization,
     })
 
-    expect(mocks.executeUpload.mock.calls.at(-1)?.[3]).toMatchObject({ ipfsIndexing: false })
+    expect(mocks.executeUpload.mock.calls.at(-1)?.[3]).toMatchObject({
+      ipfsIndexing: false,
+      encrypted: true,
+      pullAuthorization,
+    })
   })
 
   it('deduplicates spinner updates for unchanged and clamped upload percentages', async () => {
@@ -748,10 +755,12 @@ describe('resolveUploadTargets', () => {
   })
 
   it('throws when --data-set-metadata matches fewer data sets than copies requested', async () => {
-    const synapse = makeSynapse([migrationSet(1n, 1n)])
+    const synapse = makeSynapse([migrationSet(13260n, 2n), migrationSet(13261n, 4n)])
     await expect(
-      resolveUploadTargets(synapse, {}, { ...base, copies: 2, dataSetMetadata: { source: 'storacha-migration' } })
-    ).rejects.toThrow(/matched only 1 data set.*expected 2/)
+      resolveUploadTargets(synapse, {}, { ...base, copies: 3, dataSetMetadata: { source: 'storacha-migration' } })
+    ).rejects.toThrow(
+      /matched only 2 data set.*13260 \(provider 2\), 13261 \(provider 4\).*expected 3.*--provider-id.*--data-set-id/
+    )
   })
 
   it('keeps the metadata filter when nothing matches, so a new data set carries it', async () => {

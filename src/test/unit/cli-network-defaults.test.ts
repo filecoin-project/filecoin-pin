@@ -19,7 +19,7 @@ function leafCommands(cmd: Command): Command[] {
 const roots: Array<[string, Command]> = [
   ['add', addCommand],
   ['import', importCommand],
-  ['migrate', migrateCommand],
+  ['backup', migrateCommand],
   ['remove', removeCommand],
   ['server', serverCommand],
   ['payments', paymentsCommand],

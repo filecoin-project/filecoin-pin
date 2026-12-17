@@ -1,3 +1,5 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CID } from 'multiformats/cid'
 import { sha256 } from 'multiformats/hashes/sha2'
@@ -6,8 +8,10 @@ import { migrateCommand } from '../../commands/migrate.js'
 import { MigrationDB } from '../../migrate/db.js'
 import {
   dedupeCids,
+  lockStaging,
   MIGRATE_DATA_SET_METADATA,
   normalizeMigrateOptions,
+  providerDownHint,
   registerListing,
   resolveMigratePaths,
 } from '../../migrate/migrate.js'
@@ -33,6 +37,17 @@ describe('normalizeMigrateOptions', () => {
   it('needs no --gateway for a gs:// source, and refuses one', () => {
     expect(normalizeMigrateOptions({}, true).gateways).toEqual([])
     expect(() => normalizeMigrateOptions({ gateway: ['https://gw.example'] }, true)).toThrow(/--gateway/)
+  })
+
+  it('refuses --encrypt for a CID list: that content is already public on IPFS', () => {
+    expect(() => normalizeMigrateOptions({ gateway: ['https://gw.example'], encrypt: true })).toThrow(
+      /--encrypt applies only to a gs:\/\/ source/
+    )
+    expect(normalizeMigrateOptions({ encrypt: true }, true).encrypt).toBe(true)
+  })
+
+  it('takes --data-set-id with --encrypt, like add --encrypt', () => {
+    expect(normalizeMigrateOptions({ encrypt: true, dataSetIds: ['7'] }, true).encrypt).toBe(true)
   })
 
   it('rejects a --gateway that is not an http(s) URL', () => {
@@ -141,8 +156,9 @@ describe('MIGRATE_DATA_SET_METADATA', () => {
 })
 
 describe('migrateCommand', () => {
-  it('answers to backup as well as migrate', () => {
-    expect(migrateCommand.aliases()).toContain('backup')
+  it('is named backup and answers to migrate', () => {
+    expect(migrateCommand.name()).toBe('backup')
+    expect(migrateCommand.aliases()).toContain('migrate')
   })
 })
 
@@ -157,21 +173,107 @@ describe('registerListing', () => {
     cid: 'bafkreia',
   }
 
-  it('fails an empty listing when the scope holds nothing to resume', () => {
+  const gcs = { bucket: 'b', prefix: '' }
+  /** A fake listing API over `names`, two per page; `failAfter` requests it answers 403. */
+  function fakeListing(names: string[], failAfter = Infinity) {
+    const requests: string[] = []
+    const fetchFn = async (url: string) => {
+      const params = new URL(url).searchParams
+      requests.push(params.get('startOffset') ?? '')
+      if (requests.length > failAfter) return new Response('{}', { status: 403 })
+      const matching = names.filter((n) => n >= (params.get('startOffset') ?? ''))
+      const start = Number(params.get('pageToken') ?? 0)
+      return Response.json({
+        items: matching.slice(start, start + 2).map((name) => ({ name, size: '10', generation: '1' })),
+        ...(start + 2 < matching.length && { nextPageToken: String(start + 2) }),
+      })
+    }
+    return { fetchFn, requests }
+  }
+  const urls = (db: MigrationDB) => db.sources().map((s) => s.url)
+
+  it('fails an empty listing when the scope holds nothing to resume', async () => {
     const db = new MigrationDB(':memory:', 'test:0xabc:gs://b/')
-    expect(() => registerListing(db, 'gs://b/', [])).toThrow(/no objects found under gs:\/\/b\//)
+    await expect(registerListing(db, 'gs://b/', gcs, fakeListing([]).fetchFn)).rejects.toThrow(
+      /no objects found under gs:\/\/b\//
+    )
     db.close()
   })
 
-  it('reconciles an empty listing and keeps staged work resumable', () => {
+  it('reconciles an empty listing and keeps staged work resumable', async () => {
     const db = new MigrationDB(':memory:', 'test:0xabc:gs://b/')
-    const listed = (name: string) => ({ url: `gs://b/${name}`, size: 10, generation: '1', crc32c: null })
-    registerListing(db, 'gs://b/', [listed('a.pdf'), listed('never.pdf')])
+    await registerListing(db, 'gs://b/', gcs, fakeListing(['a.pdf', 'never.pdf']).fetchFn)
     db.recordSourceSuccess('gs://b/a.pdf', member)
     // Both objects are deleted after an interrupted run.
-    registerListing(db, 'gs://b/', [])
-    expect(db.sources().map((s) => s.url)).toEqual(['gs://b/a.pdf'])
+    await registerListing(db, 'gs://b/', gcs, fakeListing([]).fetchFn)
+    expect(urls(db)).toEqual(['gs://b/a.pdf'])
     expect(db.donePiecesFreeForPacking().map((p) => p.cid)).toEqual(['bafkreia'])
     db.close()
+  })
+
+  it('resumes an interrupted listing after the last stored object and drops nothing until it completes', async () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc:gs://b/')
+    await registerListing(db, 'gs://b/', gcs, fakeListing(['a', 'b', 'c', 'd', 'old']).fetchFn)
+    // `old` is deleted and `e` added; the next listing dies after its first page.
+    const now = ['a', 'b', 'c', 'd', 'e']
+    await expect(registerListing(db, 'gs://b/', gcs, fakeListing(now, 1).fetchFn)).rejects.toThrow(/403/)
+    expect(urls(db)).toContain('gs://b/old')
+
+    const resumed = fakeListing(now)
+    expect(await registerListing(db, 'gs://b/', gcs, resumed.fetchFn)).toBe(5)
+    expect(resumed.requests).toEqual(['b', 'b'])
+    expect(urls(db)).toEqual(now.map((name) => `gs://b/${name}`))
+    db.close()
+  })
+
+  it('records the mode of a run whose resumed listing comes back empty', async () => {
+    const db = new MigrationDB(':memory:', 'test:0xabc:gs://b/')
+    await expect(registerListing(db, 'gs://b/', gcs, fakeListing(['a', 'b', 'c'], 1).fetchFn)).rejects.toThrow(/403/)
+    // The listing stopped at `b`; `b` and `c` are deleted and the next run adds --encrypt.
+    const key = `0x${'aa'.repeat(16)}`
+    expect(await registerListing(db, 'gs://b/', gcs, fakeListing(['a']).fetchFn, key)).toBe(2)
+    expect(db.sources().map((s) => s.groupKeyId)).toEqual([key, key])
+    expect(() => db.assertSourceMode(key, true)).not.toThrow()
+    db.close()
+  })
+})
+
+describe('lockStaging', () => {
+  it('lets one run at a time use a staging directory', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fp-lock-'))
+    try {
+      const release = lockStaging(dir)
+      expect(() => lockStaging(dir)).toThrow(`another backup is using ${dir}; wait for it to finish, then re-run`)
+      release()
+      lockStaging(dir)()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('is not blocked by the lock file a killed run left behind', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fp-lock-'))
+    try {
+      writeFileSync(join(dir, 'run.lock'), '')
+      lockStaging(dir)()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('providerDownHint', () => {
+  const down =
+    'StorageContext smartSelect failed: No endorsed provider available — all endorsed provider(s) failed health check - Provider 0x25f7 (ID: 9): 503 - '
+
+  it('tells the user how to pick providers when every default provider fails its health check', () => {
+    const msg = providerDownHint(down)
+    expect(msg.startsWith(down)).toBe(true)
+    expect(msg).toContain('filecoin-pin provider list')
+    expect(msg).toContain('--provider-id')
+  })
+
+  it('leaves other errors alone', () => {
+    expect(providerDownHint('insufficient funds')).toBe('insufficient funds')
   })
 })
