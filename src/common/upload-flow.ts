@@ -6,7 +6,14 @@
  */
 
 import { isCancel, multiselect } from '@clack/prompts'
-import { type CopyResult, type FailedAttempt, METADATA_KEYS, type Synapse, type UploadCosts } from '@filoz/synapse-sdk'
+import {
+  type CopyResult,
+  type FailedAttempt,
+  METADATA_KEYS,
+  type PullAuthorization,
+  type Synapse,
+  type UploadCosts,
+} from '@filoz/synapse-sdk'
 import type { CID } from 'multiformats/cid'
 import pc from 'picocolors'
 import type { Logger } from 'pino'
@@ -465,6 +472,13 @@ export interface UploadFlowOptions {
 
   /** Inject `withIPFSIndexing` into new or matched data sets (default true). */
   ipfsIndexing?: boolean
+
+  /**
+   * Returns the `Authorization` header for secondary providers' pull requests, such as a grant so they can copy a
+   * private (`read: restricted`) piece from the primary's `/download`. Required for a private upload with
+   * more than one copy.
+   */
+  pullAuthorization?: PullAuthorization
 }
 
 export interface UploadFlowResult extends SynapseUploadResult {
@@ -917,6 +931,7 @@ export async function performUpload(
     ...(options.metadata != null && { metadata: options.metadata }),
     ...(options.skipIpniVerification && { ipniValidation: { enabled: false } }),
     ...(options.ipfsIndexing != null && { ipfsIndexing: options.ipfsIndexing }),
+    ...(options.pullAuthorization != null && { pullAuthorization: options.pullAuthorization }),
     onProgress(event) {
       switch (event.type) {
         case 'uploadProgress': {
