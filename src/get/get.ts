@@ -17,12 +17,17 @@ import { checkOutputDir, removeDecryptOutput } from '../common/encryption.js'
 import { ownerAuthorizations } from '../common/group-key.js'
 import { credentialKeyResolver, grantAuthorizations } from '../common/group-key-grant.js'
 import {
+  type ApprovedProviders,
   type Authorizations,
+  approvedAclProviderUrls,
+  approvedProviderUrls,
   FetchFailedError,
-  ipniProviderUrls,
+  type IpniLookup,
+  ipniLookup,
   NoProviderError,
   ownProviderUrls,
   type ProviderSource,
+  publicIpniUrls,
   reasonOf,
 } from '../common/ipfs-car-fetch.js'
 import { type GetOptions, type GetResult, getToDirectory } from '../common/ipfs-get.js'
@@ -86,6 +91,20 @@ export async function sharedProviders(
     logger.debug({ reason: reasonOf(error) }, 'Sharer lookup failed; using the Share link providers')
   }
   return hints
+}
+
+/**
+ * IPNI as a source of private providers: from the one lookup of the CID the requests are signed over
+ * (the root, or the piece CID), the approved providers advertising it with the ACL protocol, at their
+ * registry URLs.
+ */
+export function privateIpniSource(lookup: IpniLookup, approved: ApprovedProviders): ProviderSource {
+  return { name: 'IPNI', find: () => approvedAclProviderUrls(lookup, approved) }
+}
+
+/** The approved providers, read from the registry when IPNI names a candidate. */
+export function approvedFor(auth: SynapseSetupConfig, address: Address, logger: Logger): ApprovedProviders {
+  return async () => approvedProviderUrls(await readOnlySynapse(auth, address, logger))
 }
 
 export interface GetCommandOptions extends CLIAuthOptions {
@@ -182,6 +201,8 @@ export async function runGet(
       )
     }
 
+    // One cid.contact answer for the root, shared by the private attempt and the public fallback.
+    const rootLookup = ipniLookup(cid)
     const workDir = await mkdtemp(join(tmpdir(), 'filecoin-pin-get-'))
     tempDir = workDir
     for (const signal of cleanupSignals) process.once(signal, onSignal)
@@ -209,20 +230,27 @@ export async function runGet(
           find: () => sharedProviders(auth, sharer, share?.providers ?? [], logger),
         },
       ]
+      // IPNI lists the upload where the link's `s=` hints and the chain do not; only approved providers count.
+      const approver = sharer ?? address
+      if (approver != null)
+        sources.push(privateIpniSource(ipniLookup(CID.parse(shared.cid)), approvedFor(auth, approver, logger)))
       spinner.start('Downloading the shared private upload...')
       result = await fetchFrom(sources, shared)
       spinner.stop()
     } else if (privateAccess != null && address != null) {
       // A private upload is not served on the public /ipfs path: only its own gated data sets serve
       // it, at /download/<root> (or /download/<piece> with --piece), each request signed over that CID.
+      // Found by the data sets, and by IPNI's ACL records for approved providers.
+      const target = piece ?? cid.toString()
+      const targetLookup = piece == null ? rootLookup : ipniLookup(CID.parse(piece))
       spinner.start('Looking among your private uploads...')
       try {
         result = await fetchFrom(
-          [{ name: 'Private data set', find: () => ownProviders(auth, address, logger, true) }],
-          {
-            cid: piece ?? cid.toString(),
-            authorizations: privateAccess,
-          }
+          [
+            { name: 'Private data set', find: () => ownProviders(auth, address, logger, true) },
+            privateIpniSource(targetLookup, approvedFor(auth, address, logger)),
+          ],
+          { cid: target, authorizations: privateAccess }
         )
       } catch (error) {
         // Not among them (or none to search): it may still be public. --piece names a private upload only.
@@ -234,7 +262,7 @@ export async function runGet(
     }
     if (result == null) {
       spinner.start('Finding providers and downloading...')
-      const sources: ProviderSource[] = [{ name: 'IPNI', find: (signal) => ipniProviderUrls(cid, { signal }) }]
+      const sources: ProviderSource[] = [{ name: 'IPNI', find: () => publicIpniUrls(rootLookup) }]
       // initializeSynapse and listDataSets take no signal; the source deadline still ends the wait.
       if (address != null) sources.push({ name: 'Data set', find: () => ownProviders(auth, address, logger) })
       // The sharer's own data sets: found before IPNI indexes a fresh upload, and on networks without IPNI.

@@ -1120,11 +1120,17 @@ describe('Add Command', () => {
         const { performUpload } = await import('../../common/upload-flow.js')
         const pullAuthorization = vi.mocked(performUpload).mock.calls[0]?.[3]?.pullAuthorization
         expect(pullAuthorization).toBeTypeOf('function')
-        const first = await pullAuthorization?.()
-        // A retry minutes later gets its own grant, not one about to expire
-        const later = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 200_000)
-        const second = await pullAuthorization?.()
-        later.mockRestore()
+        vi.useFakeTimers({ toFake: ['Date'] })
+        let first: string | undefined
+        let second: string | undefined
+        try {
+          first = await pullAuthorization?.()
+          // A retry minutes later gets its own grant, not one about to expire
+          vi.advanceTimersByTime(200_000)
+          second = await pullAuthorization?.()
+        } finally {
+          vi.useRealTimers()
+        }
         expect(first).toMatch(/^FOC-Grant [A-Za-z0-9_-]+$/)
         const decode = (header: string | undefined) =>
           decodePresentation(Buffer.from(header?.slice('FOC-Grant '.length) ?? '', 'base64url'))

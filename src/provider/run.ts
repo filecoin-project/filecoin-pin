@@ -1,7 +1,6 @@
-import { paginate } from '@filoz/synapse-core'
 import { getEndorsedProviderIds } from '@filoz/synapse-core/endorsements'
-import { getApprovedProviderIds } from '@filoz/synapse-core/warm-storage'
 import pc from 'picocolors'
+import { getAllApprovedProviderIds } from '../common/approved-providers.js'
 import { CliFatal, isCliFatal } from '../common/cli-errors.js'
 import { formatUSDFC } from '../core/utils/format.js'
 import { getCliSynapse } from '../utils/cli-auth.js'
@@ -307,12 +306,4 @@ function ensurePublicAuth(options: any) {
   if (!hasAuth) {
     options.viewAddress = '0x0000000000000000000000000000000000000000'
   }
-}
-
-async function getAllApprovedProviderIds(client: Parameters<typeof getApprovedProviderIds>[0]): Promise<bigint[]> {
-  const providerIds: bigint[] = []
-  for await (const providerId of paginate(({ cursor }) => getApprovedProviderIds(client, { cursor }))) {
-    providerIds.push(providerId)
-  }
-  return providerIds
 }
