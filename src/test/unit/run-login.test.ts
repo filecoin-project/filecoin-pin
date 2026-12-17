@@ -142,7 +142,7 @@ describe('runLogin', () => {
       expect(await runLogin({ privateUploads: true })).toBe(0)
 
       expect(saved()).toBe(true)
-      expect(output()).toContain('Uploads are private by default')
+      expect(output()).toContain('add is private by default for this user on this machine')
       expect(output()).not.toContain('console/setup')
       expect(vi.mocked(resolveNetwork)).not.toHaveBeenCalled()
       expect(vi.mocked(openBrowser)).not.toHaveBeenCalled()
@@ -157,6 +157,41 @@ describe('runLogin', () => {
       expect(vi.mocked(resolveNetwork).mock.calls[0]?.[0]).toMatchObject({ network: 'calibration' })
       expect(readSessionFile(sessionPath())?.network).toBe('calibration')
       expect(output()).toContain('console.test')
+    })
+
+    it('with no login saved, also asks for the Grant private uploads need, and says so', async () => {
+      vi.mocked(resolveNetwork).mockResolvedValue(networkFor(314159, 'calibration'))
+
+      await runLogin({ privateUploads: true, wait: false, browser: false })
+
+      expect(output()).toContain('Private uploads need a group key Grant: also requesting encrypt')
+      expect(output()).toContain('pubkey=')
+      expect(readSessionFile(sessionPath())?.scopes).toBe('createDataSet,addPieces,encrypt')
+    })
+
+    it('with --scopes that leave out encrypt, adds it', async () => {
+      vi.mocked(resolveNetwork).mockResolvedValue(networkFor(314159, 'calibration'))
+
+      await runLogin({ privateUploads: true, scopes: 'addPieces', wait: false, browser: false })
+
+      expect(readSessionFile(sessionPath())?.scopes).toBe('addPieces,encrypt')
+    })
+
+    it('--no-private-uploads during a login does not ask for a Grant', async () => {
+      vi.mocked(resolveNetwork).mockResolvedValue(networkFor(314159, 'calibration'))
+
+      await runLogin({ privateUploads: false, wait: false, browser: false })
+
+      expect(output()).not.toContain('pubkey=')
+    })
+
+    it('with a login saved that has no Grant, warns that add will stop and names the command', async () => {
+      saveSession()
+
+      expect(await runLogin({ privateUploads: true })).toBe(0)
+
+      expect(output()).toContain('The saved session key has no group key Grant')
+      expect(output()).toContain('filecoin-pin login --scopes createDataSet,addPieces,encrypt')
     })
 
     it.each([
@@ -715,7 +750,7 @@ describe('runLogin', () => {
 
       expect(readSessionFile(sessionPath())?.groupKeyGrant).toBe(grant)
       expect(privateUploadsByDefault(getSettingsFilePath(dataDir), {})).toBe(true)
-      expect(output()).toContain('Uploads are private by default')
+      expect(output()).toContain('add is private by default for this user on this machine')
     })
 
     it('login --grant - reads a Grant with line breaks from stdin', async () => {

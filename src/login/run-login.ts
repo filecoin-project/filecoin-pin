@@ -88,6 +88,9 @@ const SHADOWING_ENV_VARS = ['PRIVATE_KEY', 'SESSION_KEY', 'VIEW_ADDRESS', 'GROUP
 /** `--scopes` token that asks the console for a group key Grant. Not an on-chain permission. */
 const ENCRYPT_SCOPE = 'encrypt'
 
+/** The default scopes plus the Grant a private upload needs. */
+const PRIVATE_UPLOAD_SCOPES = `createDataSet,addPieces,${ENCRYPT_SCOPE}`
+
 /**
  * Parse login's `--scopes`: the on-chain scopes, plus whether `encrypt` asked for a group
  * key Grant. `encrypt` never reaches the link's `scopes` or the on-chain authorization.
@@ -533,10 +536,11 @@ export async function runLogin(
     } else {
       log.line(
         options.privateUploads
-          ? `${pc.green('✓')} Uploads are private by default (add --public for one that isn't)`
+          ? `${pc.green('✓')} add is private by default for this user on this machine (add --public for one that isn't)`
           : `${pc.green('✓')} Uploads are public unless add --private says otherwise`
       )
     }
+    const savedSession = readSessionFile(getSessionFilePath())
     // Only the setting, with a login already saved: nothing to log in, so no console link, browser or wait.
     // With no saved login, or a network named, it carries on and logs in.
     const settingOnly =
@@ -547,8 +551,13 @@ export async function runLogin(
       options.delegationDepth === undefined &&
       options.network === undefined &&
       options.rpcUrl === undefined &&
-      readSessionFile(getSessionFilePath()) !== undefined
+      savedSession !== undefined
     if (settingOnly) {
+      if (options.privateUploads && savedSession?.groupKeyGrant === undefined) {
+        log.line(
+          `${pc.yellow('⚠')} The saved session key has no group key Grant, so add will stop until it has one. Run:  filecoin-pin login --scopes ${PRIVATE_UPLOAD_SCOPES}`
+        )
+      }
       log.flush()
       return 0
     }
@@ -556,7 +565,12 @@ export async function runLogin(
   const path = getSessionFilePath()
   // A plain rerun (what every resume message says to run) resumes the first login's
   // request: with the defaults instead, a timed-out `…,encrypt` login never asked for the Grant.
-  const requested = options.scopes ?? (options.fresh ? undefined : readSessionFile(path)?.scopes)
+  let requested = options.scopes ?? (options.fresh ? undefined : readSessionFile(path)?.scopes)
+  const asksForGrant = options.grant !== undefined || options.group != null || options.delegationDepth !== undefined
+  if (options.privateUploads === true && !asksForGrant && !parseLoginScopes(requested).encrypt) {
+    requested = requested === undefined ? PRIVATE_UPLOAD_SCOPES : `${requested},${ENCRYPT_SCOPE}`
+    log.line(`${pc.gray('•')} Private uploads need a group key Grant: also requesting ${ENCRYPT_SCOPE}`)
+  }
   const { permissions, encrypt, scopes } = parseLoginScopes(requested)
   // Checked by keysmith's rules before any signature, link or wait.
   const group = options.group == null ? undefined : checkGroup(options.group)
