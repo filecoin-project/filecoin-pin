@@ -25,7 +25,7 @@ import type { Logger } from 'pino'
 import { encodePacked, keccak256, slice } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { runAdd, runAddFromCli } from '../../add/add.js'
+import { resolvePrivate, runAdd, runAddFromCli } from '../../add/add.js'
 import type { AddDryRunResult, AddResult } from '../../add/types.js'
 import { EXIT_CODE_INCOMPLETE } from '../../common/cli-errors.js'
 import { decryptToDirectory } from '../../common/encryption.js'
@@ -186,6 +186,25 @@ vi.mock('../../utils/cli-helpers.js', () => ({
 const TEST_FILE_CID = 'bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi'
 const TEST_PIECE_CID = 'bafkzcibtest1234567890'
 const TEST_CAR_CONTENT = Buffer.from('mock-car-data')
+
+describe('resolvePrivate', () => {
+  it.each([
+    [{}, false, false],
+    [{}, true, true],
+    [{ private: true }, false, true],
+    [{ public: true }, true, false],
+    [{ private: true }, true, true],
+    [{ public: true }, false, false],
+  ])('flags %o with login --private-uploads %s: private is %s', (flags, privateByDefault, expected) => {
+    expect(resolvePrivate(flags, privateByDefault)).toBe(expected)
+  })
+
+  it('refuses --private with --public', () => {
+    expect(() => resolvePrivate({ private: true, public: true }, false)).toThrow(
+      'Choose --private or --public, not both'
+    )
+  })
+})
 
 describe('Add Command', () => {
   const testDir = join(process.cwd(), 'test-add-files')
@@ -1030,6 +1049,22 @@ describe('Add Command', () => {
           read: 'restricted',
           withIPFSIndexing: '',
         })
+      })
+
+      it.each([
+        ['private', {}, 'restricted'],
+        ['private', { public: true }, undefined],
+        ['public', {}, undefined],
+      ])('from the CLI with FILECOIN_PIN_UPLOADS=%s and %j, uploads with read=%s', async (value, flags, read) => {
+        vi.stubEnv('FILECOIN_PIN_UPLOADS', value)
+        try {
+          await runAddFromCli(testFile, { ...auth, ...flags })
+        } finally {
+          vi.unstubAllEnvs()
+        }
+
+        const { resolveUploadTargets } = await import('../../common/upload-flow.js')
+        expect(vi.mocked(resolveUploadTargets).mock.calls[0]?.[2]?.requiredMetadata?.read).toBe(read)
       })
 
       it('skips the IPNI wait, as private pieces are not announced in a form it reads', async () => {
