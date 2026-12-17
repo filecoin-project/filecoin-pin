@@ -433,6 +433,23 @@ export class MigrationDB {
       .run(this.scope, cid, cid)
   }
 
+  /** Bytes of listed objects with no copy committed at their current generation, skipping any over `maxBytes`. */
+  uncommittedSourceBytes(maxBytes: number): number {
+    const row = this.#db
+      .prepare(
+        `SELECT COALESCE(SUM(s.size), 0) AS n FROM sources s
+         WHERE s.scope = ? AND s.size <= ? AND NOT (
+           s.generation IS s.cid_generation AND EXISTS (
+             SELECT 1 FROM sub_piece_members m
+             JOIN uploads u ON u.scope = m.scope AND u.sub_piece_cid = m.sub_piece_cid
+             WHERE m.scope = s.scope AND m.member_cid = s.cid AND u.role = 'primary' AND u.status = 'committed'
+           )
+         )`
+      )
+      .get(this.scope, maxBytes)
+    return Number((row as { n: number }).n)
+  }
+
   sourceSize(url: string): number {
     const row = this.#db.prepare('SELECT size FROM sources WHERE scope = ? AND url = ?').get(this.scope, url)
     return (row as { size: number }).size

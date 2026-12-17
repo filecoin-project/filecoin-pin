@@ -366,13 +366,19 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     // here is "can the account pay for one packed piece"; per-batch capacity
     // failures come out of the commit path with the payments hints. (A zero
     // size is rejected by the SDK's lockup math, so it cannot be the probe.)
-    if (isSessionKeyMode(synapse)) {
+    const checkFunds = async (bytes: number): Promise<void> => {
+      if (!isSessionKeyMode(synapse)) {
+        spinner.start('Checking payment setup...')
+        // This check prices one copy, so price each copy's bytes.
+        await validatePaymentSetup(synapse, bytes * copies, spinner)
+        return
+      }
       // A session key cannot deposit, so check the account can pay before
       // any download happens and point at the console when it cannot.
       spinner.start('Checking the account can pay for this backup...')
       await assertUploadFunds(
         synapse,
-        packTargetBytes,
+        bytes,
         {
           copies,
           ...(contextSelection.providerIds && { providerIds: contextSelection.providerIds }),
@@ -384,10 +390,9 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
         spinner
       )
       spinner.stop(`${pc.green('✓')} Account can pay for this backup`)
-    } else {
-      spinner.start('Checking payment setup...')
-      await validatePaymentSetup(synapse, packTargetBytes, spinner)
     }
+    // Before the listing, so an empty account fails fast; the listed total is checked below.
+    await checkFunds(packTargetBytes)
 
     // State is scoped per network AND owner, rows and staging files alike:
     // two wallets on one machine must not resume or sweep each other's work.
@@ -409,6 +414,12 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
         gcs != null && gcsFetch != null ? await registerListing(db, sourceArg, gcs, gcsFetch, groupKeyId) : 0
       cliLog.line(`Registered ${cids.length + objects} item(s) from ${sourceArg} (state: ${db.path})`)
       cliLog.flush()
+      const pendingBytes = db.uncommittedSourceBytes(MAX_UPLOAD_BYTES)
+      if (pendingBytes > 0) {
+        cliLog.line(`${formatFileSize(pendingBytes)} to back up`)
+        cliLog.flush()
+      }
+      if (pendingBytes > packTargetBytes) await checkFunds(pendingBytes)
 
       const summary = await runMigrate(db, {
         synapse,
