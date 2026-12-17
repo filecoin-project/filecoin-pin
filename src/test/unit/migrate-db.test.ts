@@ -202,15 +202,53 @@ describe('parsePositiveInt', () => {
   })
 })
 
-describe('pendingSourceBytes', () => {
-  it('sums the listed objects not yet imported', () => {
+describe('uncommittedSourceBytes', () => {
+  it('sums the objects still to pay for: everything under the cap with no committed copy', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc:gs://bk/')
+    const object = (name: string, size: number, generation = 'g1') => ({
+      url: `gs://bk/${name}`,
+      size,
+      generation,
+      crc32c: null,
+    })
+    /** Import an object and pack it alone into a sub-piece; `committed` also lands it on chain. */
+    const stage = (name: string, committed: boolean) => {
+      const member = { cid: `bafkrei${name}`, rawSize: 1, sha256: 'aa'.repeat(32) }
+      db.recordSourceSuccess(`gs://bk/${name}`, {
+        cid: member.cid,
+        pieceCid: 'bafkzcibtest',
+        rawSize: 1,
+        gateway: 'gcs',
+        url: `gs://bk/${name}`,
+        memberCarPath: `/tmp/${name}.car`,
+        memberSha256: member.sha256,
+      })
+      db.recordBuiltSubPiece({
+        subPieceCid: `bafkreisub${name}`,
+        assembledCarLength: 1,
+        targetSizeBytes: 1000,
+        carPath: `/tmp/sub-${name}.car`,
+        assembledSha256: 'bb'.repeat(32),
+        members: [member],
+      })
+      db.recordUploadParked(`bafkreisub${name}`, PRIMARY, 'primary', '1')
+      if (committed) {
+        db.markUploadCommitted(`bafkreisub${name}`, PRIMARY, { dataSetId: '1', pieceId: name, txHash: '0x01' })
+      }
+    }
     try {
       db.addSources([
-        { url: 'gs://bk/a', size: 100, generation: 'g1', crc32c: null },
-        { url: 'gs://bk/b', size: 250, generation: 'g1', crc32c: null },
+        object('listed', 100),
+        object('committed', 250),
+        object('parked', 40),
+        object('overwritten', 7),
+        object('overcap', 5000),
       ])
-      expect(db.pendingSourceBytes()).toBe(350)
+      stage('committed', true)
+      stage('parked', false)
+      stage('overwritten', true)
+      db.addSources([object('overwritten', 7, 'g2')])
+      expect(db.uncommittedSourceBytes(1000)).toBe(100 + 40 + 7)
     } finally {
       db.close()
     }

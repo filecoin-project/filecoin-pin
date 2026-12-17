@@ -373,14 +373,20 @@ export async function adcFetch(): Promise<GcsFetch> {
   const { GoogleAuth } = await import('google-auth-library')
   const auth = new GoogleAuth({ scopes: 'https://www.googleapis.com/auth/devstorage.read_only' })
   // Missing, broken or expired credentials fail here with the fix, not inside the listing's retries.
-  try {
-    await auth.getClient()
-    await auth.getRequestHeaders()
-  } catch (err) {
-    throw new Error(
-      `Google credentials are missing or expired (${rootCause(err)}): run \`gcloud auth application-default login\``,
+  const login = (err: unknown): Error =>
+    new Error(
+      `Google credentials are missing or expired (${(err as Error).message}): run \`gcloud auth application-default login\``,
       { cause: err }
     )
+  await auth.getClient().catch((err: unknown) => {
+    throw login(err)
+  })
+  try {
+    await auth.getRequestHeaders()
+  } catch (err) {
+    // Google answered: the login was refused. No answer: the network, which a new login does not fix.
+    if ((err as { response?: unknown }).response != null) throw login(err)
+    throw new Error(`could not reach Google to check the login: ${rootCause(err)}`, { cause: err })
   }
   return async (url) => {
     // Not just the token: ADC also adds x-goog-user-project when a quota project is configured.

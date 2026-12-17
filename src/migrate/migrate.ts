@@ -350,7 +350,8 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     const checkFunds = async (bytes: number): Promise<void> => {
       if (!isSessionKeyMode(synapse)) {
         spinner.start('Checking payment setup...')
-        await validatePaymentSetup(synapse, bytes, spinner)
+        // This check prices one copy, so price each copy's bytes.
+        await validatePaymentSetup(synapse, bytes * copies, spinner)
         return
       }
       // A session key cannot deposit, so check the account can pay before
@@ -393,7 +394,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
         gcs != null && gcsFetch != null ? await registerListing(db, sourceArg, gcs, gcsFetch, groupKeyId) : 0
       cliLog.line(`Registered ${cids.length + objects} item(s) from ${sourceArg} (state: ${db.path})`)
       cliLog.flush()
-      const pendingBytes = db.pendingSourceBytes()
+      const pendingBytes = db.uncommittedSourceBytes(MAX_UPLOAD_BYTES)
       if (pendingBytes > 0) {
         cliLog.line(`${formatFileSize(pendingBytes)} to back up`)
         cliLog.flush()

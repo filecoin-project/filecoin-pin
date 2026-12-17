@@ -44,6 +44,7 @@ describe('backup funds check', () => {
       .mockRejectedValueOnce(new Error('cannot pay for the listing'))
     const privateKey = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80'
     await expect(runMigrateFromCli('gs://bk/', { privateKey })).rejects.toThrow('cannot pay for the listing')
-    expect(fake.validatePaymentSetup.mock.calls.map((call) => call[1])).toEqual([1000 * 1024 ** 2, 6 * GIB])
+    // Priced for both default copies.
+    expect(fake.validatePaymentSetup.mock.calls.map((call) => call[1])).toEqual([2 * 1000 * 1024 ** 2, 2 * 6 * GIB])
   })
 })
