@@ -5,8 +5,10 @@
  */
 
 import { createHash, createHmac } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
 import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { deriveGroupKey, type TypedDataSigner } from '@filoz/keysmith'
 import { AddPiecesPermission, CreateDataSetPermission } from '@filoz/synapse-core/session-key'
 import type { Synapse } from '@filoz/synapse-sdk'
@@ -224,6 +226,23 @@ export function resolveMigratePaths(
 }
 
 /**
+ * Take `stagingDir` for this run and return the release. A second run's startup sweep would delete
+ * this run's in-flight files, so it is refused. SQLite holds the lock, so it ends with the process.
+ */
+export function lockStaging(stagingDir: string): () => void {
+  mkdirSync(stagingDir, { recursive: true })
+  const lock = new DatabaseSync(join(stagingDir, 'run.lock'))
+  try {
+    lock.exec('BEGIN EXCLUSIVE')
+  } catch (err) {
+    lock.close()
+    if ((err as { errcode?: number }).errcode !== 5) throw err // 5 = SQLITE_BUSY
+    throw new Error(`another backup is using ${stagingDir}; wait for it to finish, then re-run`)
+  }
+  return () => lock.close()
+}
+
+/**
  * List the bucket into the DB page by page, resuming an interrupted listing, and reconcile once it
  * completes. Fails only when nothing is left to resume. Returns how many objects are registered.
  */
@@ -357,13 +376,19 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     // here is "can the account pay for one packed piece"; per-batch capacity
     // failures come out of the commit path with the payments hints. (A zero
     // size is rejected by the SDK's lockup math, so it cannot be the probe.)
-    if (isSessionKeyMode(synapse)) {
+    const checkFunds = async (bytes: number): Promise<void> => {
+      if (!isSessionKeyMode(synapse)) {
+        spinner.start('Checking payment setup...')
+        // This check prices one copy, so price each copy's bytes.
+        await validatePaymentSetup(synapse, bytes * copies, spinner)
+        return
+      }
       // A session key cannot deposit, so check the account can pay before
       // any download happens and point at the console when it cannot.
       spinner.start('Checking the account can pay for this backup...')
       await assertUploadFunds(
         synapse,
-        packTargetBytes,
+        bytes,
         {
           copies,
           ...(contextSelection.providerIds && { providerIds: contextSelection.providerIds }),
@@ -375,10 +400,9 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
         spinner
       )
       spinner.stop(`${pc.green('✓')} Account can pay for this backup`)
-    } else {
-      spinner.start('Checking payment setup...')
-      await validatePaymentSetup(synapse, packTargetBytes, spinner)
     }
+    // Before the listing, so an empty account fails fast; the listed total is checked below.
+    await checkFunds(packTargetBytes)
 
     // State is scoped per network AND owner, rows and staging files alike:
     // two wallets on one machine must not resume or sweep each other's work.
@@ -389,6 +413,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
       options.db as string | undefined,
       gcs
     )
+    const unlock = lockStaging(stagingDir)
     await mkdir(memberDir, { recursive: true })
     await mkdir(carStore, { recursive: true })
     const db = new MigrationDB(dbPath, dbScope)
@@ -399,6 +424,12 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
         gcs != null && gcsFetch != null ? await registerListing(db, sourceArg, gcs, gcsFetch, groupKeyId) : 0
       cliLog.line(`Registered ${cids.length + objects} item(s) from ${sourceArg} (state: ${db.path})`)
       cliLog.flush()
+      const pendingBytes = db.uncommittedSourceBytes(MAX_UPLOAD_BYTES)
+      if (pendingBytes > 0) {
+        cliLog.line(`${formatFileSize(pendingBytes)} to back up`)
+        cliLog.flush()
+      }
+      if (pendingBytes > packTargetBytes) await checkFunds(pendingBytes)
 
       const summary = await runMigrate(db, {
         synapse,
@@ -428,6 +459,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
       return summary
     } finally {
       db.close()
+      unlock()
     }
   } catch (error) {
     if (isCliFatal(error)) {
@@ -435,7 +467,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
       logger.error({ event: 'migrate.failed', error }, 'Backup failed')
       throw error
     }
-    const msg = error instanceof Error ? error.message : 'Unknown error'
+    const msg = providerDownHint(error instanceof Error ? error.message : 'Unknown error')
     spinner.stop(`${pc.red('✗')} Backup failed: ${msg}`)
     logger.error({ event: 'migrate.failed', error }, 'Backup failed')
     cancel('Backup failed')
@@ -443,6 +475,12 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
   } finally {
     groupKey?.target.key.fill(0)
   }
+}
+
+/** Says how to pick providers when no default one is available. */
+export function providerDownHint(msg: string): string {
+  if (!msg.includes('No endorsed provider available')) return msg
+  return `${msg}\nList providers with \`filecoin-pin provider list\`, then re-run with --provider-id <id> for each one to use.`
 }
 
 /**
