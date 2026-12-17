@@ -2,8 +2,10 @@ import type { PDPProvider } from '@filoz/synapse-sdk'
 import { CID } from 'multiformats/cid'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  ACL_PROTOCOL,
   checkIpniIndexer,
   IndexerMismatchError,
+  metadataProtocols,
   waitForIndexingConfirmation,
 } from '../../core/utils/validate-ipni-advertisement.js'
 
@@ -35,6 +37,14 @@ const successResponse = (multiaddrs: string[] = ['/dns/example.com/tcp/443/https
     ],
   })),
 })
+
+/** IPNI metadata of one protocol with no payload: `<varint code><varint 0>`, base64 as the indexer sends it. */
+const metadataOf = (code: number): string => {
+  const bytes = [(code & 0x7f) | 0x80, code >> 7, 0]
+  return Buffer.from(bytes).toString('base64')
+}
+const ACL_METADATA = metadataOf(0x0922)
+const GATEWAY_METADATA = metadataOf(0x0920)
 
 const emptyProviderResponse = () => ({
   ok: true,
@@ -651,6 +661,24 @@ describe('checkIpniIndexer', () => {
         headers: { Accept: 'application/json' },
       })
     })
+  })
+})
+
+describe('metadataProtocols', () => {
+  it('reads the codes of every protocol in the metadata', () => {
+    const both = Buffer.concat([Buffer.from(GATEWAY_METADATA, 'base64'), Buffer.from(ACL_METADATA, 'base64')])
+
+    expect(metadataProtocols(ACL_METADATA)).toEqual([ACL_PROTOCOL])
+    expect(metadataProtocols(both.toString('base64'))).toEqual([0x0920, ACL_PROTOCOL])
+  })
+
+  it.each([
+    ['absent', undefined],
+    ['empty', ''],
+    ['cut short', Buffer.from([0xa2, 0x12]).toString('base64')],
+    ['a payload longer than the metadata', Buffer.from([0xa2, 0x12, 0x05, 0x01]).toString('base64')],
+  ])('is unknown, not ACL, when the metadata is %s', (_case, metadata) => {
+    expect(metadataProtocols(metadata)).toBeUndefined()
   })
 })
 
