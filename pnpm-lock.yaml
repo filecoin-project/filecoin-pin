@@ -21,14 +21,14 @@ importers:
         specifier: ^1.0.1
         version: 1.9.0
       '@filoz/keysmith':
-        specifier: ^0.3.0
-        version: 0.3.0(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))
+        specifier: ^0.3.1
+        version: 0.3.1(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))
       '@filoz/synapse-core':
-        specifier: ^0.12.0
-        version: 0.12.0(typescript@6.0.3)(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))
+        specifier: ^0.13.4
+        version: 0.13.4(typescript@6.0.3)(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))
       '@filoz/synapse-sdk':
-        specifier: ^3.1.0
-        version: 3.1.0(typescript@6.0.3)(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))
+        specifier: ^3.3.1
+        version: 3.3.1(typescript@6.0.3)(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))
       '@helia/block-brokers':
         specifier: ^5.2.4
         version: 5.2.4
@@ -513,18 +513,18 @@ packages:
   '@fastify/proxy-addr@5.1.3':
     resolution: {integrity: sha512-ptgIgB+abBNTs5lsKNvFaKMCauPaTOE6ZIjxJr3FxCLehmYQQKYGg4srwwNICR9QQlFrYw59jWAo+i9GalVCaw==}
 
-  '@filoz/keysmith@0.3.0':
-    resolution: {integrity: sha512-3mHC0gdi+EcITziu/fyIakU8IF8QhaCPpUFo9eg19moNitnA5v6gxD8VatO2y4A8yAkFCJ8kcISo9qfTvooNSw==}
+  '@filoz/keysmith@0.3.1':
+    resolution: {integrity: sha512-4RsLJc8E9iudehLA5CYy68oS/29gIClE+6aWfQbdWH0Et6qnwxuUTxOsWrS83fZnh6ipW5bqcMVn3+sU7787cg==}
     peerDependencies:
       viem: 2.x
 
-  '@filoz/synapse-core@0.12.0':
-    resolution: {integrity: sha512-aW6fNBNATZFY725TXnPV2g9FR5qcIMu0RFtk87zcPFmAxdyz6HWrJyOP5S/3qvsH5H76QHHzoWPvSL64Lst/5w==}
+  '@filoz/synapse-core@0.13.4':
+    resolution: {integrity: sha512-N4EN9FC8HvjhbYq7mWw4knApyR44nq122POHntnR1RdGOYEdMSzBzeTeO+fWpzKmV9EZeavUUdFriNw7flntPw==}
     peerDependencies:
       viem: ^2.58.0
 
-  '@filoz/synapse-sdk@3.1.0':
-    resolution: {integrity: sha512-ZR3L5LMAWbxu0FGi8KlrwSrGTQ1EQTQzjglFsObgHu4PF+z8lvIfbKR8Isit/ptWOTRry33kbl7sf/19qShG7w==}
+  '@filoz/synapse-sdk@3.3.1':
+    resolution: {integrity: sha512-YUycpibSRdgOu7GPhgfVruCq6dwirnsit6Z4IE+n5v9uPBWSqpC8hnyZ8EUmlY+nX2/gty7A5UWIII8uM1CIDA==}
     peerDependencies:
       viem: ^2.58.0
 
@@ -1845,9 +1845,6 @@ packages:
   multiformats@13.4.2:
     resolution: {integrity: sha512-eh6eHCrRi1+POZ3dA+Dq1C6jhP1GNtr9CRINMb67OKzqW9I5DUuZM/3jLPlzhgpGeiNUlEGEbkCYChXMCc/8DQ==}
 
-  multiformats@14.0.5:
-    resolution: {integrity: sha512-vbIm83F2yZ1pWJGS0yl0ysracIvv56LtbrIyiIQHoLdYDJOMoLfVFsXhh9DUH4SFdkdkFhucyWniihsNzVEjkQ==}
-
   multiformats@14.0.8:
     resolution: {integrity: sha512-zIqvA0fi/y9lFJhC0IysGlXKMBB3CDDi2Ppp8NWiR85dwRhyl54rVK8ZtjfeNz/f1tdq+aZSFIF5aRGpDjZ6Bw==}
 
@@ -1918,9 +1915,9 @@ packages:
     resolution: {integrity: sha512-NAigyu8hfvJe7MsS18mnc4is0MZtau3QMdBklaJKK23oBQb6occO3UPM3vHmTckW8KhfyjMZaUOqdTFEYliHgg==}
     engines: {node: '>=22'}
 
-  p-some@7.0.0:
-    resolution: {integrity: sha512-9ldWF6puBzuchsUq7M1THjwwmoiXesqRdpB4WH0D7urKXdGkIaDqVhQS2BSfRRYZ970j9gm3U4/h9hHQx2G1Ug==}
-    engines: {node: '>=20'}
+  p-some@8.0.0:
+    resolution: {integrity: sha512-EWatdXRf2tNunroQEh2RZIqxW4Zf8KWDltbfD5uggcggKj6dAoQ3IuRp2G5MLQM5dZ5CjceHh2o0vw37jNNuAw==}
+    engines: {node: '>=22'}
 
   p-timeout@7.0.2:
     resolution: {integrity: sha512-prbX4Z3YszrFNgH+MW5Zoeq3baXrMtP/MQnFeET90UB/GtGcGDQ5Usg9OCy6ETjTTntOw1SL2z9fMPUppN3Guw==}
@@ -2199,6 +2196,10 @@ packages:
   type-fest@5.10.0:
     resolution: {integrity: sha512-NoSdpq/WEiAg5sjmBkmV/hfxv6HJH4NqPNrqjtSO5CwRmpsDfaf4begxW34KdJykH/l1yHtwBWQkCRdoXO8mPA==}
     engines: {node: '>=20'}
+
+  type-fest@6.0.3:
+    resolution: {integrity: sha512-MOJXegkac3h+sWdVb6VY/ACclsa71z3BprNpedGV8ljIzYCo+LRWgyIkWhidKNoiNJOb6kUds1pNCyzQ2p6hJQ==}
+    engines: {node: '>=22'}
 
   typedoc@0.28.20:
     resolution: {integrity: sha512-uSKqkh8Cr48vllnEy+jdaAgOeR6Y+QCBW7usgUsKj7gJEfR7stw9U/fE49LBnj2tPRKPY0c0EBJSWe9Appmplg==}
@@ -2647,31 +2648,32 @@ snapshots:
       '@fastify/forwarded': 3.1.2
       ipaddr.js: 2.5.0
 
-  '@filoz/keysmith@0.3.0(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))':
+  '@filoz/keysmith@0.3.1(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))':
     dependencies:
       '@noble/curves': 2.4.0
       '@noble/hashes': 2.4.0
       cborg: 7.0.0
       viem: 2.58.6(typescript@6.0.3)(zod@4.6.7)
 
-  '@filoz/synapse-core@0.12.0(typescript@6.0.3)(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))':
+  '@filoz/synapse-core@0.13.4(typescript@6.0.3)(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))':
     dependencies:
       '@hugomrdias/commp-wasm': 0.1.5
       dnum: 2.18.1
       iso-web: 4.0.0
-      multiformats: 14.0.5
+      multiformats: 14.0.8
       ox: 0.14.67(typescript@6.0.3)(zod@4.6.7)
       p-locate: 7.0.0
-      p-some: 7.0.0
+      p-some: 8.0.0
+      type-fest: 6.0.3
       viem: 2.58.6(typescript@6.0.3)(zod@4.6.7)
       zod: 4.6.7
     transitivePeerDependencies:
       - typescript
 
-  '@filoz/synapse-sdk@3.1.0(typescript@6.0.3)(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))':
+  '@filoz/synapse-sdk@3.3.1(typescript@6.0.3)(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))':
     dependencies:
-      '@filoz/synapse-core': 0.12.0(typescript@6.0.3)(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))
-      multiformats: 14.0.5
+      '@filoz/synapse-core': 0.13.4(typescript@6.0.3)(viem@2.58.6(typescript@6.0.3)(zod@4.6.7))
+      multiformats: 14.0.8
       viem: 2.58.6(typescript@6.0.3)(zod@4.6.7)
     transitivePeerDependencies:
       - typescript
@@ -4330,8 +4332,6 @@ snapshots:
 
   multiformats@13.4.2: {}
 
-  multiformats@14.0.5: {}
-
   multiformats@14.0.8: {}
 
   nanoid@3.3.20: {}
@@ -4414,7 +4414,7 @@ snapshots:
     dependencies:
       is-network-error: 1.3.2
 
-  p-some@7.0.0: {}
+  p-some@8.0.0: {}
 
   p-timeout@7.0.2: {}
 
@@ -4679,6 +4679,10 @@ snapshots:
   tunnel@0.0.6: {}
 
   type-fest@5.10.0:
+    dependencies:
+      tagged-tag: 1.0.0
+
+  type-fest@6.0.3:
     dependencies:
       tagged-tag: 1.0.0
 
