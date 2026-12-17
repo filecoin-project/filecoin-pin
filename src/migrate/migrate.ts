@@ -5,9 +5,10 @@
  */
 
 import { createHash, createHmac } from 'node:crypto'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync } from 'node:fs'
 import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { deriveGroupKey, type TypedDataSigner } from '@filoz/keysmith'
 import { AddPiecesPermission, CreateDataSetPermission } from '@filoz/synapse-core/session-key'
 import type { Synapse } from '@filoz/synapse-sdk'
@@ -223,37 +224,21 @@ export function resolveMigratePaths(
   }
 }
 
-const isRunning = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
-
 /**
  * Take `stagingDir` for this run and return the release. A second run's startup sweep would delete
- * this run's in-flight files, so it is refused; a lock left by a run that died is taken over.
+ * this run's in-flight files, so it is refused. SQLite holds the lock, so it ends with the process.
  */
 export function lockStaging(stagingDir: string): () => void {
-  const lock = join(stagingDir, 'run.lock')
   mkdirSync(stagingDir, { recursive: true })
-  for (const retry of [true, false]) {
-    try {
-      writeFileSync(lock, String(process.pid), { flag: 'wx' })
-      break
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
-      const pid = Number(readFileSync(lock, 'utf8'))
-      // ponytail: a reused pid looks alive; delete run.lock by hand if that ever bites.
-      if (!retry || isRunning(pid)) {
-        throw new Error(`another backup of this source is running (pid ${pid}); wait for it to finish, then re-run`)
-      }
-      rmSync(lock, { force: true })
-    }
+  const lock = new DatabaseSync(join(stagingDir, 'run.lock'))
+  try {
+    lock.exec('BEGIN EXCLUSIVE')
+  } catch (err) {
+    lock.close()
+    if ((err as { errcode?: number }).errcode !== 5) throw err // 5 = SQLITE_BUSY
+    throw new Error(`another backup is using ${stagingDir}; wait for it to finish, then re-run`)
   }
-  return () => rmSync(lock, { force: true })
+  return () => lock.close()
 }
 
 /**

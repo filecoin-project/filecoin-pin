@@ -1,3 +1,5 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CID } from 'multiformats/cid'
 import { sha256 } from 'multiformats/hashes/sha2'
@@ -236,17 +238,22 @@ describe('registerListing', () => {
 })
 
 describe('lockStaging', () => {
-  it('lets one run at a time use a staging directory', async () => {
-    const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
-    const { tmpdir } = await import('node:os')
-    const { join } = await import('node:path')
+  it('lets one run at a time use a staging directory', () => {
     const dir = mkdtempSync(join(tmpdir(), 'fp-lock-'))
     try {
       const release = lockStaging(dir)
-      expect(() => lockStaging(dir)).toThrow(`another backup of this source is running (pid ${process.pid})`)
+      expect(() => lockStaging(dir)).toThrow(`another backup is using ${dir}; wait for it to finish, then re-run`)
       release()
-      // A run that crashed leaves its lock behind: a dead pid does not block the next run.
-      writeFileSync(join(dir, 'run.lock'), '2147483646')
+      lockStaging(dir)()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('is not blocked by the lock file a killed run left behind', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fp-lock-'))
+    try {
+      writeFileSync(join(dir, 'run.lock'), '')
       lockStaging(dir)()
     } finally {
       rmSync(dir, { recursive: true, force: true })
