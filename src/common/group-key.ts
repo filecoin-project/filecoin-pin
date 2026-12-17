@@ -13,6 +13,7 @@
 
 import {
   authorizationHeader,
+  type ClaimChain,
   deriveGroupKey,
   COMMITMENT_KEY as GROUP_KEY_COMMITMENT_KEY,
   groupPath,
@@ -123,6 +124,11 @@ export interface OwnerGroupKey {
   target: WriteTarget
   /** `foc/enc`, `foc/gkid` and `foc/kc`, carried by every data set the upload writes to. */
   dataSetMetadata: Record<string, string>
+  /**
+   * A session key's Grant chain, which reaches every piece it writes. A private upload's pull grants use it
+   * when the Grant allows no delegation, so a narrower claim for the piece can't be made.
+   */
+  readClaim?: ClaimChain
 }
 
 /**
