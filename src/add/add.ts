@@ -124,8 +124,6 @@ async function copyServiceUrls(synapse: Synapse, copies: readonly { providerId: 
 
 /** How long the claim behind a private upload's pull grants lasts: one `add` run, however long it takes. */
 const PULL_CLAIM_SECONDS = 24 * 3600
-/** How long each pull grant lives, in seconds. */
-const PULL_GRANT_LIFETIME = 240
 
 /**
  * Returns the `Authorization` header for secondary providers' pull requests, which Curio passes on to the primary's
@@ -157,7 +155,7 @@ async function pullGrants(
     }
   }
   const chain = claim
-  return () => scopeAuthorizationHeader(bearer, chain, { expiresIn: PULL_GRANT_LIFETIME })
+  return () => scopeAuthorizationHeader(bearer, chain)
 }
 
 /**

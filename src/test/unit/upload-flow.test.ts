@@ -224,7 +224,7 @@ describe('performUpload', () => {
     expect(spinner.stop).toHaveBeenCalledWith(expect.stringContaining('Stored on provider 1'))
   })
 
-  it('passes indexing and encryption options down to executeUpload', async () => {
+  it('passes indexing, encryption and pull grant options down to executeUpload', async () => {
     mocks.executeUpload.mockResolvedValueOnce({
       pieceCid: 'bafkzcibtest123',
       size: 4,
@@ -233,6 +233,7 @@ describe('performUpload', () => {
       network: 'calibration',
     })
     const spinner = { start: vi.fn(), message: vi.fn(), stop: vi.fn(), clear: vi.fn() }
+    const pullAuthorization = async () => 'FOC-Grant x'
 
     await performUpload({ chain: { id: 314159, name: 'calibration' } } as any, new Uint8Array([1]), TEST_CID, {
       contextType: 'add',
@@ -242,9 +243,14 @@ describe('performUpload', () => {
       skipIpniVerification: true,
       ipfsIndexing: false,
       encrypted: true,
+      pullAuthorization,
     })
 
-    expect(mocks.executeUpload.mock.calls.at(-1)?.[3]).toMatchObject({ ipfsIndexing: false, encrypted: true })
+    expect(mocks.executeUpload.mock.calls.at(-1)?.[3]).toMatchObject({
+      ipfsIndexing: false,
+      encrypted: true,
+      pullAuthorization,
+    })
   })
 
   it('deduplicates spinner updates for unchanged and clamped upload percentages', async () => {
