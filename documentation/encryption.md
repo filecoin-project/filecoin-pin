@@ -56,7 +56,7 @@ Filecoin Pin also uses [Private Data Set](glossary.md#private-data-set), [Encryp
 
 Choose `--private` when even the ciphertext should not be downloadable by strangers. Both modes use the same keys, Grants and envelope format.
 
-`add --private` skips the IPNI wait, prints no `/public/<piece-cid>` retrieval URL (a private piece is not served there), and prints the `get` command that reads the upload back.
+`add --private` prints no `/public/<piece-cid>` retrieval URL (a private piece is not served there) and prints the `get` command that reads the upload back.
 
 ## Three kinds of data set
 
