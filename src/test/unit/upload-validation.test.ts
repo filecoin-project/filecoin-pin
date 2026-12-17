@@ -336,5 +336,18 @@ describe('upload option validation', () => {
       const metadata = uploadSpy.mock.calls[0]?.[1]?.metadata
       expect(metadata).toEqual({ [METADATA_KEYS.SOURCE]: APPLICATION_SOURCE, custom: 'value' })
     })
+
+    it('passes pullAuthorization from executeUpload to the SDK upload', async () => {
+      const uploadSpy = vi.spyOn(mockSynapse.storage, 'upload')
+      const pullAuthorization = async () => 'FOC-Grant x'
+
+      await executeUpload(mockSynapse as any, new Uint8Array([1]), TEST_CID, {
+        logger,
+        pullAuthorization,
+        ipniValidation: { enabled: false },
+      })
+
+      expect(uploadSpy.mock.calls[0]?.[1]?.pullAuthorization).toBe(pullAuthorization)
+    })
   })
 })
