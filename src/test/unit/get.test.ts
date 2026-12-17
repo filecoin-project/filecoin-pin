@@ -1023,7 +1023,9 @@ describe('get', () => {
             urls.push(String(input))
             if (!String(input).includes('/download/')) return new Response('', { status: 404 })
             const token = new Headers(init?.headers).get('authorization')?.slice('FOC-Grant '.length) ?? ''
-            signed.push(decodePresentation(new Uint8Array(Buffer.from(token, 'base64url'))).request.pieceCid)
+            signed.push(
+              decodePresentation(new Uint8Array(Buffer.from(token, 'base64url'))).request.pieceCid ?? new Uint8Array()
+            )
             return new Response(new Uint8Array(upload.car), { status: 200 })
           })
         )

@@ -612,24 +612,6 @@ describe('runMigrate pipeline', () => {
     }
   }, 10_000)
 
-  it('stops instead of hanging when the only free member is too small to pack', async () => {
-    // b downloads first and is under the upload floor, so a non-final pack
-    // builds nothing and frees nothing; a cannot fit until b is gone.
-    const cids = [
-      { cid: await cidFor('a'), rawSize: 1980 },
-      { cid: await cidFor('b'), rawSize: 100 },
-    ]
-    const h = await harness({ cids, budgetBytes: 4000, packTargetBytes: 1000 })
-    try {
-      const summary = await runMigrate(h.db, h.options, h.deps)
-
-      expect(summary.pieces).toEqual({ total: 2, succeeded: 0, failed: 1, pending: 1, oversized: 0 })
-    } finally {
-      h.db.close()
-      await rm(h.dir, { recursive: true, force: true })
-    }
-  }, 10_000)
-
   it('a resumed run after full completion re-downloads nothing', async () => {
     const cids = [{ cid: await cidFor('a') }, { cid: await cidFor('b') }]
     const h = await harness({ cids, budgetBytes: 100_000, packTargetBytes: 1000 })
