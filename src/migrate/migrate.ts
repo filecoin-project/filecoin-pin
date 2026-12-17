@@ -5,8 +5,10 @@
  */
 
 import { createHash, createHmac } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
 import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { deriveGroupKey, type TypedDataSigner } from '@filoz/keysmith'
 import { AddPiecesPermission, CreateDataSetPermission } from '@filoz/synapse-core/session-key'
 import type { Synapse } from '@filoz/synapse-sdk'
@@ -223,6 +225,23 @@ export function resolveMigratePaths(
 }
 
 /**
+ * Take `stagingDir` for this run and return the release. A second run's startup sweep would delete
+ * this run's in-flight files, so it is refused. SQLite holds the lock, so it ends with the process.
+ */
+export function lockStaging(stagingDir: string): () => void {
+  mkdirSync(stagingDir, { recursive: true })
+  const lock = new DatabaseSync(join(stagingDir, 'run.lock'))
+  try {
+    lock.exec('BEGIN EXCLUSIVE')
+  } catch (err) {
+    lock.close()
+    if ((err as { errcode?: number }).errcode !== 5) throw err // 5 = SQLITE_BUSY
+    throw new Error(`another backup is using ${stagingDir}; wait for it to finish, then re-run`)
+  }
+  return () => lock.close()
+}
+
+/**
  * List the bucket into the DB page by page, resuming an interrupted listing, and reconcile once it
  * completes. Fails only when nothing is left to resume. Returns how many objects are registered.
  */
@@ -384,6 +403,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
       options.db as string | undefined,
       gcs
     )
+    const unlock = lockStaging(stagingDir)
     await mkdir(memberDir, { recursive: true })
     await mkdir(carStore, { recursive: true })
     const db = new MigrationDB(dbPath, dbScope)
@@ -429,6 +449,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
       return summary
     } finally {
       db.close()
+      unlock()
     }
   } catch (error) {
     if (isCliFatal(error)) {

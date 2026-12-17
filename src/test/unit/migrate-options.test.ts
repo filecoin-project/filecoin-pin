@@ -1,3 +1,5 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CID } from 'multiformats/cid'
 import { sha256 } from 'multiformats/hashes/sha2'
@@ -6,6 +8,7 @@ import { migrateCommand } from '../../commands/migrate.js'
 import { MigrationDB } from '../../migrate/db.js'
 import {
   dedupeCids,
+  lockStaging,
   MIGRATE_DATA_SET_METADATA,
   normalizeMigrateOptions,
   providerDownHint,
@@ -232,6 +235,30 @@ describe('registerListing', () => {
     expect(db.sources().map((s) => s.groupKeyId)).toEqual([key, key])
     expect(() => db.assertSourceMode(key, true)).not.toThrow()
     db.close()
+  })
+})
+
+describe('lockStaging', () => {
+  it('lets one run at a time use a staging directory', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fp-lock-'))
+    try {
+      const release = lockStaging(dir)
+      expect(() => lockStaging(dir)).toThrow(`another backup is using ${dir}; wait for it to finish, then re-run`)
+      release()
+      lockStaging(dir)()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('is not blocked by the lock file a killed run left behind', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fp-lock-'))
+    try {
+      writeFileSync(join(dir, 'run.lock'), '')
+      lockStaging(dir)()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 
