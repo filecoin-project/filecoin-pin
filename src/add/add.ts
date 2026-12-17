@@ -10,7 +10,7 @@ import { rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { type PieceMetadata, scopeAuthorizationHeader } from '@filoz/keysmith'
+import { type ClaimChain, type PieceMetadata, scopeAuthorizationHeader, type WriteTarget } from '@filoz/keysmith'
 import { AddPiecesPermission, CreateDataSetPermission } from '@filoz/synapse-core/session-key'
 import { SIZE_CONSTANTS } from '@filoz/synapse-core/utils'
 import type { PullAuthorization, Synapse } from '@filoz/synapse-sdk'
@@ -36,7 +36,7 @@ import {
 } from '../common/group-key.js'
 import { grantGroupKey, loadGroupKeyGrants } from '../common/group-key-grant.js'
 import { describeLockupShortfall } from '../common/lockup-error.js'
-import { type CreatedShare, createShare, type ShareMode } from '../common/share-link.js'
+import { type CreatedShare, createShare, pieceClaim, type ShareMode, type ShareSender } from '../common/share-link.js'
 import {
   displayDryRunEstimate,
   displayUploadResults,
@@ -116,33 +116,42 @@ async function copyServiceUrls(synapse: Synapse, copies: readonly { providerId: 
   return providers.flatMap((provider) => provider?.pdp?.serviceURL ?? [])
 }
 
-/** How long a pull grant lives, and how much of that must be left to reuse it, in seconds. */
+/** How long the claim behind a private upload's pull grants lasts: one `add` run, however long it takes. */
+const PULL_CLAIM_SECONDS = 24 * 3600
+/** How long each pull grant lives, in seconds. */
 const PULL_GRANT_LIFETIME = 240
-const PULL_GRANT_MIN_LEFT = 60
 
 /**
  * Returns the `Authorization` header for secondary providers' pull requests, which Curio passes on to the primary's
- * `/download`. The grant is a scope request signed with the uploader's read claim, as that claim's bearer: one
- * signature reads every piece of the upload, so each batch of secondary copies needs only one. It lives a few minutes
- * and is signed again once less than a minute is left.
+ * `/download`. An `add` uploads one piece, and Synapse groups pulls by this function, so the claim names only that
+ * piece (`piece:<salt>`): the owner signs it as a root, and a session key delegates it from the Grant that covers the
+ * piece. A session Grant that allows no delegation (`--delegation-depth 0`) signs with its own chain instead, which
+ * reaches the Grant's whole group. Each call signs a fresh scope request, so a provider's retries never carry a stale one.
  */
-function grantSigner(bearer: OwnerSigner, groupKey: OwnerGroupKey): PullAuthorization | undefined {
-  const claim = groupKey.readClaim
-  if (claim == null) return undefined
-  let grant: { header: Promise<string>; expires: number } | undefined
-  return async () => {
-    const now = Math.floor(Date.now() / 1000)
-    if (grant == null || grant.expires - now < PULL_GRANT_MIN_LEFT) {
-      const signing = scopeAuthorizationHeader(bearer, claim, { expiresIn: PULL_GRANT_LIFETIME, now })
-      const current = { header: signing, expires: now + PULL_GRANT_LIFETIME }
-      grant = current
-      // A failed signature is not reused: the next call signs again.
-      signing.catch(() => {
-        if (grant === current) grant = undefined
+async function pullGrants(
+  bearer: OwnerSigner,
+  sender: () => Promise<ShareSender>,
+  target: WriteTarget,
+  labels: PieceMetadata,
+  chainId: number,
+  grantChain: ClaimChain | undefined
+): Promise<PullAuthorization> {
+  let claim = grantChain
+  if (claim == null || (claim.links.at(-1)?.maxDepth ?? 0) >= 1) {
+    const from = await sender()
+    try {
+      const issued = await pieceClaim(from, target.ref, labels, bearer.address, {
+        chainId,
+        expires: Math.floor(Date.now() / 1000) + PULL_CLAIM_SECONDS,
       })
+      issued.pieceKey.fill(0)
+      claim = issued.chain
+    } finally {
+      if ('grants' in from) for (const g of from.grants) g.key.fill(0)
     }
-    return grant.header
   }
+  const chain = claim
+  return () => scopeAuthorizationHeader(bearer, chain, { expiresIn: PULL_GRANT_LIFETIME })
 }
 
 /**
@@ -246,8 +255,8 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
   const cleanupSignals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const
   // Declared here so the finally below zeroes its key on every exit path.
   let groupKey: OwnerGroupKey | undefined
-  // A private upload's secondary copies pull from the primary's /download, each URL carrying a fresh grant.
-  let pullAuthorization: PullAuthorization | undefined
+  // A private upload's secondary copies pull from the primary's /download with a grant: who signs it, and for whom.
+  let pull: { bearer: OwnerSigner; sender: () => Promise<ShareSender> } | undefined
 
   try {
     // Checked by keysmith's rules before any signature or upload.
@@ -329,17 +338,18 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
       const signer = ownerSigner(synapse)
       if (signer != null) {
         spinner.start('Deriving the encryption key from the owner wallet...')
-        groupKey = await ownerGroupKey(synapse, signer, logger, group, undefined, {
-          readClaim: options.private === true,
-        })
+        groupKey = await ownerGroupKey(synapse, signer, logger, group)
         spinner.stop(`${pc.green('✓')} Encryption key derived`)
-        if (options.private === true) pullAuthorization = grantSigner(signer, groupKey)
+        if (options.private === true) pull = { bearer: signer, sender: async () => ({ owner: signer }) }
       } else if ('sessionKey' in config && config.sessionKey != null) {
         spinner.start("Opening this session key's group key Grant...")
         groupKey = await sessionGroupKey(synapse, config.sessionKey, group, logger)
         spinner.stop(`${pc.green('✓')} Group key Grant opened`)
         if (options.private === true)
-          pullAuthorization = grantSigner(privateKeyToAccount(config.sessionKey as Hex), groupKey)
+          pull = {
+            bearer: privateKeyToAccount(config.sessionKey as Hex),
+            sender: () => shareSender(config, synapse.chain.id),
+          }
       } else {
         // A plain Error, so the catch below prints it (a CliFatal is taken as already shown).
         throw new Error(OWNER_WALLET_REQUIRED)
@@ -507,6 +517,19 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
     // Auto-skip IPNI on devnet (no IPNI infrastructure available) and when nothing is announced (--no-ipfs).
     const skipIpniVerification =
       options.skipIpniVerification || !ipfsIndexing || options.private === true || synapse.chain.id === DEVNET_CHAIN_ID
+
+    // Signed now the piece's salt exists, so the claim reaches only this upload.
+    const pullAuthorization =
+      pull != null && groupKey != null && encryptedLabels != null
+        ? await pullGrants(
+            pull.bearer,
+            pull.sender,
+            groupKey.target,
+            encryptedLabels,
+            synapse.chain.id,
+            groupKey.readClaim
+          )
+        : undefined
 
     const uploadOptions: Parameters<typeof performUpload>[3] = {
       contextType: 'add',

@@ -125,15 +125,11 @@ export interface OwnerGroupKey {
   /** `foc/enc`, `foc/gkid` and `foc/kc`, carried by every data set the upload writes to. */
   dataSetMetadata: Record<string, string>
   /**
-   * A claim the uploader holds as bearer that reaches every piece it writes. It signs the grants other
-   * providers present to copy a private piece from `/download`. Set for a session key's Grant, and for
-   * the owner when asked for it.
+   * A session key's Grant chain, which reaches every piece it writes. A private upload's pull grants use it
+   * when the Grant allows no delegation, so a narrower claim for the piece can't be made.
    */
   readClaim?: ClaimChain
 }
-
-/** How long the owner's claim for copying its own private upload lasts: one `add` run, however long it takes. */
-const UPLOAD_READ_CLAIM_SECONDS = 24 * 3600
 
 /**
  * The id of an owner's first group key, so every client that sets one up before
@@ -153,8 +149,6 @@ export function defaultGroupKeyId(owner: Address): Hex {
  * upload lands in data sets of this one group key.
  *
  * `group`, already checked with {@link checkGroup}, writes under that group instead of the group key root.
- * With `readClaim`, the wallet also signs a root claim for the whole group key with itself as bearer
- * (see {@link OwnerGroupKey.readClaim}): one more signature, needed only for a private upload.
  *
  * @throws If the recorded commitment does not match this wallet's key, or if the
  * default (or given) group key is already on chain but invalid.
@@ -164,8 +158,7 @@ export async function ownerGroupKey(
   signer: OwnerSigner,
   logger?: Logger,
   group?: string,
-  groupKeyId?: Hex,
-  options: { readClaim?: boolean } = {}
+  groupKeyId?: Hex
 ): Promise<OwnerGroupKey> {
   const tagged = await listDataSets(synapse, {
     filter: (dataSet) => {
@@ -189,32 +182,14 @@ export async function ownerGroupKey(
   }
   const ref = { owner: signer.address, groupKeyId: id }
   const keys = await deriveGroupKey(signer, ref, recorded == null ? {} : { commitment: recorded.commitment })
-  let readClaim: ClaimChain | undefined
   let target: ReturnType<typeof writeTarget> | undefined
   try {
-    if (options.readClaim === true) {
-      const issued = await rootClaim(signer, {
-        ...ref,
-        chainId: BigInt(synapse.chain.id),
-        groupKey: keys.groupKey,
-        node: 'groupKey',
-        bearer: signer.address,
-        maxDepth: 0,
-        expires: Math.floor(Date.now() / 1000) + UPLOAD_READ_CLAIM_SECONDS,
-      })
-      issued.nodeKey.fill(0)
-      readClaim = issued.chain
-    }
     target = writeTarget(keys.descriptor, keys.groupKey, group)
   } finally {
     // A group's target holds its own derived key; the group key itself is then no longer needed.
     if (target?.key !== keys.groupKey) keys.groupKey.fill(0)
   }
-  return {
-    target,
-    dataSetMetadata: encryptedDataSetMetadata(ref, keys.commitment),
-    ...(readClaim != null && { readClaim }),
-  }
+  return { target, dataSetMetadata: encryptedDataSetMetadata(ref, keys.commitment) }
 }
 
 /** The metadata every encrypted data set of this group key carries: `foc/enc`, `foc/gkid` and `foc/kc`. */

@@ -1114,18 +1114,27 @@ describe('Add Command', () => {
         expect(final?.bearer).toBe(privateKeyToAccount(share.accessKey ?? '0x').address)
       })
 
-      it('signs one scope grant that secondary copies send to pull every piece from /download', async () => {
+      it('signs pull grants for secondary copies with a claim for this piece only, fresh on every call', async () => {
         await runAdd({ ...auth, filePath: testFile, private: true })
 
         const { performUpload } = await import('../../common/upload-flow.js')
         const pullAuthorization = vi.mocked(performUpload).mock.calls[0]?.[3]?.pullAuthorization
         expect(pullAuthorization).toBeTypeOf('function')
-        // One signature serves every pull request: a scope request, which names no piece
-        const headers = await Promise.all([pullAuthorization?.(), pullAuthorization?.()])
-        expect(headers[0]).toMatch(/^FOC-Grant [A-Za-z0-9_-]+$/)
-        expect(headers[1]).toBe(headers[0])
-        const { request } = decodePresentation(Buffer.from(headers[0]?.slice('FOC-Grant '.length) ?? '', 'base64url'))
+        const first = await pullAuthorization?.()
+        // A retry minutes later gets its own grant, not one about to expire
+        const later = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 200_000)
+        const second = await pullAuthorization?.()
+        later.mockRestore()
+        expect(first).toMatch(/^FOC-Grant [A-Za-z0-9_-]+$/)
+        const decode = (header: string | undefined) =>
+          decodePresentation(Buffer.from(header?.slice('FOC-Grant '.length) ?? '', 'base64url'))
+        const { chain, request } = decode(first)
+        expect(decode(second).request.expires - request.expires).toBe(200)
+        // A scope request (no CID), under the owner's root claim for this upload's piece
         expect(request.pieceCid).toBeUndefined()
+        expect(chain.links).toHaveLength(1)
+        expect(chain.links[0]?.node).toMatch(/^piece:/)
+        expect(chain.links[0]?.bearer).toBe(OWNER.address)
       })
 
       it('passes no pullAuthorization for an encrypted upload that is not private', async () => {
@@ -1204,12 +1213,28 @@ describe('Add Command', () => {
         })
       })
 
-      it('with --private, signs pull grants with the Grant it writes under', async () => {
+      /** The claim chain in the pull grant a private upload hands to performUpload. */
+      const pullChain = async () => {
+        const { performUpload } = await import('../../common/upload-flow.js')
+        const header = await vi.mocked(performUpload).mock.calls[0]?.[3]?.pullAuthorization?.()
+        expect(header).toMatch(/^FOC-Grant [A-Za-z0-9_-]+$/)
+        return decodePresentation(Buffer.from(header?.slice('FOC-Grant '.length) ?? '', 'base64url')).chain
+      }
+
+      it('with --private, delegates a claim for just this piece from a Grant that allows it', async () => {
+        vi.stubEnv('GROUP_KEY_GRANT', await makeGrant({ maxDepth: 1 }))
         await runAdd({ ...session, filePath: testFile, private: true })
 
-        const { performUpload } = await import('../../common/upload-flow.js')
-        const pullAuthorization = vi.mocked(performUpload).mock.calls[0]?.[3]?.pullAuthorization
-        expect(await pullAuthorization?.()).toMatch(/^FOC-Grant [A-Za-z0-9_-]+$/)
+        const chain = await pullChain()
+        expect(chain.links.map((link) => link.node)).toEqual(['groupKey', expect.stringMatching(/^piece:/)])
+        expect(chain.links[1]?.bearer).toBe(privateKeyToAccount(SESSION_KEY).address)
+      })
+
+      it('with --private, falls back to the Grant itself when it allows no delegation', async () => {
+        await runAdd({ ...session, filePath: testFile, private: true })
+
+        const chain = await pullChain()
+        expect(chain.links.map((link) => link.node)).toEqual(['groupKey'])
       })
 
       it("reuses only the Grant's group key, and only when its data sets agree with the Grant", async () => {
