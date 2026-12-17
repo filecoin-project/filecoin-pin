@@ -8,6 +8,7 @@ import {
   dedupeCids,
   MIGRATE_DATA_SET_METADATA,
   normalizeMigrateOptions,
+  providerDownHint,
   registerListing,
   resolveMigratePaths,
 } from '../../migrate/migrate.js'
@@ -231,5 +232,21 @@ describe('registerListing', () => {
     expect(db.sources().map((s) => s.groupKeyId)).toEqual([key, key])
     expect(() => db.assertSourceMode(key, true)).not.toThrow()
     db.close()
+  })
+})
+
+describe('providerDownHint', () => {
+  const down =
+    'StorageContext smartSelect failed: No endorsed provider available — all endorsed provider(s) failed health check - Provider 0x25f7 (ID: 9): 503 - '
+
+  it('tells the user how to pick providers when every default provider fails its health check', () => {
+    const msg = providerDownHint(down)
+    expect(msg.startsWith(down)).toBe(true)
+    expect(msg).toContain('filecoin-pin provider list')
+    expect(msg).toContain('--provider-id')
+  })
+
+  it('leaves other errors alone', () => {
+    expect(providerDownHint('insufficient funds')).toBe('insufficient funds')
   })
 })
