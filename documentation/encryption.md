@@ -24,7 +24,7 @@ This guide explains how encrypted uploads work in Filecoin Pin: who can read the
 What encryption gives you:
 
 - Only the [Owner](glossary.md#owner) wallet, [Session Keys](glossary.md#session-key) the Owner gave a [Grant](glossary.md#grant), and holders of a [Share Link](glossary.md#share-link) for one upload can read the content.
-- The encrypted bytes are stored and proven like any other upload. With `--encrypt` they stay public: [standard IPFS tooling](glossary.md#standard-ipfs-tooling) and gateways can fetch them by their [Encrypted Root CID](glossary.md#encrypted-root-cid), and reading them needs the key. With `--private`, providers serve them only on the authenticated path, so a stranger can't download even the ciphertext.
+- The encrypted bytes are stored and proven like any other upload. With `--encrypt` they stay public: [standard IPFS tooling](glossary.md#standard-ipfs-tooling) and gateways can fetch them by their [Encrypted Root CID](glossary.md#encrypted-root-cid), and reading them needs the key. With `--private`, providers serve them only on the authenticated path.
 
 What it does not give you:
 
@@ -54,7 +54,7 @@ Filecoin Pin also uses [Private Data Set](glossary.md#private-data-set), [Encryp
 | [FilBeam](glossary.md#filbeam-egress) (`--egress-provider beam`) | Allowed | Refused: FilBeam serves pieces publicly |
 | Share Links | Never expire | Expire (see [Sharing](#sharing)) |
 
-Choose `--private` when even the ciphertext should not be downloadable by strangers. Both modes use the same keys, Grants and envelope format.
+Choose `--private` when the ciphertext should be served only on the authenticated path. Both modes use the same keys, Grants and envelope format.
 
 `add --private` prints no `/public/<piece-cid>` retrieval URL (a private piece is not served there) and prints the `get` command that reads the upload back.
 
