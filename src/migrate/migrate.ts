@@ -436,7 +436,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
       logger.error({ event: 'migrate.failed', error }, 'Backup failed')
       throw error
     }
-    const msg = error instanceof Error ? error.message : 'Unknown error'
+    const msg = providerDownHint(error instanceof Error ? error.message : 'Unknown error')
     spinner.stop(`${pc.red('✗')} Backup failed: ${msg}`)
     logger.error({ event: 'migrate.failed', error }, 'Backup failed')
     cancel('Backup failed')
@@ -444,6 +444,12 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
   } finally {
     groupKey?.target.key.fill(0)
   }
+}
+
+/** Says how to pick providers when no default one is available. */
+export function providerDownHint(msg: string): string {
+  if (!msg.includes('No endorsed provider available')) return msg
+  return `${msg}\nList providers with \`filecoin-pin provider list\`, then re-run with --provider-id <id> for each one to use.`
 }
 
 /**
