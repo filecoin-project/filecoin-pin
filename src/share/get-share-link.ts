@@ -27,14 +27,15 @@ import { loadGroupKeyGrants } from '../common/group-key-grant.js'
 import {
   type Authorizations,
   approvedAclProviderUrls,
-  approvedProviders,
-  DISCOVERY_TIMEOUT_MS,
+  approvedProviderUrls,
   FetchFailedError,
   fetchVerifiedCar,
   gatedDownload,
-  ipniProviderUrls,
+  type IpniLookup,
+  ipniLookup,
   NoProviderError,
   ownProviderUrls,
+  publicIpniUrls,
   RESPONSE_TIMEOUT_MS,
   reasonOf,
 } from '../common/ipfs-car-fetch.js'
@@ -63,6 +64,7 @@ export interface GetShareLinkOptions extends CLIAuthOptions {
  */
 async function findPrivateUpload(
   cid: CID,
+  rootLookup: IpniLookup,
   piece: string | undefined,
   auth: SynapseSetupConfig,
   address: Address,
@@ -79,9 +81,9 @@ async function findPrivateUpload(
     // The data sets, then IPNI's ACL records for approved providers; a failed IPNI lookup only narrows the list.
     const [own, listed] = await Promise.all([
       ownProviderUrls(await synapse(), logger, true),
-      approvedAclProviderUrls(CID.parse(target), approvedProviders(synapse), {
-        signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
-      }).catch((error: unknown) => {
+      approvedAclProviderUrls(piece == null ? rootLookup : ipniLookup(CID.parse(target)), async () =>
+        approvedProviderUrls(await synapse())
+      ).catch((error: unknown) => {
         logger.warn({ reason: reasonOf(error) }, 'IPNI lookup of private providers failed')
         return []
       }),
@@ -175,10 +177,15 @@ export async function readRange(
 }
 
 /** The envelope header's labels, read from providers found through IPNI and the sharer's IPFS-indexed data sets. */
-async function findEnvelopeLabels(cid: CID, logger: Logger, synapse: ReadOnlySynapse): Promise<PieceMetadata> {
+async function findEnvelopeLabels(
+  cid: CID,
+  rootLookup: IpniLookup,
+  logger: Logger,
+  synapse: ReadOnlySynapse
+): Promise<PieceMetadata> {
   // A failed lookup only narrows the list; readEnvelopeLabels says if nothing is left.
   const [ipni, own] = await Promise.all([
-    ipniProviderUrls(cid, { signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS) }).catch((error: unknown) => {
+    publicIpniUrls(rootLookup).catch((error: unknown) => {
       logger.warn({ error }, 'IPNI lookup failed')
       return []
     }),
@@ -270,8 +277,10 @@ export async function runGetShareLink(cidArg: string, options: GetShareLinkOptio
           throw new Error(`Could not reach the network: ${reasonOf(error)}`)
         })
       ).chain.id
-    const found = (await findPrivateUpload(cid, piece, auth, address, chainId, logger, synapse)) ?? {
-      labels: await findEnvelopeLabels(cid, logger, synapse),
+    // One cid.contact answer for the root, shared by the private lookup and the public fallback.
+    const rootLookup = ipniLookup(cid)
+    const found = (await findPrivateUpload(cid, rootLookup, piece, auth, address, chainId, logger, synapse)) ?? {
+      labels: await findEnvelopeLabels(cid, rootLookup, logger, synapse),
       providers: undefined,
       target: undefined,
     }

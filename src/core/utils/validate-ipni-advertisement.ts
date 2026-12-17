@@ -155,14 +155,6 @@ export interface CheckIpniIndexerOptions {
    * Child blocks that must also be validated against expected providers.
    */
   childBlocks?: CID[] | undefined
-
-  /**
-   * Count only records that advertise the ACL protocol ({@link ACL_PROTOCOL}): a private upload's
-   * root is listed that way, and a record without it does not make the root retrievable.
-   *
-   * @default: false
-   */
-  aclOnly?: boolean | undefined
 }
 
 /**
@@ -364,9 +356,7 @@ async function checkIpniIndexerForCid(
         try {
           const body = (await response.json()) as IpniIndexerResponse
           // Extract provider results
-          providerResults = (body.MultihashResults ?? [])
-            .flatMap((r) => r.ProviderResults ?? [])
-            .filter((record) => options?.aclOnly !== true || isAclRecord(record))
+          providerResults = (body.MultihashResults ?? []).flatMap((r) => r.ProviderResults ?? [])
           // Extract raw multiaddrs for display and normalized URIs for comparison.
           // URI comparison is format-agnostic: both `/dns/host/tcp/443/https`
           // and `/dns/host/https` normalize to `https://host`.
@@ -663,9 +653,6 @@ export interface WaitForIndexingConfirmationOptions {
 
   /** Child blocks that must also be present in the final confirming indexer cross-check. */
   childBlocks?: CID[] | undefined
-
-  /** Count only ACL-protocol records in the final cross-check: a private upload's root ad. See {@link CheckIpniIndexerOptions.aclOnly}. */
-  aclOnly?: boolean | undefined
 }
 
 /**
@@ -823,7 +810,6 @@ function buildIndexerOptions(
     ipniIndexerUrl: options?.ipniIndexerUrl ?? 'https://cid.contact',
     expectedProviders,
     childBlocks: options?.childBlocks,
-    aclOnly: options?.aclOnly,
     signal: options?.signal,
     logger: options?.logger,
   }

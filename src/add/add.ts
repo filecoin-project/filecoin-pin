@@ -467,7 +467,8 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
     }
 
     // Auto-skip IPNI on devnet (no IPNI infrastructure available) and when nothing is announced (--no-ipfs).
-    const skipIpniVerification = options.skipIpniVerification || !ipfsIndexing || synapse.chain.id === DEVNET_CHAIN_ID
+    const skipIpniVerification =
+      options.skipIpniVerification || !ipfsIndexing || options.private === true || synapse.chain.id === DEVNET_CHAIN_ID
 
     const uploadOptions: Parameters<typeof performUpload>[3] = {
       contextType: 'add',
@@ -475,7 +476,6 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
       logger,
       spinner,
       skipIpniVerification,
-      ...(options.private === true && { privateRoot: true }),
       ipfsIndexing,
       encrypted: groupKey != null,
       ...(pieceMetadata && { pieceMetadata }),

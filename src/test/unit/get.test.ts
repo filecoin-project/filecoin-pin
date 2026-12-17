@@ -26,10 +26,11 @@ import {
   DISCOVERY_TIMEOUT_MS,
   FETCH_CONCURRENCY,
   FetchFailedError,
-  ipniProviderUrls,
+  ipniLookup,
   NoProviderError,
   NotUnixfsError,
   type ProviderSource,
+  publicIpniUrls,
   RESPONSE_TIMEOUT_MS,
   UnsupportedHashError,
 } from '../../common/ipfs-car-fetch.js'
@@ -754,7 +755,7 @@ describe('get', () => {
           upload.root,
           outDir,
           [
-            { name: 'IPNI', find: (signal) => ipniProviderUrls(upload.root, { fetch: network.fetch, signal }) },
+            { name: 'IPNI', find: () => publicIpniUrls(ipniLookup(upload.root, { fetch: network.fetch })) },
             { name: 'Data set', find: async () => ['https://sp1.example/', 'https://sp3.example'] },
           ],
           ownerKeyResolver(OWNER),
@@ -769,7 +770,7 @@ describe('get', () => {
 
     describe('IPNI records by retrieval protocol', () => {
       const urls = (records: Array<[string, string?]>) =>
-        ipniProviderUrls(upload.root, { fetch: fakeNetwork({}, ipniRecords(records)).fetch })
+        publicIpniUrls(ipniLookup(upload.root, { fetch: fakeNetwork({}, ipniRecords(records)).fetch }))
 
       it('skips a provider whose records advertise only the ACL protocol: it would 404 on /ipfs/', async () => {
         await expect(
@@ -1301,6 +1302,8 @@ describe('get', () => {
         await runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })
 
         expect(gated).toEqual([`${PRIVATE}/download/${upload.root}`])
+        // The private attempt and the public fallback share one cid.contact answer.
+        expect(network.calls.filter((call) => call.url.startsWith('https://cid.contact/'))).toHaveLength(1)
         expect(await readFile(join(outDir, upload.root.toString()), 'utf8')).toBe('tiny')
       })
     })
@@ -1668,7 +1671,7 @@ describe('get', () => {
     it('says which lookup failed, without URLs', async () => {
       const network = fakeNetwork({}, async () => new Response('busy', { status: 503 }))
       const sources: ProviderSource[] = [
-        { name: 'IPNI', find: (signal) => ipniProviderUrls(upload.root, { fetch: network.fetch, signal }) },
+        { name: 'IPNI', find: () => publicIpniUrls(ipniLookup(upload.root, { fetch: network.fetch })) },
         {
           name: 'Data set',
           find: () => Promise.reject(new Error('request to https://rpc.example/v1/SECRET-API-KEY failed')),

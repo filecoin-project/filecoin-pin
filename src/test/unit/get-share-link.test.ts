@@ -9,7 +9,12 @@ import { GROUP_KEY, OWNER, OWNER_KEY } from '../fixtures/group-key-grants.js'
 
 const header = vi.hoisted(() => ({ labels: undefined as unknown }))
 const own = vi.hoisted(() => ({ providers: [] as string[], error: undefined as Error | undefined }))
-const ipni = vi.hoisted(() => ({ providers: [] as string[], error: undefined as Error | undefined }))
+const ipni = vi.hoisted(() => ({
+  providers: [] as string[],
+  error: undefined as Error | undefined,
+  // Run the real lookups, for a test that watches the requests to cid.contact.
+  real: false,
+}))
 // The ranged read fails unless a test says otherwise, so the whole-piece fallback runs.
 const ranged = vi.hoisted(() => vi.fn(async (): Promise<unknown> => Promise.reject(new Error('HTTP 200'))))
 vi.mock('../../common/envelope-labels.js', async (importOriginal) => ({
@@ -23,8 +28,10 @@ vi.mock('../../common/ipfs-car-fetch.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../common/ipfs-car-fetch.js')>()
   return {
     ...actual,
-    ipniProviderUrls: async () => [],
-    approvedAclProviderUrls: async () => {
+    publicIpniUrls: async (...args: Parameters<typeof actual.publicIpniUrls>) =>
+      ipni.real ? actual.publicIpniUrls(...args) : [],
+    approvedAclProviderUrls: async (...args: Parameters<typeof actual.approvedAclProviderUrls>) => {
+      if (ipni.real) return actual.approvedAclProviderUrls(...args)
       if (ipni.error != null) throw ipni.error
       return ipni.providers
     },
@@ -56,6 +63,8 @@ describe('runGetShareLink', () => {
     own.error = undefined
     ipni.providers = []
     ipni.error = undefined
+    ipni.real = false
+    vi.unstubAllGlobals()
     vi.restoreAllMocks()
   })
 
@@ -100,6 +109,18 @@ describe('runGetShareLink', () => {
 
     const parsed = parseShareLink(printed.join('\n').match(/https:\/\/viewer\.test\/#\S+/)?.[0] ?? '')
     expect(parsed.providers).toEqual(['https://a.test'])
+  })
+
+  it('asks cid.contact once for a public upload, though the private lookup and the envelope lookup both read it', async () => {
+    header.labels = pieceMetadata({ owner: OWNER.address, groupKeyId: GROUP_KEY }, { salt: newSalt() })
+    ipni.real = true
+    const asked = vi.fn(async () => new Response('', { status: 404 }))
+    vi.stubGlobal('fetch', asked)
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+
+    await runGetShareLink(ROOT, { privateKey: OWNER_KEY, network: 'calibration', viewer: 'https://viewer.test/' })
+
+    expect(asked).toHaveBeenCalledTimes(1)
   })
 
   it.each([

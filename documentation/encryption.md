@@ -56,7 +56,7 @@ Filecoin Pin also uses [Private Data Set](glossary.md#private-data-set), [Encryp
 
 Choose `--private` for a read-restricted data set, read through the authenticated path by the readers you authorize. Both modes use the same keys, Grants and envelope format.
 
-`add --private` prints no `/public/<piece-cid>` retrieval URL (a private upload is read with `get`) and prints the `get` command that reads the upload back. With IPFS indexing it waits for IPNI to list the root CID with the ACL retrieval protocol. A Curio without private root advertisements never publishes one, so the wait ends with a warning, not a failure, and `get` still finds the upload through your data sets.
+`add --private` skips the IPNI wait, prints no `/public/<piece-cid>` retrieval URL (a private upload is read with `get`), and prints the `get` command that reads the upload back.
 
 ## Three kinds of data set
 

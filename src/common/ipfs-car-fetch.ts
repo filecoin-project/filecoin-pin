@@ -11,9 +11,7 @@ import { createReadStream, createWriteStream } from 'node:fs'
 import { open, rm } from 'node:fs/promises'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { paginate } from '@filoz/synapse-core'
 import { SIZE_CONSTANTS } from '@filoz/synapse-core/utils'
-import { getApprovedProviderIds } from '@filoz/synapse-core/warm-storage'
 import { METADATA_KEYS, type Synapse } from '@filoz/synapse-sdk'
 import { CarBlockIterator, CarIndexedReader } from '@ipld/car'
 import * as dagCbor from '@ipld/dag-cbor'
@@ -30,6 +28,7 @@ import {
   metadataProtocols,
   multiaddrToNormalizedUri,
 } from '../core/utils/validate-ipni-advertisement.js'
+import { getAllApprovedProviderIds } from './approved-providers.js'
 import { anyCidVersion } from './encryption.js'
 import { READ_KEY, READ_RESTRICTED } from './group-key.js'
 import { CAR_CONTENT_TYPE, DAG_PB_CODEC, RAW_CODEC } from './unixfs-car-layout.js'
@@ -141,14 +140,14 @@ export function providerBaseUrl(url: string): string | undefined {
 }
 
 /** How IPNI's records for one provider address read: some route (or unknown metadata) that `/ipfs/` can serve, and/or the ACL one. */
-interface IpniProvider {
+export interface IpniProvider {
   url: string
   acl: boolean
   other: boolean
 }
 
 /** The HTTP(S) addresses IPNI lists for `cid`, one entry per address; a 404 means none. */
-async function ipniProviders(
+export async function ipniProviders(
   cid: CID,
   options: Pick<FetchOptions, 'fetch' | 'signal'> & { ipniIndexerUrl?: string }
 ): Promise<IpniProvider[]> {
@@ -181,15 +180,37 @@ async function ipniProviders(
   return [...byUrl.values()]
 }
 
+/** One cid.contact answer, fetched on first use and shared by everything that reads it in a run. */
+export type IpniLookup = () => Promise<IpniProvider[]>
+
 /**
- * The HTTP(S) addresses IPNI lists for `cid` that serve it on `/ipfs/`; a 404 means none. A provider
- * whose records advertise only the ACL protocol is left out: it would 404 there.
+ * A lazy, shared lookup of `cid` in IPNI, so the private and public paths of one run ask once. It
+ * has its own {@link DISCOVERY_TIMEOUT_MS} deadline, and a failure is not kept: the next reader retries.
  */
-export async function ipniProviderUrls(
+export function ipniLookup(
   cid: CID,
-  options: Pick<FetchOptions, 'fetch' | 'signal'> & { ipniIndexerUrl?: string } = {}
-): Promise<string[]> {
-  return (await ipniProviders(cid, options)).filter((provider) => provider.other).map((provider) => provider.url)
+  options: Pick<FetchOptions, 'fetch'> & { ipniIndexerUrl?: string } = {}
+): IpniLookup {
+  let answer: Promise<IpniProvider[]> | undefined
+
+  const ask = (): Promise<IpniProvider[]> => {
+    const request = ipniProviders(cid, { ...options, signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS) })
+    // A failed lookup is not kept, so the next reader asks again.
+    request.catch(() => {
+      if (answer === request) answer = undefined
+    })
+    return request
+  }
+
+  return () => {
+    if (answer == null) answer = ask()
+    return answer
+  }
+}
+
+/** The addresses in an IPNI answer that serve the CID on `/ipfs/`: not those whose records are only ACL (they would 404). */
+export async function publicIpniUrls(lookup: IpniLookup): Promise<string[]> {
+  return (await lookup()).filter((provider) => provider.other).map((provider) => provider.url)
 }
 
 /** Approved providers' PDP service URLs by `https` origin: what an IPNI address is matched against. */
@@ -206,43 +227,28 @@ function httpsOrigin(url: string): string | undefined {
 }
 
 /**
- * The providers approved in the warm storage service, read once on first use from the registry
- * (`client` makes the read-only Synapse). Providers without an https PDP service URL are left out.
+ * The providers approved in the warm storage service, from the registry (`synapse` is read-only).
+ * Providers without an https PDP service URL are left out.
  */
-export function approvedProviders(client: () => Promise<Synapse>): ApprovedProviders {
-  let approved: Promise<Map<string, string>> | undefined
-  const load = async (): Promise<Map<string, string>> => {
-    const synapse = await client()
-    const providerIds: bigint[] = []
-    for await (const id of paginate(({ cursor }) => getApprovedProviderIds(synapse.client, { cursor }))) {
-      providerIds.push(id)
-    }
-    const urls = new Map<string, string>()
-    for (const provider of await synapse.providers.getProviders({ providerIds })) {
-      const serviceUrl = provider.pdp?.serviceURL
-      const origin = serviceUrl == null ? undefined : httpsOrigin(serviceUrl)
-      if (serviceUrl != null && origin != null) urls.set(origin, serviceUrl)
-    }
-    return urls
+export async function approvedProviderUrls(synapse: Synapse): Promise<Map<string, string>> {
+  const providerIds = await getAllApprovedProviderIds(synapse.client)
+  const urls = new Map<string, string>()
+  for (const provider of await synapse.providers.getProviders({ providerIds })) {
+    const serviceUrl = provider.pdp?.serviceURL
+    const origin = serviceUrl == null ? undefined : httpsOrigin(serviceUrl)
+    if (serviceUrl != null && origin != null) urls.set(origin, serviceUrl)
   }
-  return () => {
-    approved ??= load()
-    return approved
-  }
+  return urls
 }
 
 /**
- * The PDP service URLs of approved providers whose IPNI records for `cid` advertise the ACL protocol
- * (`/download/<cid>`): the root, or the piece CID. An IPNI address is only a claim: a provider is used
+ * The PDP service URLs of approved providers whose IPNI records advertise the ACL protocol
+ * (`/download/<cid>`: the root, or the piece CID). An IPNI address is only a claim: a provider is used
  * when its address, as an https origin, is one of `approved`'s, and then at the registry's own URL. The
  * registry is read only when IPNI names a candidate; if it cannot be read nothing is trusted and this throws.
  */
-export async function approvedAclProviderUrls(
-  cid: CID,
-  approved: ApprovedProviders,
-  options: Pick<FetchOptions, 'fetch' | 'signal'> & { ipniIndexerUrl?: string } = {}
-): Promise<string[]> {
-  const candidates = (await ipniProviders(cid, options)).filter((provider) => provider.acl)
+export async function approvedAclProviderUrls(lookup: IpniLookup, approved: ApprovedProviders): Promise<string[]> {
+  const candidates = (await lookup()).filter((provider) => provider.acl)
   if (candidates.length === 0) return []
   let registry: Map<string, string>
   try {
