@@ -1137,6 +1137,21 @@ describe('Add Command', () => {
         expect(chain.links[0]?.bearer).toBe(OWNER.address)
       })
 
+      it('signs the group key once for the pull claim, checked against its commitment', async () => {
+        const signTypedData = vi.spyOn(OWNER, 'signTypedData')
+        await runAdd({ ...auth, filePath: testFile, private: true })
+        const groupKeySignatures = signTypedData.mock.calls.filter(([args]) => args.primaryType === 'GroupKey')
+        // Two for the upload's own derivation (no recorded commitment yet), one for the pull claim
+        expect(groupKeySignatures).toHaveLength(3)
+      })
+
+      it('passes no pullAuthorization when there is only one copy', async () => {
+        await runAdd({ ...auth, filePath: testFile, private: true, copies: 1 })
+
+        const { performUpload } = await import('../../common/upload-flow.js')
+        expect(vi.mocked(performUpload).mock.calls[0]?.[3]).not.toHaveProperty('pullAuthorization')
+      })
+
       it('passes no pullAuthorization for an encrypted upload that is not private', async () => {
         await runAdd({ ...auth, filePath: testFile, encrypt: true })
 

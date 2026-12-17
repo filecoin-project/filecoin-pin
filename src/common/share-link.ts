@@ -215,9 +215,10 @@ export function parseShareLink(text: string): ParsedShare {
 
 /**
  * Who shares: the owner wallet, or a session key's opened group key Grants. A private upload's
- * link is delegated from a Grant, so it also needs the session key that bears them.
+ * link is delegated from a Grant, so it also needs the session key that bears them. The owner's `commitment` is the
+ * group key's recorded `foc/kc`, if known: Keysmith checks the key against it instead of signing twice.
  */
-export type ShareSender = { owner: OwnerSigner } | { grants: OpenedGrant[]; sessionKey?: Hex }
+export type ShareSender = { owner: OwnerSigner; commitment?: string } | { grants: OpenedGrant[]; sessionKey?: Hex }
 
 /** How long a private upload's link made by the owner wallet opens. */
 // ponytail: fixed lifetime; add a --expires flag when someone needs another one
@@ -282,7 +283,11 @@ async function shareWith(input: CreateShareInput): Promise<CreatedShare> {
   try {
     if (input.private != null) ({ pieceKey, chain } = await privateClaim(sender, ref, labels, T, input.private))
     else if ('owner' in sender) {
-      const { groupKey } = await deriveGroupKey(sender.owner, ref)
+      const { groupKey } = await deriveGroupKey(
+        sender.owner,
+        ref,
+        sender.commitment == null ? {} : { commitment: sender.commitment }
+      )
       try {
         pieceKey = keyForEnvelope(groupKey, labels)
       } finally {
@@ -339,7 +344,11 @@ export async function pieceClaim(
   const node = pieceNode(labels)
   const pieceCid = options.pieceCid
   if ('owner' in sender) {
-    const { groupKey } = await deriveGroupKey(sender.owner, ref)
+    const { groupKey } = await deriveGroupKey(
+      sender.owner,
+      ref,
+      sender.commitment == null ? {} : { commitment: sender.commitment }
+    )
     try {
       const { chain, nodeKey } = await rootClaim(sender.owner, {
         ...ref,

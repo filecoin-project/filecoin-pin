@@ -10,7 +10,13 @@ import { rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { type ClaimChain, type PieceMetadata, scopeAuthorizationHeader, type WriteTarget } from '@filoz/keysmith'
+import {
+  type ClaimChain,
+  COMMITMENT_KEY,
+  type PieceMetadata,
+  scopeAuthorizationHeader,
+  type WriteTarget,
+} from '@filoz/keysmith'
 import { AddPiecesPermission, CreateDataSetPermission } from '@filoz/synapse-core/session-key'
 import { SIZE_CONSTANTS } from '@filoz/synapse-core/utils'
 import type { PullAuthorization, Synapse } from '@filoz/synapse-sdk'
@@ -340,7 +346,10 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
         spinner.start('Deriving the encryption key from the owner wallet...')
         groupKey = await ownerGroupKey(synapse, signer, logger, group)
         spinner.stop(`${pc.green('✓')} Encryption key derived`)
-        if (options.private === true) pull = { bearer: signer, sender: async () => ({ owner: signer }) }
+        if (options.private === true) {
+          const commitment = groupKey.dataSetMetadata[COMMITMENT_KEY]
+          pull = { bearer: signer, sender: async () => ({ owner: signer, ...(commitment != null && { commitment }) }) }
+        }
       } else if ('sessionKey' in config && config.sessionKey != null) {
         spinner.start("Opening this session key's group key Grant...")
         groupKey = await sessionGroupKey(synapse, config.sessionKey, group, logger)
@@ -518,19 +527,6 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
     const skipIpniVerification =
       options.skipIpniVerification || !ipfsIndexing || options.private === true || synapse.chain.id === DEVNET_CHAIN_ID
 
-    // Signed now the piece's salt exists, so the claim reaches only this upload.
-    const pullAuthorization =
-      pull != null && groupKey != null && encryptedLabels != null
-        ? await pullGrants(
-            pull.bearer,
-            pull.sender,
-            groupKey.target,
-            encryptedLabels,
-            synapse.chain.id,
-            groupKey.readClaim
-          )
-        : undefined
-
     const uploadOptions: Parameters<typeof performUpload>[3] = {
       contextType: 'add',
       fileSize: carSize,
@@ -542,7 +538,6 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
       ...(pieceMetadata && { pieceMetadata }),
       ...(effectiveDataSetMetadata && { metadata: effectiveDataSetMetadata }),
       ...(options.copies != null && { copies: options.copies }),
-      ...(pullAuthorization != null && { pullAuthorization }),
     }
     if (contextSelection.providerIds) {
       uploadOptions.providerIds = contextSelection.providerIds
@@ -555,6 +550,17 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
 
     // Upload to Synapse (SDK handles provider selection and multi-copy)
     const requestedCopies = uploadOptions.copies ?? DEFAULT_COPIES
+    // Only secondary copies pull. Signed now the piece's salt exists, so the claim reaches only this upload.
+    if (pull != null && groupKey != null && encryptedLabels != null && requestedCopies > 1) {
+      uploadOptions.pullAuthorization = await pullGrants(
+        pull.bearer,
+        pull.sender,
+        groupKey.target,
+        encryptedLabels,
+        synapse.chain.id,
+        groupKey.readClaim
+      )
+    }
     const uploadResult = await performUpload(synapse, carData, rootCid, uploadOptions)
 
     // Display results
