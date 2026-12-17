@@ -50,7 +50,7 @@ Filecoin Pin also uses [Private Data Set](glossary.md#private-data-set), [Encryp
 | How the ciphertext is read | By anyone, by its root CID, from gateways and providers | By the Owner, Grant holders and Share Link holders, from the provider's authenticated `/download/` path |
 | Who can read the content | The Owner, Grant holders, Share Link holders | The same |
 | Kind of data set | [Public encrypted](#three-kinds-of-data-set) | [Private](glossary.md#private-data-set) |
-| How `get` finds it | [IPNI](glossary.md#ipni) and the Owner's data sets | The Owner's private data sets |
+| How `get` finds it | [IPNI](glossary.md#ipni) and the Owner's data sets | The Owner's private data sets, and IPNI's private root advertisements for approved providers (needs a Curio with private root ads) |
 | [FilBeam](glossary.md#filbeam-egress) (`--egress-provider beam`) | Allowed | Refused: FilBeam serves pieces publicly |
 | Share Links | Never expire | Expire (see [Sharing](#sharing)) |
 
@@ -155,7 +155,7 @@ filecoin-pin get <root-cid> [dir]
 filecoin-pin get <root-cid> --piece <piece-cid> [dir]
 ```
 
-- With the Owner wallet or a session key, `get` first looks for the root CID among the Owner's private data sets, then, if none serves it, the public way (IPNI and the Owner's other data sets). `VIEW_ADDRESS` alone can't read a private upload.
+- With the Owner wallet or a session key, `get` first looks for the root CID among the Owner's private data sets, and IPNI's private root advertisements (only providers approved in the warm storage service count; a Curio without private root ads lists none), then, if none serves it, the public way (IPNI and the Owner's other data sets). `VIEW_ADDRESS` alone can't read a private upload.
 - The Owner wallet authorizes itself (see [Owner mode](#owner-mode)). A session key presents each of its Grants in turn.
 - `--piece <piece-cid>` names the piece to fetch instead of its root CID. It is the only way to read a `--private --no-ipfs` upload: without IPFS indexing the provider has no index from the root CID to the piece. `add` prints the full `get … --piece …` command for such an upload. `--piece` can't be combined with `--share`.
 - Every block is still verified against the root CID, and the envelope is decrypted as for any encrypted upload. `decrypt` works on a private upload's file as on any other, once you have it.
@@ -181,7 +181,7 @@ A single file's size is visible to within a few hundred bytes. The piece's `name
 - **Default group key.** An Owner's first group key id is derived from the Owner address: the first 16 bytes of `keccak256("filecoin/default-group-key" ‖ owner)`, with the owner as 20 raw bytes. Every client that sets up encryption before the first upload (the CLI, or several console logins) picks the same id. The group key id appears on chain with its first upload (as `foc/gkid`); the CLI writes nothing about it to your machine.
 - **Oldest valid group key wins.** When an Owner has several group keys, the CLI groups the live data sets by `foc/gkid`, skips a group key whose data sets disagree on `foc/kc`, are not `foc/enc: "1"`, or whose id is not canonical, and uses the one holding the lowest data set id. Public encrypted and private data sets count alike. A session key always writes under its Grants' group key, and refuses if that group key's data sets disagree with the Grant.
 - **`--no-ipfs` uploads can't be fetched by root CID.** They are not announced to IPNI and the provider doesn't build an `/ipfs` index for them. For an `--encrypt` upload, download the piece by its [Piece CID](glossary.md#piece-cid) from the provider's [`/public/<piece-cid>` endpoint](glossary.md#piece-retrieval) and run `decrypt` on it; for a `--private` one, use `get --piece`.
-- **A fresh upload may not be found right away.** cid.contact caches a miss for a while, so a `get` soon after upload can fail; try again later. See the [Content Routing FAQ](content-routing-faq.md#how-long-does-an-ipni-indexer-cache-results). A private upload is found through the Owner's data sets instead.
+- **A fresh upload may not be found right away.** cid.contact caches a miss for a while, so a `get` soon after upload can fail; try again later. See the [Content Routing FAQ](content-routing-faq.md#how-long-does-an-ipni-indexer-cache-results). A private upload is found through the Owner's data sets instead, and through IPNI once its provider runs a Curio with private root ads.
 - **Size.** One upload holds up to about 63.5 GiB (the Synapse upload limit); larger input is refused before it is encrypted.
 - **Restrictions.**
   - `--private` refuses `--egress-provider beam`.

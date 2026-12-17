@@ -28,7 +28,9 @@ See the [README](../README.md#get) for details.
 
 ## Private uploads
 
-An upload made with `filecoin-pin add --private` is stored on a [Private Data Set](glossary.md#private-data-set). Its provider serves it on the authenticated `/download/<cid>` path, to requests signed by the owner wallet, by a session key presenting a [Grant](glossary.md#grant) that covers it, or by the key of a private [Share Link](glossary.md#share-link). Read it with `get` rather than gateways, inbrowser.link, `/ipfs` or `/public/<piece-cid>`; `get` does not look it up through IPNI.
+An upload made with `filecoin-pin add --private` is stored on a [Private Data Set](glossary.md#private-data-set). Its provider serves it on the authenticated `/download/<cid>` path, to requests signed by the owner wallet, by a session key presenting a [Grant](glossary.md#grant) that covers it, or by the key of a private [Share Link](glossary.md#share-link). Read it with `get` rather than gateways, inbrowser.link, `/ipfs` or `/public/<piece-cid>`.
+
+`get` finds its providers in your private data sets and through [IPNI](glossary.md#ipni). A Curio version with private root advertisements lists the encrypted root CID (and the piece CID) in IPNI with the ACL retrieval protocol (`transport-filecoin-piece-acl`, code `0x0922`). `get` keeps only IPNI providers that advertise that protocol and are approved in the warm storage service, matching the address IPNI gives to the provider's PDP service URL, and sends them requests at the registry's URL. A provider IPNI lists but the registry does not approve never receives a signed request. An approved provider that advertises a root without holding it would still get a short-lived request for that CID, which is why only approved providers qualify. If the registry cannot be read, IPNI providers are not trusted and only your data sets are used. With an older Curio, IPNI lists no private root and `get` uses your data sets alone. Providers that advertise only the ACL protocol are skipped on the public path, where they would answer 404.
 
 ```
 filecoin-pin get <root-cid> [output-dir]
