@@ -215,9 +215,10 @@ export function parseShareLink(text: string): ParsedShare {
 
 /**
  * Who shares: the owner wallet, or a session key's opened group key Grants. A private upload's
- * link is delegated from a Grant, so it also needs the session key that bears them.
+ * link is delegated from a Grant, so it also needs the session key that bears them. The owner's `commitment` is the
+ * group key's recorded `foc/kc`, if known: Keysmith checks the key against it instead of signing twice.
  */
-export type ShareSender = { owner: OwnerSigner } | { grants: OpenedGrant[]; sessionKey?: Hex }
+export type ShareSender = { owner: OwnerSigner; commitment?: string } | { grants: OpenedGrant[]; sessionKey?: Hex }
 
 /** How long a private upload's link made by the owner wallet opens. */
 // ponytail: fixed lifetime; add a --expires flag when someone needs another one
@@ -282,7 +283,11 @@ async function shareWith(input: CreateShareInput): Promise<CreatedShare> {
   try {
     if (input.private != null) ({ pieceKey, chain } = await privateClaim(sender, ref, labels, T, input.private))
     else if ('owner' in sender) {
-      const { groupKey } = await deriveGroupKey(sender.owner, ref)
+      const { groupKey } = await deriveGroupKey(
+        sender.owner,
+        ref,
+        sender.commitment == null ? {} : { commitment: sender.commitment }
+      )
       try {
         pieceKey = keyForEnvelope(groupKey, labels)
       } finally {
@@ -309,34 +314,52 @@ async function shareWith(input: CreateShareInput): Promise<CreatedShare> {
   return { link: formatShareLink(viewer, input.rootCid, payload, undefined, providers), accessKey: accessKeyText(T) }
 }
 
-/**
- * A `piece:` claim for one private upload with T's address as bearer, and the piece key it carries.
- * The owner signs it as a root; a session key delegates it from the Grant that covers the piece.
- */
-async function privateClaim(
+/** A share link's `piece:` claim for one private upload, with T's address as bearer and the upload's CID as locator. */
+function privateClaim(
   sender: ShareSender,
   ref: { owner: Address; groupKeyId: Hex },
   labels: PieceMetadata,
   T: Hex,
   target: PrivateShareTarget
 ): Promise<{ pieceKey: Uint8Array; chain: ClaimChain }> {
+  return pieceClaim(sender, ref, labels, privateKeyToAccount(T).address, {
+    chainId: target.chainId,
+    expires: Math.floor(Date.now() / 1000) + PRIVATE_SHARE_LIFETIME_SECONDS,
+    // Keysmith calls the locator pieceCid; it is opaque, and any CID the provider resolves will do.
+    pieceCid: CID.parse(target.cid).bytes,
+  })
+}
+
+/**
+ * A `piece:` claim for one private upload, and the piece key it carries. The owner signs it as a root, valid until
+ * `expires`; a session key delegates it from the Grant that covers the piece, which must allow delegation.
+ */
+export async function pieceClaim(
+  sender: ShareSender,
+  ref: { owner: Address; groupKeyId: Hex },
+  labels: PieceMetadata,
+  bearer: Address,
+  options: { chainId: number; expires: number; pieceCid?: Uint8Array }
+): Promise<{ pieceKey: Uint8Array; chain: ClaimChain }> {
   const node = pieceNode(labels)
-  const bearer = privateKeyToAccount(T).address
-  // Keysmith calls the locator pieceCid; it is opaque, and any CID the provider resolves will do.
-  const pieceCid = CID.parse(target.cid).bytes
+  const pieceCid = options.pieceCid
   if ('owner' in sender) {
-    const { groupKey } = await deriveGroupKey(sender.owner, ref)
+    const { groupKey } = await deriveGroupKey(
+      sender.owner,
+      ref,
+      sender.commitment == null ? {} : { commitment: sender.commitment }
+    )
     try {
       const { chain, nodeKey } = await rootClaim(sender.owner, {
         ...ref,
-        chainId: BigInt(target.chainId),
+        chainId: BigInt(options.chainId),
         groupKey,
         node,
         bearer,
         maxDepth: 0,
-        expires: Math.floor(Date.now() / 1000) + PRIVATE_SHARE_LIFETIME_SECONDS,
+        expires: options.expires,
         piece: labels,
-        pieceCid,
+        ...(pieceCid != null && { pieceCid }),
       })
       return { pieceKey: nodeKey, chain }
     } finally {
@@ -366,7 +389,7 @@ async function privateClaim(
     bearer,
     maxDepth: 0,
     piece: labels,
-    pieceCid,
+    ...(pieceCid != null && { pieceCid }),
   })
   return { pieceKey: nodeKey, chain }
 }
