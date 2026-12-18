@@ -19,6 +19,7 @@ import { openBrowser } from '../../login/open-browser.js'
 import { checkAccountReadiness } from '../../login/readiness.js'
 import { runLogin } from '../../login/run-login.js'
 import { readSessionFile, type SavedSession, writeSessionFile } from '../../login/session-file.js'
+import { getSettingsFilePath, privateUploadsByDefault } from '../../login/settings-file.js'
 import { resolveNetwork } from '../../session/resolve-network.js'
 import { log } from '../../utils/cli-logger.js'
 import {
@@ -124,6 +125,117 @@ describe('runLogin', () => {
     ]) {
       vi.mocked(fn).mockReset()
     }
+  })
+
+  describe('--private-uploads', () => {
+    const saved = () => privateUploadsByDefault(getSettingsFilePath(dataDir), {})
+
+    const saveSession = () =>
+      writeSessionFile(
+        { sessionKey: KEY, sessionAddress: privateKeyToAccount(KEY).address, network: 'calibration' },
+        sessionPath()
+      )
+
+    it('with a login saved, saves the setting in settings.env and stops: no console link, browser or wait', async () => {
+      saveSession()
+
+      expect(await runLogin({ privateUploads: true })).toBe(0)
+
+      expect(saved()).toBe(true)
+      expect(output()).toContain('add is private by default for this user on this machine')
+      expect(output()).not.toContain('console/setup')
+      expect(vi.mocked(resolveNetwork)).not.toHaveBeenCalled()
+      expect(vi.mocked(openBrowser)).not.toHaveBeenCalled()
+    })
+
+    it('with no login saved, saves the setting and logs in on the network it was given', async () => {
+      vi.mocked(resolveNetwork).mockResolvedValue(networkFor(314159, 'calibration'))
+
+      await runLogin({ privateUploads: true, network: 'calibration', wait: false, browser: false })
+
+      expect(saved()).toBe(true)
+      expect(vi.mocked(resolveNetwork).mock.calls[0]?.[0]).toMatchObject({ network: 'calibration' })
+      expect(readSessionFile(sessionPath())?.network).toBe('calibration')
+      expect(output()).toContain('console.test')
+    })
+
+    it('with no login saved, also asks for the Grant private uploads need, and says so', async () => {
+      vi.mocked(resolveNetwork).mockResolvedValue(networkFor(314159, 'calibration'))
+
+      await runLogin({ privateUploads: true, wait: false, browser: false })
+
+      expect(output()).toContain('Private uploads need a group key Grant: also requesting encrypt')
+      expect(output()).toContain('pubkey=')
+      expect(readSessionFile(sessionPath())?.scopes).toBe('createDataSet,addPieces,encrypt')
+    })
+
+    it('with --scopes that leave out encrypt, adds it', async () => {
+      vi.mocked(resolveNetwork).mockResolvedValue(networkFor(314159, 'calibration'))
+
+      await runLogin({ privateUploads: true, scopes: 'addPieces', wait: false, browser: false })
+
+      expect(readSessionFile(sessionPath())?.scopes).toBe('addPieces,encrypt')
+    })
+
+    it('--no-private-uploads during a login does not ask for a Grant', async () => {
+      vi.mocked(resolveNetwork).mockResolvedValue(networkFor(314159, 'calibration'))
+
+      await runLogin({ privateUploads: false, wait: false, browser: false })
+
+      expect(output()).not.toContain('pubkey=')
+    })
+
+    it('with a login saved that has no Grant, warns that add will stop and names the command', async () => {
+      saveSession()
+
+      expect(await runLogin({ privateUploads: true })).toBe(0)
+
+      expect(output()).toContain('The saved session key has no group key Grant')
+      expect(output()).toContain('filecoin-pin login --scopes createDataSet,addPieces,encrypt')
+    })
+
+    it.each([
+      [true, 'public'],
+      [false, 'private'],
+    ])('with %s, says when FILECOIN_PIN_UPLOADS=%s overrides what it saved', async (on, value) => {
+      saveSession()
+      vi.stubEnv('FILECOIN_PIN_UPLOADS', value)
+
+      expect(await runLogin({ privateUploads: on })).toBe(0)
+
+      expect(output()).toContain(`FILECOIN_PIN_UPLOADS=${value} overrides it`)
+      expect(output()).not.toContain('✓')
+    })
+
+    it('--no-private-uploads turns it off again', async () => {
+      saveSession()
+      await runLogin({ privateUploads: true })
+
+      expect(await runLogin({ privateUploads: false })).toBe(0)
+
+      expect(saved()).toBe(false)
+      expect(output()).toContain('Uploads are public unless add --private says otherwise')
+    })
+
+    it('is not part of the session: a --fresh login keeps it, and leaves it out of session.env', async () => {
+      saveSession()
+      await runLogin({ privateUploads: true })
+      vi.mocked(resolveNetwork).mockResolvedValue(networkFor(314159, 'calibration'))
+
+      await runLogin({ fresh: true, wait: false, browser: false })
+
+      expect(saved()).toBe(true)
+      expect(readFileSync(sessionPath(), 'utf8')).not.toContain('UPLOADS')
+    })
+
+    it('with --group, saves the setting and still asks for the Grant', async () => {
+      vi.mocked(resolveNetwork).mockResolvedValue(networkFor(314159, 'calibration'))
+
+      await runLogin({ privateUploads: true, group: 'team', wait: false, browser: false })
+
+      expect(output()).toContain('node=group%3Ateam')
+      expect(saved()).toBe(true)
+    })
   })
 
   it('writes the session file before the wait starts', async () => {
@@ -628,6 +740,17 @@ describe('runLogin', () => {
       expect(readSessionFile(sessionPath())).toMatchObject({ groupKeyId: GROUP_KEY, groupKeyGrant: grant })
       expect(vi.mocked(resolveNetwork)).not.toHaveBeenCalled()
       expect(vi.mocked(watchAuthorization)).not.toHaveBeenCalled()
+    })
+
+    it('login --grant --private-uploads imports the Grant and saves the setting', async () => {
+      savedKey({ walletAddress: GRANT_OWNER.address })
+      const grant = await makeGrant()
+
+      expect(await runLogin({ grant, privateUploads: true }, silentStdin(false))).toBe(0)
+
+      expect(readSessionFile(sessionPath())?.groupKeyGrant).toBe(grant)
+      expect(privateUploadsByDefault(getSettingsFilePath(dataDir), {})).toBe(true)
+      expect(output()).toContain('add is private by default for this user on this machine')
     })
 
     it('login --grant - reads a Grant with line breaks from stdin', async () => {
