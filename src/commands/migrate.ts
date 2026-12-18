@@ -33,6 +33,10 @@ export const migrateCommand = new Command('backup')
     'Encrypt each object as add --encrypt does, so providers and gateways hold only ciphertext; get <cid> restores it. gs:// sources only.'
   )
   .option(
+    '--public',
+    'Back up even though uploads are private by default (login --private-uploads, FILECOIN_PIN_UPLOADS). Backups are public, --encrypt ones too.'
+  )
+  .option(
     '--db <file>',
     'Migrate state database path (default: migrate.db in the filecoin-pin data directory, migrate-gcs.db for gs:// sources)'
   )
