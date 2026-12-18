@@ -132,6 +132,22 @@ async function openEnvelope(
   }
 }
 
+/**
+ * Open a `backup --private` piece: decrypt the outer envelope at `sealedPath` into `packPath`, the
+ * multi-root CAR of the objects' own envelopes. Only ciphertext is written; restore each object
+ * from it with `decryptToDirectory(packPath, outDir, resolveKey, undefined, objectCid)`.
+ */
+export async function unsealPack(sealedPath: string, packPath: string, resolveKey: fee.KeyResolver): Promise<void> {
+  const envelope = await openEnvelope(sealedPath)
+  try {
+    await envelope.stream
+      .pipeThrough(fee.decrypt(resolveKey))
+      .pipeTo(Writable.toWeb(createWriteStream(packPath, { mode: 0o600 })))
+  } finally {
+    await envelope.close()
+  }
+}
+
 type BlockGetter = { get(cid: CID): Promise<{ bytes: Uint8Array } | undefined> }
 
 /**
