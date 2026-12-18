@@ -1,5 +1,47 @@
 # Changelog
 
+## [3.1.0](https://github.com/filecoin-project/filecoin-pin/compare/v3.0.0...v3.1.0) (2026-12-18)
+
+
+### Features
+
+* **add:** sign pull grants so private uploads get a second copy ([#894](https://github.com/filecoin-project/filecoin-pin/issues/894)) ([848da2d](https://github.com/filecoin-project/filecoin-pin/commit/848da2d11dc8c2f23bd2270c4e50cbaa2d353c66))
+* **cli:** deprecate session generate ([#742](https://github.com/filecoin-project/filecoin-pin/issues/742)) ([91cb4d6](https://github.com/filecoin-project/filecoin-pin/commit/91cb4d615e0b8135b7fb6045e67f8160681823e0))
+* **get:** fetch private uploads from /download with the session key's Grants ([266c0dc](https://github.com/filecoin-project/filecoin-pin/commit/266c0dca9d72525f9ae92611eabdb8d080428b12))
+* **get:** find private uploads through IPNI private root ads ([#897](https://github.com/filecoin-project/filecoin-pin/issues/897)) ([d193ea6](https://github.com/filecoin-project/filecoin-pin/commit/d193ea6ac89ee5b7b1b5a17b32da1561d5595e87))
+* **telemetry:** tag uploads with client, driver and encryption ([#845](https://github.com/filecoin-project/filecoin-pin/issues/845)) ([a94c733](https://github.com/filecoin-project/filecoin-pin/commit/a94c7332c45147576b144b75e2926be6d710134d))
+
+
+### Bug Fixes
+
+* **backup:** check funds for the whole listing ([#903](https://github.com/filecoin-project/filecoin-pin/issues/903)) ([450da00](https://github.com/filecoin-project/filecoin-pin/commit/450da004c418391bbc8127c39d3d01902c882463))
+* **backup:** refuse a second run per source ([#902](https://github.com/filecoin-project/filecoin-pin/issues/902)) ([cf1aaf8](https://github.com/filecoin-project/filecoin-pin/commit/cf1aaf8ed42dc754ac3e2209269cdc31dc73bf29))
+* **backup:** say how to pick a provider ([#907](https://github.com/filecoin-project/filecoin-pin/issues/907)) ([81de0ac](https://github.com/filecoin-project/filecoin-pin/commit/81de0aca2c10f852a309122ae768f28731ceb2bd))
+* **cli:** accept network flags on logout ([#843](https://github.com/filecoin-project/filecoin-pin/issues/843)) ([e89375e](https://github.com/filecoin-project/filecoin-pin/commit/e89375e916389ef635b693f360fac2b3049a9124))
+* **cli:** explain how to keep copies after a metadata mismatch ([#844](https://github.com/filecoin-project/filecoin-pin/issues/844)) ([00565f9](https://github.com/filecoin-project/filecoin-pin/commit/00565f96b12bb87a05c9bea703d0c38bf95d1a94))
+* **cli:** route provider output through the CLI logger ([#740](https://github.com/filecoin-project/filecoin-pin/issues/740)) ([f1290b7](https://github.com/filecoin-project/filecoin-pin/commit/f1290b7b9d1c8ab7213d305c2a3aca90e6dcd618))
+* **cli:** send pino diagnostics to stderr ([#741](https://github.com/filecoin-project/filecoin-pin/issues/741)) ([291f258](https://github.com/filecoin-project/filecoin-pin/commit/291f258d80673e519a2bda3df2486db5b21997b2))
+* **login:** private uploads ask for a Grant ([#914](https://github.com/filecoin-project/filecoin-pin/issues/914)) ([310e612](https://github.com/filecoin-project/filecoin-pin/commit/310e6123d2ce70d61c2653a899d13d769c226583))
+* **migrate:** keep the encrypt mode per scope ([#881](https://github.com/filecoin-project/filecoin-pin/issues/881)) ([266c0dc](https://github.com/filecoin-project/filecoin-pin/commit/266c0dca9d72525f9ae92611eabdb8d080428b12))
+
+
+### Chores
+
+* **deps:** bump actions/add-to-project from 2.0.0 to 2.0.1 ([#853](https://github.com/filecoin-project/filecoin-pin/issues/853)) ([e7f80fe](https://github.com/filecoin-project/filecoin-pin/commit/e7f80fe2d538e1b1a5c5e57abad2f5a446298e8b))
+* **deps:** bump amannn/action-semantic-pull-request ([f7b015c](https://github.com/filecoin-project/filecoin-pin/commit/f7b015c3528ed07f814d86e5dba3acb404673882))
+* **deps:** bump amannn/action-semantic-pull-request from 6.1.1 to 6.1.4 ([#854](https://github.com/filecoin-project/filecoin-pin/issues/854)) ([f7b015c](https://github.com/filecoin-project/filecoin-pin/commit/f7b015c3528ed07f814d86e5dba3acb404673882))
+* **deps:** bump pnpm/action-setup from 6.1.0 to 6.1.1 ([#852](https://github.com/filecoin-project/filecoin-pin/issues/852)) ([2756240](https://github.com/filecoin-project/filecoin-pin/commit/27562407cd3e465ec666246a43029096828c97ec))
+* **deps:** bump pnpm/action-setup from 6.1.0 to 6.1.1 in /upload-action ([#855](https://github.com/filecoin-project/filecoin-pin/issues/855)) ([22d108f](https://github.com/filecoin-project/filecoin-pin/commit/22d108f8f2c42703e41af5e7a153ecc4521d4c1e))
+* **deps:** bump pnpm/action-setup in /upload-action ([22d108f](https://github.com/filecoin-project/filecoin-pin/commit/22d108f8f2c42703e41af5e7a153ecc4521d4c1e))
+* **deps:** bump synapse-sdk to 3.3.1 and drop backup's 127-byte floor handling ([#908](https://github.com/filecoin-project/filecoin-pin/issues/908)) ([a4dce57](https://github.com/filecoin-project/filecoin-pin/commit/a4dce57bebedc6b02a5879be02d093faae99e788))
+* **deps:** refresh lockfile and override vulnerable transitives ([#859](https://github.com/filecoin-project/filecoin-pin/issues/859)) ([632a613](https://github.com/filecoin-project/filecoin-pin/commit/632a6137304cea8efa5fb20088dccbb3c48957c1))
+
+
+### Documentation
+
+* add release notes template ([#891](https://github.com/filecoin-project/filecoin-pin/issues/891)) ([3faa6cb](https://github.com/filecoin-project/filecoin-pin/commit/3faa6cb5c372d344c4c3a35b79df3bb2b82f9cba))
+* **encryption:** final wording for private uploads ([#884](https://github.com/filecoin-project/filecoin-pin/issues/884)) ([848ef20](https://github.com/filecoin-project/filecoin-pin/commit/848ef2017f7662a19b65dab4695f8da95e6e98c3))
+
 ## [3.0.0](https://github.com/filecoin-project/filecoin-pin/compare/v2.4.0...v3.0.0) (2026-12-10)
 
 
