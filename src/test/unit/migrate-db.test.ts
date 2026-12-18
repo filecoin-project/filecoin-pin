@@ -202,7 +202,7 @@ describe('parsePositiveInt', () => {
   })
 })
 
-describe('uncommittedSourceBytes', () => {
+describe('uncommittedSources', () => {
   it('sums the objects still to pay for: everything under the cap with no committed copy', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc:gs://bk/')
     const object = (name: string, size: number, generation = 'g1') => ({
@@ -248,7 +248,22 @@ describe('uncommittedSourceBytes', () => {
       stage('parked', false)
       stage('overwritten', true)
       db.addSources([object('overwritten', 7, 'g2')])
-      expect(db.uncommittedSourceBytes(1000)).toBe(100 + 40 + 7)
+      expect(db.uncommittedSources(1000, 1000)).toEqual({ bytes: 100 + 40 + 7, pieces: 1 })
+    } finally {
+      db.close()
+    }
+  })
+
+  it.each([
+    ['objects over half the target get a piece each', [60, 60, 60], 3],
+    ['an object over the target is one piece', [900], 1],
+    ['small objects share pieces', [30, 30, 30, 30], 2],
+    ['nothing listed', [], 0],
+  ])('estimates pieces for a pack target of 100: %s', (_, sizes, pieces) => {
+    const db = new MigrationDB(':memory:', 'test:0xabc:gs://bk/')
+    try {
+      db.addSources(sizes.map((size, i) => ({ url: `gs://bk/${i}`, size, generation: 'g1', crc32c: null })))
+      expect(db.uncommittedSources(1000, 100).pieces).toBe(pieces)
     } finally {
       db.close()
     }

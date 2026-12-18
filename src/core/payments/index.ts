@@ -21,7 +21,7 @@ import {
   calculateRunwayAmountFromState,
   DEFAULT_BUFFER_EPOCHS,
 } from '@filoz/synapse-core/utils'
-import { calculateAdditionalLockupRequired, getPriceList } from '@filoz/synapse-core/warm-storage'
+import { calculateAdditionalLockupRequired, type getPriceList } from '@filoz/synapse-core/warm-storage'
 import { calibration, SIZE_CONSTANTS, type Synapse, TIME_CONSTANTS, TOKENS } from '@filoz/synapse-sdk'
 import { formatUnits, type Hash } from 'viem'
 import { getClientAddress, isSessionKeyMode } from '../synapse/index.js'
@@ -44,6 +44,7 @@ import type {
   ServiceApprovalStatus,
   StorageAllowances,
 } from './types.js'
+import { type EstimateUploadCostOptions, estimateUploadCost } from './upload-cost.js'
 import { padSizeToPDPLeaves } from './utils.js'
 
 // Re-export SDK helpers used by downstream consumers (e.g. upload-action)
@@ -54,6 +55,7 @@ export * from './funding.js'
 export * from './runway.js'
 export * from './top-up.js'
 export * from './types.js'
+export * from './upload-cost.js'
 
 /**
  * Compute adaptive integer scaling for a TiB value so that
@@ -845,6 +847,8 @@ export function calculateRequiredAllowances(pieceSizeBytes: number, pricePerTiBP
 /**
  * Calculate piece upload deposit requirements
  *
+ * @deprecated Prices storage for one copy only and counts locked funds as available. Use `estimateUploadCost`.
+ *
  * @param status - Current payment status
  * @param pieceSizeBytes - Size of the piece (CAR, File, etc.) file in bytes.
  *   Zero means "no piece yet" (the minimum setup check): nothing is locked up
@@ -899,8 +903,9 @@ export function calculatePieceUploadRequirements(
 /**
  * Validate payment capacity for a specific piece size
  *
- * This function checks if the deposit is sufficient for the piece upload. It
- * does not account for allowances since WarmStorage is assumed to be given
+ * This function checks if the available funds cover the upload: every copy,
+ * the data sets it creates, and its fees. Funds locked by other data sets do
+ * not count. It does not account for allowances since WarmStorage is assumed to be given
  * full trust with max allowances.
  *
  * **Note**: This function will attempt to automatically set max allowances
@@ -919,40 +924,42 @@ export function calculatePieceUploadRequirements(
  * ```
  *
  * @param synapse - Initialized Synapse instance
- * @param pieceSizeBytes - Size of the piece (CAR, File, etc.) file in bytes
+ * @param pieceSizeBytes - Size of the piece (CAR, File, etc.) file in bytes.
+ *   Zero means "no piece yet" (the minimum setup check): nothing is priced.
+ * @param costOptions - Copies, targets and piece count of the upload (defaults to a default upload)
  * @returns Capacity check result
  */
-export async function validatePaymentCapacity(synapse: Synapse, pieceSizeBytes: number): Promise<PaymentCapacityCheck> {
+export async function validatePaymentCapacity(
+  synapse: Synapse,
+  pieceSizeBytes: number,
+  costOptions: EstimateUploadCostOptions = {}
+): Promise<PaymentCapacityCheck> {
   // Ensure allowances are at max (automatically skips if in session key mode)
   await checkAndSetAllowances(synapse)
 
-  const [status, priceList] = await Promise.all([getPaymentStatus(synapse), getPriceList(synapse.client)])
-
-  const storageTiB = pieceSizeBytes / Number(SIZE_CONSTANTS.TiB)
-
-  const uploadRequirements = calculatePieceUploadRequirements(status, pieceSizeBytes, priceList)
-
-  const result: PaymentCapacityCheck = {
-    canUpload: uploadRequirements.canUpload,
-    storageTiB,
-    required: uploadRequirements.required,
-    issues: {},
-    suggestions: [],
+  if (pieceSizeBytes === 0) {
+    return {
+      canUpload: true,
+      storageTiB: 0,
+      required: { rateAllowance: 0n, lockupAllowance: 0n, storageCapacityTiB: 0 },
+      issues: {},
+      suggestions: [],
+    }
   }
 
-  // Only check deposit
-  if (uploadRequirements.insufficientDeposit > 0n) {
-    result.canUpload = false
-    result.issues.insufficientDeposit = uploadRequirements.insufficientDeposit
-    const depositNeeded = formatUnits(uploadRequirements.insufficientDeposit, 18)
-    result.suggestions.push(`Deposit at least ${depositNeeded} USDFC`)
-  }
+  const { costs } = await estimateUploadCost(synapse, pieceSizeBytes, costOptions)
+  // Fees are paid from the lifecycle reserve in `lockups`, so depositNeeded already covers them.
+  const shortfall = costs.depositNeeded
 
-  const totalLockupAfter = status.currentAllowances.lockupUsage + uploadRequirements.required.lockupAllowance
-  if (totalLockupAfter > status.filecoinPayBalance && result.canUpload) {
-    const additionalDeposit = formatUnits(totalLockupAfter - status.filecoinPayBalance, 18)
-    result.suggestions.push(`Consider depositing ${additionalDeposit} more USDFC for safety margin`)
+  return {
+    canUpload: shortfall === 0n,
+    storageTiB: pieceSizeBytes / Number(SIZE_CONSTANTS.TiB),
+    required: {
+      rateAllowance: costs.lockups.rateDeltaPerEpoch,
+      lockupAllowance: costs.lockups.total,
+      storageCapacityTiB: padSizeToPDPLeaves(pieceSizeBytes) / Number(SIZE_CONSTANTS.TiB),
+    },
+    issues: shortfall > 0n ? { insufficientDeposit: shortfall } : {},
+    suggestions: shortfall > 0n ? [`Deposit at least ${formatUnits(shortfall, USDFC_DECIMALS)} USDFC`] : [],
   }
-
-  return result
 }

@@ -433,11 +433,15 @@ export class MigrationDB {
       .run(this.scope, cid, cid)
   }
 
-  /** Bytes of listed objects with no copy committed at their current generation, skipping any over `maxBytes`. */
-  uncommittedSourceBytes(maxBytes: number): number {
+  /** Bytes, and estimated packed pieces, of listed objects with no copy committed at their current generation, skipping any over `maxBytes`. */
+  uncommittedSources(maxBytes: number, packTargetBytes: number): { bytes: number; pieces: number } {
+    // Two objects over half the pack target never share a piece; smaller ones fill pieces.
     const row = this.#db
       .prepare(
-        `SELECT COALESCE(SUM(s.size), 0) AS n FROM sources s
+        `SELECT COALESCE(SUM(s.size), 0) AS bytes,
+                COALESCE(SUM(s.size * 2 > ?), 0) AS large,
+                COALESCE(SUM(CASE WHEN s.size * 2 > ? THEN 0 ELSE s.size END), 0) AS smallBytes
+         FROM sources s
          WHERE s.scope = ? AND s.size <= ? AND NOT (
            s.generation IS s.cid_generation AND EXISTS (
              SELECT 1 FROM sub_piece_members m
@@ -446,8 +450,12 @@ export class MigrationDB {
            )
          )`
       )
-      .get(this.scope, maxBytes)
-    return Number((row as { n: number }).n)
+      .get(packTargetBytes, packTargetBytes, this.scope, maxBytes) as {
+      bytes: number
+      large: number
+      smallBytes: number
+    }
+    return { bytes: row.bytes, pieces: row.large + Math.ceil(row.smallBytes / packTargetBytes) }
   }
 
   sourceSize(url: string): number {

@@ -52,12 +52,12 @@ describe('checkUploadReadiness', () => {
   })
 
   it('allows uploads when wallet USDFC is zero but deposited capacity is sufficient', async () => {
-    const result = await checkUploadReadiness({ synapse: {} as any, fileSize: 1024 })
+    const result = await checkUploadReadiness({ synapse: {} as any, fileSize: 1024, costOptions: { copies: 3 } })
 
     expect(result.status).toBe('ready')
     expect(result.validation).toEqual({ isValid: true })
     expect(result.walletUsdfcBalance).toBe(0n)
-    expect(mocks.validatePaymentCapacity).toHaveBeenCalledWith({}, 1024)
+    expect(mocks.validatePaymentCapacity).toHaveBeenCalledWith({}, 1024, { copies: 3 })
   })
 
   it('still blocks before capacity checks when wallet FIL is insufficient for gas', async () => {

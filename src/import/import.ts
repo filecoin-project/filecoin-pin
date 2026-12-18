@@ -19,14 +19,13 @@ import { describeLockupShortfall } from '../common/lockup-error.js'
 import {
   displayDryRunEstimate,
   displayUploadResults,
-  type EstimateUploadCostOptions,
-  estimateUploadCost,
   performAutoFunding,
   performUpload,
   resolveUploadTargets,
   validatePaymentSetup,
 } from '../common/upload-flow.js'
 import { normalizeMetadataConfig } from '../core/metadata/index.js'
+import { type EstimateUploadCostOptions, estimateUploadCost } from '../core/payments/index.js'
 import { DEFAULT_COPIES } from '../core/synapse/constants.js'
 import { initializeSynapse, isSessionKeyMode } from '../core/synapse/index.js'
 import { getNetworkSlug } from '../core/upload/index.js'
@@ -340,7 +339,7 @@ export async function runCarImport(options: ImportOptions): Promise<ImportResult
       await performAutoFunding(synapse, fileStat.size, spinner, autoFundOptions)
     } else {
       spinner.start('Checking payment capacity...')
-      await validatePaymentSetup(synapse, fileStat.size, spinner)
+      await validatePaymentSetup(synapse, fileStat.size, spinner, estimateOptions)
     }
 
     // Stream CAR file to Synapse

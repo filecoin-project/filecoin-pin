@@ -12,6 +12,7 @@ import { opendir, stat } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import type { Synapse } from '@filoz/synapse-sdk'
 import pc from 'picocolors'
+import { type EstimateUploadCostOptions, estimateUploadCost } from '../core/payments/index.js'
 import {
   buildApproveUrl,
   buildFundingUrl,
@@ -23,7 +24,6 @@ import { approvePrompt } from '../login/readiness.js'
 import type { Spinner } from '../utils/cli-helpers.js'
 import { log } from '../utils/cli-logger.js'
 import { CliFatal } from './cli-errors.js'
-import { type EstimateUploadCostOptions, estimateUploadCost } from './upload-flow.js'
 
 const USDFC_WEI = 10n ** 18n
 
