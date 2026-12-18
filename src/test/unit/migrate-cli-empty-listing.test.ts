@@ -56,6 +56,22 @@ describe('migrate gs:// with an empty listing', () => {
     }
   })
 
+  it('rejects conflicting visibility flags before listing', async () => {
+    await expect(runMigrateFromCli('gs://empty/', { private: true, public: true, copies: '1' })).rejects.toThrow(
+      /mutually exclusive/
+    )
+    expect(fake.adcFetch).not.toHaveBeenCalled()
+  })
+
+  it('allows sealed packs when uploads are private by default', async () => {
+    vi.stubEnv('FILECOIN_PIN_UPLOADS', 'private')
+    try {
+      await expect(runMigrateFromCli('gs://empty/', { private: true, copies: '1' })).rejects.toThrow(/no objects found/)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('backs up with --public while uploads are private by default', async () => {
     vi.stubEnv('FILECOIN_PIN_UPLOADS', 'private')
     try {
