@@ -30,6 +30,7 @@ import {
   isSessionKeyMode,
 } from '../core/synapse/index.js'
 import { getNetworkSlug } from '../core/upload/index.js'
+import { privateUploadsByDefault } from '../login/settings-file.js'
 import { parseCLIAuth, parseContextSelectionOptions } from '../utils/cli-auth.js'
 import {
   cancel,
@@ -123,6 +124,7 @@ export function normalizeMigrateOptions(options: Record<string, unknown>, gcs = 
     )
   }
   const isPrivate = options.private === true
+  if (isPrivate && options.public === true) throw new Error('--private and --public are mutually exclusive')
   const encrypt = options.encrypt === true || isPrivate
   if (encrypt && !gcs) {
     throw new Error(
@@ -154,6 +156,9 @@ const sourceIdKeyId = (owner: Address): Hex =>
 
 export const MIGRATE_OWNER_WALLET_REQUIRED =
   "migrate --encrypt needs the owner wallet (set PRIVATE_KEY): only it can derive a source's group key id."
+
+export const MIGRATE_PRIVATE_BY_DEFAULT =
+  'Uploads are private by default, use --private --copies 1 for gs:// or pass --public to allow public uploads'
 
 /**
  * A gs:// source's group key id: `hmac-sha256(idKey, "foc/migrate/source/v1" ‖ source)[0:16]`, with the
@@ -335,6 +340,10 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     const { packTargetBytes, concurrency, assumedWindowMs, copies, gateways, withCDN, maxStagedBytes } = normalized
 
     const contextSelection = parseContextSelectionOptions(options)
+
+    // Encryption alone still uploads public ciphertext.
+    if (!normalized.private && options.public !== true && privateUploadsByDefault())
+      throw new Error(MIGRATE_PRIVATE_BY_DEFAULT)
 
     const config = parseCLIAuth(options)
     if (normalized.encrypt && isSessionKeyConfig(config)) throw new Error(MIGRATE_OWNER_WALLET_REQUIRED)
