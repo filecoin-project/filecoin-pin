@@ -32,6 +32,22 @@ vi.mock('../../core/synapse/index.js', () => ({
   })),
 }))
 
+vi.mock('../../core/payments/index.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../core/payments/index.js')>()),
+  estimateUploadCost: vi.fn(async () => ({
+    requestedCopies: 2,
+    newDataSetCount: 2,
+    costs: {
+      rates: { perEpoch: 1n, perMonth: 1n },
+      fees: { total: 0n },
+      lockups: { total: 0n },
+      depositNeeded: 0n,
+      needsFwssMaxApproval: false,
+      ready: true,
+    },
+  })),
+}))
+
 vi.mock('../../common/upload-flow.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../common/upload-flow.js')>()
   return {
@@ -39,18 +55,6 @@ vi.mock('../../common/upload-flow.js', async (importOriginal) => {
     validatePaymentSetup: vi.fn(),
     performAutoFunding: vi.fn(),
     resolveUploadTargets: vi.fn(async () => ({})),
-    estimateUploadCost: vi.fn(async () => ({
-      requestedCopies: 2,
-      newDataSetCount: 2,
-      costs: {
-        rates: { perEpoch: 1n, perMonth: 1n },
-        fees: { total: 0n },
-        lockups: { total: 0n },
-        depositNeeded: 0n,
-        needsFwssMaxApproval: false,
-        ready: true,
-      },
-    })),
     performUpload: vi.fn(async () => ({
       pieceCid: 'bafkzcibpiece',
       size: 1,

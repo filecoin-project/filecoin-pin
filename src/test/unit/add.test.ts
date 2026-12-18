@@ -84,6 +84,11 @@ vi.mock('../../common/upload-flow.js', () => ({
     network: 'calibration',
   }),
   displayUploadResults: vi.fn(),
+  displayDryRunEstimate: vi.fn(),
+}))
+
+vi.mock('../../core/payments/index.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../core/payments/index.js')>()),
   estimateUploadCost: vi.fn().mockResolvedValue({
     requestedCopies: 2,
     newDataSetCount: 0,
@@ -96,7 +101,6 @@ vi.mock('../../common/upload-flow.js', () => ({
       ready: true,
     },
   }),
-  displayDryRunEstimate: vi.fn(),
 }))
 
 vi.mock('../../core/synapse/index.js', () => ({
@@ -628,7 +632,7 @@ describe('Add Command', () => {
           copies: 3,
         })
 
-        const { estimateUploadCost } = await import('../../common/upload-flow.js')
+        const { estimateUploadCost } = await import('../../core/payments/index.js')
         expect(vi.mocked(estimateUploadCost)).toHaveBeenCalledWith(
           expect.anything(),
           expect.any(Number),
@@ -645,7 +649,7 @@ describe('Add Command', () => {
           providerIds: ['7', '8'],
         })
 
-        const { estimateUploadCost } = await import('../../common/upload-flow.js')
+        const { estimateUploadCost } = await import('../../core/payments/index.js')
         expect(vi.mocked(estimateUploadCost)).toHaveBeenCalledWith(
           expect.anything(),
           expect.any(Number),
@@ -662,7 +666,7 @@ describe('Add Command', () => {
           dataSetIds: ['123', '456'],
         })
 
-        const { estimateUploadCost } = await import('../../common/upload-flow.js')
+        const { estimateUploadCost } = await import('../../core/payments/index.js')
         expect(vi.mocked(estimateUploadCost)).toHaveBeenCalledWith(
           expect.anything(),
           expect.any(Number),
@@ -679,7 +683,7 @@ describe('Add Command', () => {
           egressProvider: 'none',
         })
 
-        const { estimateUploadCost } = await import('../../common/upload-flow.js')
+        const { estimateUploadCost } = await import('../../core/payments/index.js')
         expect(vi.mocked(estimateUploadCost)).toHaveBeenCalledWith(
           expect.anything(),
           expect.any(Number),

@@ -21,6 +21,7 @@ import { assertUploadFunds, rerunHint } from '../common/funds-preflight.js'
 import { type OwnerGroupKey, ownerGroupKey, ownerSigner } from '../common/group-key.js'
 import { assertExplicitDataSets, uploadExcludedKeys, validatePaymentSetup } from '../common/upload-flow.js'
 import { getDataDirectory } from '../config.js'
+import type { EstimateUploadCostOptions } from '../core/payments/index.js'
 import { DEFAULT_COPIES, IPFS_INDEXED_METADATA } from '../core/synapse/constants.js'
 import {
   APPLICATION_SOURCE,
@@ -369,37 +370,31 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     }
     const dataSetMetadata = { ...MIGRATE_DATA_SET_METADATA, ...groupKey?.dataSetMetadata }
 
+    const costOptions: EstimateUploadCostOptions = {
+      copies,
+      ...(contextSelection.providerIds && { providerIds: contextSelection.providerIds }),
+      ...(contextSelection.dataSetIds && { dataSetIds: contextSelection.dataSetIds }),
+      ...(contextSelection.dataSetIds == null && { metadata: dataSetMetadata }),
+      withCDN,
+    }
     // The total upload size is unknown until CIDs download, so the check
     // here is "can the account pay for one packed piece"; per-batch capacity
     // failures come out of the commit path with the payments hints. (A zero
     // size is rejected by the SDK's lockup math, so it cannot be the probe.)
-    const checkFunds = async (bytes: number): Promise<void> => {
+    const checkFunds = async (bytes: number, pieceCount: number): Promise<void> => {
       if (!isSessionKeyMode(synapse)) {
         spinner.start('Checking payment setup...')
-        // This check prices one copy, so price each copy's bytes.
-        await validatePaymentSetup(synapse, bytes * copies, spinner)
+        await validatePaymentSetup(synapse, bytes, spinner, { ...costOptions, pieceCount })
         return
       }
       // A session key cannot deposit, so check the account can pay before
       // any download happens and point at the console when it cannot.
       spinner.start('Checking the account can pay for this backup...')
-      await assertUploadFunds(
-        synapse,
-        bytes,
-        {
-          copies,
-          ...(contextSelection.providerIds && { providerIds: contextSelection.providerIds }),
-          ...(contextSelection.dataSetIds && { dataSetIds: contextSelection.dataSetIds }),
-          ...(contextSelection.dataSetIds == null && { metadata: dataSetMetadata }),
-          withCDN,
-        },
-        rerunHint(),
-        spinner
-      )
+      await assertUploadFunds(synapse, bytes, { ...costOptions, pieceCount }, rerunHint(), spinner)
       spinner.stop(`${pc.green('✓')} Account can pay for this backup`)
     }
     // Before the listing, so an empty account fails fast; the listed total is checked below.
-    await checkFunds(packTargetBytes)
+    await checkFunds(packTargetBytes, 1)
 
     // State is scoped per network AND owner, rows and staging files alike:
     // two wallets on one machine must not resume or sweep each other's work.
@@ -421,12 +416,12 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
         gcs != null && gcsFetch != null ? await registerListing(db, sourceArg, gcs, gcsFetch, groupKeyId) : 0
       cliLog.line(`Registered ${cids.length + objects} item(s) from ${sourceArg} (state: ${db.path})`)
       cliLog.flush()
-      const pendingBytes = db.uncommittedSourceBytes(MAX_UPLOAD_BYTES)
-      if (pendingBytes > 0) {
-        cliLog.line(`${formatFileSize(pendingBytes)} to back up`)
+      const pending = db.uncommittedSources(MAX_UPLOAD_BYTES, packTargetBytes)
+      if (pending.bytes > 0) {
+        cliLog.line(`${formatFileSize(pending.bytes)} to back up`)
         cliLog.flush()
       }
-      if (pendingBytes > packTargetBytes) await checkFunds(pendingBytes)
+      if (pending.bytes > packTargetBytes) await checkFunds(pending.bytes, pending.pieces)
 
       const summary = await runMigrate(db, {
         synapse,

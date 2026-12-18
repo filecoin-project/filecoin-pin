@@ -54,24 +54,24 @@ vi.mock('../../common/upload-flow.js', () => ({
   }),
   displayUploadResults: vi.fn(),
   performAutoFunding: vi.fn(),
-  estimateUploadCost: vi.fn().mockResolvedValue({
-    requestedCopies: 2,
-    newDataSetCount: 0,
-    costs: {
-      rates: { perEpoch: 100n, perMonth: 3000n },
-      fees: { total: 500n },
-      lockups: { total: 90000n },
-      depositNeeded: 0n,
-      needsFwssMaxApproval: false,
-      ready: true,
-    },
-  }),
   displayDryRunEstimate: vi.fn(),
 }))
 vi.mock('../../core/payments/index.js', async () => {
   const actual = await vi.importActual<typeof import('../../core/payments/index.js')>('../../core/payments/index.js')
   return {
     ...actual,
+    estimateUploadCost: vi.fn().mockResolvedValue({
+      requestedCopies: 2,
+      newDataSetCount: 0,
+      costs: {
+        rates: { perEpoch: 100n, perMonth: 3000n },
+        fees: { total: 500n },
+        lockups: { total: 90000n },
+        depositNeeded: 0n,
+        needsFwssMaxApproval: false,
+        ready: true,
+      },
+    }),
     checkFILBalance: vi.fn().mockResolvedValue({
       balance: 1000000000000000000n,
       isCalibnet: true,
@@ -589,7 +589,7 @@ describe('CAR Import', () => {
         copies: 3,
       })
 
-      const { estimateUploadCost } = await import('../../common/upload-flow.js')
+      const { estimateUploadCost } = await import('../../core/payments/index.js')
       expect(vi.mocked(estimateUploadCost)).toHaveBeenCalledWith(
         expect.anything(),
         expect.any(Number),
@@ -609,7 +609,7 @@ describe('CAR Import', () => {
         providerIds: ['7', '8'],
       })
 
-      const { estimateUploadCost } = await import('../../common/upload-flow.js')
+      const { estimateUploadCost } = await import('../../core/payments/index.js')
       expect(vi.mocked(estimateUploadCost)).toHaveBeenCalledWith(
         expect.anything(),
         expect.any(Number),
@@ -629,7 +629,7 @@ describe('CAR Import', () => {
         dataSetIds: ['123', '456'],
       })
 
-      const { estimateUploadCost } = await import('../../common/upload-flow.js')
+      const { estimateUploadCost } = await import('../../core/payments/index.js')
       expect(vi.mocked(estimateUploadCost)).toHaveBeenCalledWith(
         expect.anything(),
         expect.any(Number),
@@ -649,7 +649,7 @@ describe('CAR Import', () => {
         egressProvider: 'none',
       })
 
-      const { estimateUploadCost } = await import('../../common/upload-flow.js')
+      const { estimateUploadCost } = await import('../../core/payments/index.js')
       expect(vi.mocked(estimateUploadCost)).toHaveBeenCalledWith(
         expect.anything(),
         expect.any(Number),

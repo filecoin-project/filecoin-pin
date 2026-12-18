@@ -19,8 +19,13 @@ import pc from 'picocolors'
 import type { Logger } from 'pino'
 import { listDataSets, resolveDataSetIdsByMetadata } from '../core/data-set/index.js'
 import type { DataSetSummary } from '../core/data-set/types.js'
-import { resolveIpfsIndexedMetadata } from '../core/metadata/index.js'
-import { DEFAULT_LOCKUP_DAYS, type PaymentCapacityCheck } from '../core/payments/index.js'
+import {
+  DEFAULT_LOCKUP_DAYS,
+  type EstimateUploadCostOptions,
+  type PaymentCapacityCheck,
+  type UploadCostEstimate,
+  USDFC_DECIMALS,
+} from '../core/payments/index.js'
 import { APPLICATION_SOURCE, DEFAULT_COPIES, DEFAULT_DATA_SET_METADATA } from '../core/synapse/constants.js'
 import {
   checkUploadReadiness,
@@ -574,19 +579,19 @@ export async function performAutoFunding(
  * @param synapse - Initialized Synapse instance
  * @param fileSize - Size of file to upload in bytes (use 0 for minimum setup check)
  * @param spinner - Optional spinner for progress
- * @param options - Optional configuration
- * @param options.suppressSuggestions - If true, don't display suggestion warnings
+ * @param costOptions - Copies, targets and piece count of the upload, so the check prices what will run
  * @returns Resolves if validation passes, throws if not
  */
 export async function validatePaymentSetup(
   synapse: Synapse,
   fileSize: number,
   spinner?: Spinner,
-  options?: { suppressSuggestions?: boolean }
+  costOptions: EstimateUploadCostOptions = {}
 ): Promise<void> {
   const readiness = await checkUploadReadiness({
     synapse,
     fileSize,
+    costOptions,
     onProgress: (event) => {
       if (!spinner) return
 
@@ -614,7 +619,7 @@ export async function validatePaymentSetup(
       }
     },
   })
-  const { validation, allowances, capacity, suggestions } = readiness
+  const { validation, allowances, capacity } = readiness
 
   if (!validation.isValid) {
     const errorMsg = validation.errorMessage ?? 'Payment setup required'
@@ -659,18 +664,8 @@ export async function validatePaymentSetup(
     throw new CliFatal('Insufficient payment capacity')
   }
 
-  // Show warning if suggestions exist (even if upload is possible)
-  if (suggestions.length > 0 && capacity?.canUpload && !options?.suppressSuggestions) {
-    spinner?.stop(`${pc.yellow('⚠')} Payment capacity check passed with warnings`)
-    log.line(pc.bold('Suggestions:'))
-    suggestions.forEach((suggestion) => {
-      log.indent(`• ${suggestion}`)
-    })
-    log.flush()
-  } else if (fileSize === 0) {
-    // Different message based on whether this is minimum setup (fileSize=0) or actual capacity check
-    // Note: 0.06 USDFC is the floor price, but with 10% buffer, ~0.066 USDFC is actually required
-    spinner?.stop(`${pc.green('✓')} Minimum payment setup verified (~0.066 USDFC required)`)
+  if (fileSize === 0) {
+    spinner?.stop(`${pc.green('✓')} Payment setup verified`)
   } else {
     spinner?.stop(`${pc.green('✓')} Payment capacity verified for ${formatFileSize(fileSize)}`)
   }
@@ -682,12 +677,10 @@ export async function validatePaymentSetup(
 function displayPaymentIssues(capacityCheck: PaymentCapacityCheck, fileSize: number, spinner?: Spinner): void {
   spinner?.stop(`${pc.red('✗')} Insufficient deposit for this file`)
   log.line(pc.bold('File Requirements:'))
-  if (fileSize === 0) {
-    log.indent(`File size: ${formatFileSize(fileSize)} (${capacityCheck.storageTiB.toFixed(4)} TiB)`)
-  }
+  log.indent(`File size: ${formatFileSize(fileSize)} (${capacityCheck.storageTiB.toFixed(4)} TiB)`)
   log.indent(`Storage cost: ${formatUSDFC(capacityCheck.required.rateAllowance)} USDFC/epoch`)
   log.indent(
-    `Required deposit: ${formatUSDFC(capacityCheck.required.lockupAllowance + capacityCheck.required.lockupAllowance / 10n)} USDFC ${pc.gray(`(includes ${DEFAULT_LOCKUP_DAYS}-day safety reserve)`)}`
+    `Required deposit: ${formatUSDFC(capacityCheck.required.lockupAllowance)} USDFC ${pc.gray(`(includes ${DEFAULT_LOCKUP_DAYS}-day safety reserve)`)}`
   )
   log.line('')
 
@@ -697,38 +690,13 @@ function displayPaymentIssues(capacityCheck: PaymentCapacityCheck, fileSize: num
   })
   log.line('')
 
-  // Calculate suggested deposit
-  const suggestedDeposit = capacityCheck.issues.insufficientDeposit
-    ? formatUSDFC(capacityCheck.issues.insufficientDeposit)
-    : '0'
+  // Rounded up to whole USDFC: existing storage keeps charging between the deposit and the re-run.
+  const oneUsdfc = 10n ** BigInt(USDFC_DECIMALS)
+  const suggestedDeposit = ((capacityCheck.issues.insufficientDeposit ?? 0n) + oneUsdfc - 1n) / oneUsdfc
 
   log.line(`${pc.yellow('⚠')} To fix this, run:`)
-  log.indent(pc.cyan(`filecoin-pin payments setup --deposit ${suggestedDeposit} --auto`))
+  log.indent(pc.cyan(`filecoin-pin payments deposit --amount ${suggestedDeposit}`))
   log.flush()
-}
-
-export interface EstimateUploadCostOptions {
-  /** Number of storage copies to create. Ignored if `providerIds`/`dataSetIds` are set. */
-  copies?: number
-  /** Specific provider IDs to target. Determines copy count when set. */
-  providerIds?: bigint[]
-  /** Specific existing data set IDs to target. Determines copy count when set. */
-  dataSetIds?: bigint[]
-  /** Data set metadata used to match/create contexts. */
-  metadata?: Record<string, string>
-  /** Whether CDN (FilBeam) is enabled for the upload. */
-  withCDN?: boolean
-  /** Inject `withIPFSIndexing` when matching or creating contexts (default true). */
-  ipfsIndexing?: boolean
-}
-
-export interface UploadCostEstimate {
-  /** Number of copies the estimate was computed for. */
-  requestedCopies: number
-  /** How many of those copies would create a new data set. */
-  newDataSetCount: number
-  /** Aggregated cost breakdown across all copies. */
-  costs: UploadCosts
 }
 
 /**
@@ -743,43 +711,6 @@ export interface UploadDryRunResult {
   requestedCopies: number
   newDataSetCount: number
   costs: UploadCosts
-}
-
-/**
- * Estimate the cost of an upload without submitting any transaction.
- *
- * Resolves contexts via `createContexts()` using the same selectors the real
- * upload would use, then aggregates costs across all of them with
- * `calculateMultiContextCosts()`. That function sums per-context lockup/fees
- * while computing account-level debt/runway/buffer exactly once; calling the
- * single-context `getUploadCosts()` once per copy and summing the results
- * would double-count those account-level terms.
- *
- * @param synapse - Initialized Synapse instance (read-only auth is sufficient)
- * @param fileSize - Size of the data to upload, in bytes
- * @param options - Copy count / targeting / metadata, mirroring the real upload's selectors
- */
-export async function estimateUploadCost(
-  synapse: Synapse,
-  fileSize: number,
-  options: EstimateUploadCostOptions
-): Promise<UploadCostEstimate> {
-  const requestedCopies = options.providerIds?.length ?? options.dataSetIds?.length ?? options.copies ?? DEFAULT_COPIES
-
-  const resolvedMetadata = resolveIpfsIndexedMetadata(options.metadata, options.dataSetIds, options.ipfsIndexing)
-
-  const contexts = await synapse.storage.createContexts({
-    copies: requestedCopies,
-    ...(options.providerIds && { providerIds: options.providerIds }),
-    ...(options.dataSetIds && { dataSetIds: options.dataSetIds }),
-    metadata: resolvedMetadata,
-    ...(options.withCDN && { withCDN: options.withCDN }),
-  })
-
-  const newDataSetCount = contexts.filter((context) => context.dataSetId == null).length
-  const costs = await synapse.storage.calculateMultiContextCosts(contexts, { pieceSizes: [BigInt(fileSize)] })
-
-  return { requestedCopies, newDataSetCount, costs }
 }
 
 /**
