@@ -1040,7 +1040,7 @@ describe('MigrationDB object sources', () => {
         const db = new MigrationDB(join(dir, 'migrate.db'), scope)
         const before = db.sources()
         expect(() => db.addSources([obj('new.pdf')])).toThrow(encryptedRefusal)
-        expect(() => db.assertSourceMode(undefined, true)).toThrow(encryptedRefusal)
+        expect(() => db.assertSourceMode(undefined, { staging: true })).toThrow(encryptedRefusal)
         expect(db.sources()).toEqual(before)
         db.addSources([obj('new.pdf')], KEY_A)
         db.close()

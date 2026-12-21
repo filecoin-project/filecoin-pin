@@ -272,7 +272,7 @@ export async function registerListing(
   isPrivate = false
 ): Promise<number> {
   // Up front: a resumed listing can come back empty, and `stage` holds every object to the recorded mode.
-  db.recordSourceMode(groupKeyId, isPrivate)
+  db.recordSourceMode(groupKeyId, { private: isPrivate })
   const cursor = db.listingCursor()
   if (cursor != null) cliLog.line(`Resuming the interrupted listing of ${sourceArg} at ${cursor}`)
   for await (const page of listGcsObjects(gcs, fetchFn, cursor)) db.addSources(page, groupKeyId)

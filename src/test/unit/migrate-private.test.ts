@@ -75,11 +75,11 @@ describe('backup --private', () => {
   it('refuses to continue a source in the other visibility', () => {
     const db = new MigrationDB(':memory:', 'test:0xabc:gs://bk/')
     try {
-      db.recordSourceMode(GROUP_KEY, true)
+      db.recordSourceMode(GROUP_KEY, { private: true })
       db.addSources([{ url: 'gs://bk/a', size: 1, generation: 'g1', crc32c: null }], GROUP_KEY)
       db.addCids(['bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'])
-      expect(() => db.recordSourceMode(GROUP_KEY, false)).toThrow('--private')
-      expect(() => db.recordSourceMode(GROUP_KEY, true)).not.toThrow()
+      expect(() => db.recordSourceMode(GROUP_KEY, { private: false })).toThrow('--private')
+      expect(() => db.recordSourceMode(GROUP_KEY, { private: true })).not.toThrow()
     } finally {
       db.close()
     }

@@ -317,8 +317,12 @@ export class MigrationDB {
   /**
    * Throws if the scope has staged work under another group key or the other `--encrypt` mode.
    * `staging` also refuses a scope with nothing staged yet: the mode it was registered in is the one to stage in.
+   * `private` is `--private`; left out, the recorded visibility is not compared.
    */
-  assertSourceMode(groupKeyId?: string, staging = false, isPrivate?: boolean): void {
+  assertSourceMode(
+    groupKeyId?: string,
+    { staging = false, private: isPrivate }: { staging?: boolean; private?: boolean } = {}
+  ): void {
     const other = this.#db
       .prepare(
         `SELECT group_key_id, private FROM source_modes
@@ -343,8 +347,8 @@ export class MigrationDB {
    * Record the mode this run lists the scope in and relabel the objects already registered.
    * Throws as `assertSourceMode` does: only a scope with nothing staged changes mode.
    */
-  recordSourceMode(groupKeyId?: string, isPrivate = false): void {
-    this.assertSourceMode(groupKeyId, false, isPrivate)
+  recordSourceMode(groupKeyId?: string, { private: isPrivate = false }: { private?: boolean } = {}): void {
+    this.assertSourceMode(groupKeyId, { private: isPrivate })
     this.#transaction(() => this.#setSourceMode(groupKeyId, isPrivate))
   }
 
