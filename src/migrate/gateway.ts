@@ -6,8 +6,9 @@
  * hash-checks every block and walks the DAG for completeness before the
  * bytes count as migrated.
  *
- * No deadline is set here: undici's header and body timeouts (300 s each)
- * bound a stalled gateway and surface as `source_gateway_timeout`.
+ * Undici's header and body timeouts (300 s each) bound idle waits. During
+ * verification, verify-car.ts also detects trickles that keep a body open.
+ * Both surface as `source_gateway_timeout`. There is no total time limit.
  */
 
 import { buildCarUrl, CAR_ACCEPT } from './car-url.js'
