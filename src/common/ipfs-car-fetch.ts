@@ -292,7 +292,7 @@ export async function fetchVerifiedCar(
 }
 
 /** Pass the body through, failing once it exceeds `maxBytes` or sends nothing for {@link BODY_IDLE_TIMEOUT_MS}. */
-function guardBody(controller: AbortController, maxBytes: number): Transform {
+export function guardBody(controller: AbortController, maxBytes: number): Transform {
   let total = 0
   let timer: NodeJS.Timeout | undefined
   const guard = new Transform({
