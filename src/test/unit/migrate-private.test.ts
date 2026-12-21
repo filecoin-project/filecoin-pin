@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { deriveGroupKey, type WriteTarget, writeTarget } from '@filoz/keysmith'
 import { CarIndexedReader, CarReader } from '@ipld/car'
@@ -42,10 +42,19 @@ describe('backup --private', () => {
     const bin: PackedBin = { memberCids: members.map((m) => m.cid).sort(), totalRawSize: 0 }
     const paths = new Map(members.map((m) => [m.cid, m.path]))
     let staged = 0
-    const built = await sealedBinBuilder(target)(bin, dir, paths, (d) => (staged += d))
+    let peak = 0
+    const built = await sealedBinBuilder(target)(bin, dir, paths, (d) => {
+      staged += d
+      peak = Math.max(peak, staged)
+    })
 
     const sealed = await readFile(built.filePath)
     expect(staged).toBe(sealed.length)
+    // Never a plain pack beside the sealed one: --max-staged-bytes leaves room for one assembly.
+    expect(peak).toBe(sealed.length)
+    expect((await readdir(dir)).sort()).toEqual(
+      [built.filePath, ...members.map((m) => m.path)].map((f) => basename(f)).sort()
+    )
     expect(built.assembledBytes).toBe(sealed.length)
     const [root, ...rest] = await (await CarReader.fromBytes(sealed)).getRoots()
     if (root == null || rest.length > 0) throw new Error('expected exactly one root')
@@ -60,6 +69,18 @@ describe('backup --private', () => {
     } finally {
       await blocks.close()
     }
+  })
+
+  it('returns its bytes to the budget when the sealed file cannot be written', async () => {
+    const only = await member('a')
+    const bin: PackedBin = { memberCids: [only.cid], totalRawSize: 0 }
+    let staged = 0
+    // A file where the sealed CAR's directory should be.
+    const build = sealedBinBuilder(target)(bin, only.path, new Map([[only.cid, only.path]]), (d) => {
+      staged += d
+    })
+    await expect(build).rejects.toThrow()
+    expect(staged).toBe(0)
   })
 
   it('implies --encrypt and takes one copy', () => {

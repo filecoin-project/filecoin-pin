@@ -25,7 +25,6 @@ import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, rename, unlink } from 'node:fs/promises'
 import path from 'node:path'
-import { Readable } from 'node:stream'
 import type { WriteTarget } from '@filoz/keysmith'
 import { hasher } from '@filoz/synapse-core/piece'
 import { SIZE_CONSTANTS } from '@filoz/synapse-sdk'
@@ -392,13 +391,12 @@ export async function runPackCars(
   return summary
 }
 
-async function buildOneBin(
+/** The bin's members in order, each opened from its staged file. */
+function binMembers(
   bin: PackedBin,
-  carStore: string,
-  memberPaths: Map<string, string>,
-  onBytes?: (delta: number) => void
-): Promise<{ pieceCid: string; assembledBytes: number; sha256: string; filePath: string }> {
-  const members = bin.memberCids.map((cid) => {
+  memberPaths: Map<string, string>
+): Array<{ cid: string; open(): AsyncIterable<Uint8Array> }> {
+  return bin.memberCids.map((cid) => {
     const memberPath = memberPaths.get(cid)
     if (memberPath == null) {
       throw new Error(`member ${cid} has no staged CAR file`)
@@ -408,6 +406,15 @@ async function buildOneBin(
       open: () => createReadStream(memberPath),
     }
   })
+}
+
+async function buildOneBin(
+  bin: PackedBin,
+  carStore: string,
+  memberPaths: Map<string, string>,
+  onBytes?: (delta: number) => void
+): Promise<{ pieceCid: string; assembledBytes: number; sha256: string; filePath: string }> {
+  const members = binMembers(bin, memberPaths)
 
   const tmpPath = path.join(carStore, `pack-${process.pid}-${Date.now()}.car`)
   const file = createFileSink(tmpPath)
@@ -439,24 +446,56 @@ async function buildOneBin(
 }
 
 /**
- * `--private`: a builder that seals each assembled pack under one fresh key of `target` and wraps
- * the envelope as a single-root `encrypted.fee` CAR, the only shape a private data set accepts.
+ * `--private`: a builder that seals each pack under one fresh key of `target` and wraps the
+ * envelope as a single-root `encrypted.fee` CAR, the only shape a private data set accepts.
+ *
+ * The pack is never written in the clear: it is assembled twice from the member files, once to
+ * learn the length the envelope commits to and once streamed through encryption into the sealed
+ * file. So a bin holds its members and one sealed copy on disk, as a plain bin holds its members
+ * and one pack, and the sealed bytes count against the budget as they are written.
  */
-export function sealedBinBuilder(target: WriteTarget, inner: BinBuilder = buildOneBin): BinBuilder {
+export function sealedBinBuilder(target: WriteTarget): BinBuilder {
   return async (bin, carStore, memberPaths, onBytes) => {
-    const pack = await inner(bin, carStore, memberPaths, onBytes)
+    const members = binMembers(bin, memberPaths)
+    const discard: WritableStreamWithLength = { write: async () => undefined, end: async () => undefined }
+    const { assembledBytes: contentLength } = await assembleMultiRootCar(members, discard)
+
     const key = newPieceKey(target)
+    let counted = 0
+    const count = (delta: number): void => {
+      counted += delta
+      onBytes?.(delta)
+    }
+    const counter = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        count(chunk.length)
+        controller.enqueue(chunk)
+      },
+    })
+    const pack = new TransformStream<Uint8Array, Uint8Array>()
+    const packWriter = pack.writable.getWriter()
+    const assembling = assembleMultiRootCar(members, {
+      write: (chunk) => packWriter.write(chunk),
+      end: () => packWriter.close(),
+    })
+    // Observed below; a failed seal must not leave this rejection unhandled meanwhile.
+    assembling.catch(() => undefined)
     let sealedPath: string | undefined
     try {
-      const envelope = (Readable.toWeb(createReadStream(pack.filePath)) as ReadableStream<Uint8Array>).pipeThrough(
-        fee.encrypt({
-          cek: key.cek,
-          contentLength: pack.assembledBytes,
-          contentType: CAR_CONTENT_TYPE,
-          appMetadata: key.appMetadata,
-        })
-      )
-      sealedPath = (await createCarFromStream(envelope, ENCRYPTED_FILE_NAME, { tempDir: carStore })).carPath
+      const envelope = pack.readable
+        .pipeThrough(
+          fee.encrypt({ cek: key.cek, contentLength, contentType: CAR_CONTENT_TYPE, appMetadata: key.appMetadata })
+        )
+        .pipeThrough(counter)
+      const [car] = await Promise.all([
+        createCarFromStream(envelope, ENCRYPTED_FILE_NAME, { tempDir: carStore }),
+        // Without this a failed assembly would leave the importer waiting on a stream that never ends.
+        assembling.catch(async (err) => {
+          await packWriter.abort(err).catch(() => undefined)
+          throw err
+        }),
+      ])
+      sealedPath = car.carPath
       const pieceHasher = hasher()
       const sha = createHash('sha256')
       let assembledBytes = 0
@@ -465,15 +504,18 @@ export function sealedBinBuilder(target: WriteTarget, inner: BinBuilder = buildO
         sha.update(chunk)
         assembledBytes += chunk.length
       }
+      // The CAR framing around the envelope, which only the finished file shows.
+      count(assembledBytes - counted)
       const pieceCid = pieceHasher.finalize().toString()
       const filePath = path.join(carStore, `${pieceCid}.car`)
       await rename(sealedPath, filePath)
-      onBytes?.(assembledBytes)
-      if (await unlinkGone(pack.filePath)) onBytes?.(-pack.assembledBytes)
       return { pieceCid, assembledBytes, sha256: sha.digest('hex'), filePath }
     } catch (err) {
-      if (sealedPath != null) await unlinkGone(sealedPath)
-      if (await unlinkGone(pack.filePath)) onBytes?.(-pack.assembledBytes)
+      // Stop the assembly and let it close its member files before the caller retries.
+      await packWriter.abort(err).catch(() => undefined)
+      await assembling.catch(() => undefined)
+      // A failed createCarFromStream has already removed its own file.
+      if (sealedPath == null || (await unlinkGone(sealedPath))) onBytes?.(-counted)
       throw err
     } finally {
       key.cek.fill(0)
