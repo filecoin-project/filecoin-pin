@@ -379,8 +379,12 @@ export class MigrationDB {
   /**
    * Throws if the scope has staged work under another group key or the other `--encrypt` mode.
    * `staging` also refuses a scope with nothing staged yet: the mode it was registered in is the one to stage in.
+   * `private` is `--private`; left out, the recorded visibility is not compared.
    */
-  assertSourceMode(groupKeyId?: string, staging = false, isPrivate?: boolean): void {
+  assertSourceMode(
+    groupKeyId?: string,
+    { staging = false, private: isPrivate }: { staging?: boolean; private?: boolean } = {}
+  ): void {
     const other = this.#db
       .prepare(
         `SELECT group_key_id, private FROM source_modes
@@ -405,8 +409,8 @@ export class MigrationDB {
    * Record the mode this run lists the scope in and relabel the objects already registered.
    * Throws as `assertSourceMode` does: only a scope with nothing staged changes mode.
    */
-  recordSourceMode(groupKeyId?: string, isPrivate = false): void {
-    this.assertSourceMode(groupKeyId, false, isPrivate)
+  recordSourceMode(groupKeyId?: string, { private: isPrivate = false }: { private?: boolean } = {}): void {
+    this.assertSourceMode(groupKeyId, { private: isPrivate })
     this.#transaction(() => this.#setSourceMode(groupKeyId, isPrivate))
   }
 
@@ -504,6 +508,23 @@ export class MigrationDB {
            AND NOT EXISTS (SELECT 1 FROM sources o WHERE o.scope = pieces.scope AND o.cid = pieces.cid)`
       )
       .run(this.scope, cid, cid)
+  }
+
+  /** Bytes of listed objects with no copy committed at their current generation, skipping any over `maxBytes`. */
+  uncommittedSourceBytes(maxBytes: number): number {
+    const row = this.#db
+      .prepare(
+        `SELECT COALESCE(SUM(s.size), 0) AS n FROM sources s
+         WHERE s.scope = ? AND s.size <= ? AND NOT (
+           s.generation IS s.cid_generation AND EXISTS (
+             SELECT 1 FROM sub_piece_members m
+             JOIN uploads u ON u.scope = m.scope AND u.sub_piece_cid = m.sub_piece_cid
+             WHERE m.scope = s.scope AND m.member_cid = s.cid AND u.role = 'primary' AND u.status = 'committed'
+           )
+         )`
+      )
+      .get(this.scope, maxBytes)
+    return Number((row as { n: number }).n)
   }
 
   sourceSize(url: string): number {

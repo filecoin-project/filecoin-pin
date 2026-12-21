@@ -25,7 +25,6 @@ import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, rename, unlink } from 'node:fs/promises'
 import path from 'node:path'
-import { Readable } from 'node:stream'
 import type { WriteTarget } from '@filoz/keysmith'
 import { hasher } from '@filoz/synapse-core/piece'
 import { SIZE_CONSTANTS } from '@filoz/synapse-sdk'
@@ -50,7 +49,7 @@ export const DEFAULT_PACK_TARGET_BYTES = 1000n * 1024n * 1024n
 /** The SDK's per-piece upload cap: 1016 MiB in synapse-core 0.10.0, 64 GiB padded from 0.10.1. */
 export const MAX_UPLOAD_BYTES = SIZE_CONSTANTS.MAX_UPLOAD_SIZE
 
-/** The SDK's per-piece upload floor (127 bytes): a smaller piece is rejected at store time. */
+/** The SDK's per-piece upload floor (1 byte from synapse-core 0.13). */
 export const MIN_UPLOAD_BYTES = SIZE_CONSTANTS.MIN_UPLOAD_SIZE
 
 /** Roots per multi-root CAR: ~41 header bytes each, far under go-car's 32 MiB header limit. */
@@ -100,7 +99,7 @@ const unlinkGone = (filePath: string): Promise<boolean> =>
 export function planBins(
   pieces: PackPlanInput[],
   targetSizeBytes: number
-): { bins: PackedBin[]; solo: PackPlanInput[]; deferred: PackPlanInput[] } {
+): { bins: PackedBin[]; solo: PackPlanInput[] } {
   if (targetSizeBytes < MIN_UPLOAD_BYTES) {
     throw new Error(`pack target size must be at least ${MIN_UPLOAD_BYTES} bytes (got ${targetSizeBytes})`)
   }
@@ -142,36 +141,12 @@ export function planBins(
       bins.push({ pieces: [piece], used: piece.rawSize })
     }
   }
-  // A bin under the upload floor cannot ship on its own. Fold it into the
-  // smallest other bin that stays under the per-piece cap: first-fit already
-  // filled every earlier bin past the target, so the target cannot be the
-  // bound here. With no other bin its members wait for company.
-  const deferred: PackPlanInput[] = []
-  for (;;) {
-    const byUsed = [...bins].sort((a, b) => a.used - b.used)
-    const small = byUsed.find((b) => b.used < MIN_UPLOAD_BYTES)
-    if (small == null) break
-    bins.splice(bins.indexOf(small), 1)
-    const host = byUsed.find(
-      (b) =>
-        b !== small &&
-        b.used + small.used <= MAX_UPLOAD_BYTES &&
-        b.pieces.length + small.pieces.length <= MAX_BIN_MEMBERS
-    )
-    if (host == null) {
-      deferred.push(...small.pieces)
-      continue
-    }
-    host.pieces.push(...small.pieces)
-    host.used += small.used
-  }
   return {
     bins: bins.map((b) => ({
       memberCids: b.pieces.map((p) => p.cid).sort(compareCidBytes),
       totalRawSize: b.used,
     })),
     solo,
-    deferred,
   }
 }
 
@@ -273,11 +248,6 @@ export interface PackCarsOptions {
   onBytesStaged?: ((delta: number) => void) | undefined
   /** Byte-accounting hook fired as each member file is deleted post-record. */
   onMemberEvicted?: ((bytes: number) => void) | undefined
-  /**
-   * No more members will arrive. Members too small to ship on their own,
-   * which an earlier pass left waiting for company, fail now instead.
-   */
-  final?: boolean | undefined
 }
 
 export interface PackCarsSummary {
@@ -333,23 +303,7 @@ export async function runPackCars(
   const inputsForBuild: PackPlanInput[] = free
     .filter((p) => p.memberCarPath != null)
     .map((p) => ({ cid: p.cid, rawSize: p.rawSize ?? 0 }))
-  const { bins, solo, deferred } = planBins(inputsForBuild, target)
-  if (opts.final) {
-    for (const p of deferred) {
-      // Nothing else is coming to share a piece with them, and a piece under
-      // the floor is rejected at store time.
-      log.message(
-        `! ${p.cid} (${p.rawSize} bytes) is under the ${MIN_UPLOAD_BYTES}-byte upload floor and nothing is left to pack it with; not backed up`
-      )
-      db.recordPieceFailure(
-        p.cid,
-        `piece would be ${p.rawSize} bytes, under the ${MIN_UPLOAD_BYTES}-byte upload minimum; back it up in a list with other CIDs`,
-        'other'
-      )
-      const memberPath = memberPaths.get(p.cid)
-      if (memberPath != null && (await unlinkGone(memberPath))) opts.onMemberEvicted?.(p.rawSize)
-    }
-  }
+  const { bins, solo } = planBins(inputsForBuild, target)
 
   // A member too big to share a bin still ships as its own single-member piece,
   // as long as it fits one uploadable piece. Anything over the per-piece cap
@@ -390,15 +344,6 @@ export async function runPackCars(
         throw new Error(
           `assembled piece ${built.pieceCid} is ${built.assembledBytes} bytes, over the ${MAX_UPLOAD_BYTES}-byte cap; ` +
             `lower --pack-target-size`
-        )
-      }
-      // Planning weighs member CAR sizes; the assembled CAR shares one header,
-      // so a bin of tiny members can land under the floor even when its
-      // weight did not.
-      if (built.assembledBytes < MIN_UPLOAD_BYTES) {
-        await unlink(built.filePath).catch(() => undefined)
-        throw new Error(
-          `assembled piece ${built.pieceCid} is ${built.assembledBytes} bytes, under the ${MIN_UPLOAD_BYTES}-byte upload minimum`
         )
       }
       // One transaction inserts the piece row alongside its members. A crash
@@ -446,13 +391,12 @@ export async function runPackCars(
   return summary
 }
 
-export async function buildOneBin(
+/** The bin's members in order, each opened from its staged file. */
+function binMembers(
   bin: PackedBin,
-  carStore: string,
-  memberPaths: Map<string, string>,
-  onBytes?: (delta: number) => void
-): Promise<{ pieceCid: string; assembledBytes: number; sha256: string; filePath: string }> {
-  const members = bin.memberCids.map((cid) => {
+  memberPaths: Map<string, string>
+): Array<{ cid: string; open(): AsyncIterable<Uint8Array> }> {
+  return bin.memberCids.map((cid) => {
     const memberPath = memberPaths.get(cid)
     if (memberPath == null) {
       throw new Error(`member ${cid} has no staged CAR file`)
@@ -462,6 +406,15 @@ export async function buildOneBin(
       open: () => createReadStream(memberPath),
     }
   })
+}
+
+export async function buildOneBin(
+  bin: PackedBin,
+  carStore: string,
+  memberPaths: Map<string, string>,
+  onBytes?: (delta: number) => void
+): Promise<{ pieceCid: string; assembledBytes: number; sha256: string; filePath: string }> {
+  const members = binMembers(bin, memberPaths)
 
   const tmpPath = path.join(carStore, `pack-${process.pid}-${Date.now()}.car`)
   const file = createFileSink(tmpPath)
@@ -493,24 +446,56 @@ export async function buildOneBin(
 }
 
 /**
- * `--private`: a builder that seals each assembled pack under one fresh key of `target` and wraps
- * the envelope as a single-root `encrypted.fee` CAR, the only shape a private data set accepts.
+ * `--private`: a builder that seals each pack under one fresh key of `target` and wraps the
+ * envelope as a single-root `encrypted.fee` CAR, the only shape a private data set accepts.
+ *
+ * The pack is never written in the clear: it is assembled twice from the member files, once to
+ * learn the length the envelope commits to and once streamed through encryption into the sealed
+ * file. So a bin holds its members and one sealed copy on disk, as a plain bin holds its members
+ * and one pack, and the sealed bytes count against the budget as they are written.
  */
-export function sealedBinBuilder(target: WriteTarget, inner: BinBuilder = buildOneBin): BinBuilder {
+export function sealedBinBuilder(target: WriteTarget): BinBuilder {
   return async (bin, carStore, memberPaths, onBytes) => {
-    const pack = await inner(bin, carStore, memberPaths, onBytes)
+    const members = binMembers(bin, memberPaths)
+    const discard: WritableStreamWithLength = { write: async () => undefined, end: async () => undefined }
+    const { assembledBytes: contentLength } = await assembleMultiRootCar(members, discard)
+
     const key = newPieceKey(target)
+    let counted = 0
+    const count = (delta: number): void => {
+      counted += delta
+      onBytes?.(delta)
+    }
+    const counter = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        count(chunk.length)
+        controller.enqueue(chunk)
+      },
+    })
+    const pack = new TransformStream<Uint8Array, Uint8Array>()
+    const packWriter = pack.writable.getWriter()
+    const assembling = assembleMultiRootCar(members, {
+      write: (chunk) => packWriter.write(chunk),
+      end: () => packWriter.close(),
+    })
+    // Observed below; a failed seal must not leave this rejection unhandled meanwhile.
+    assembling.catch(() => undefined)
     let sealedPath: string | undefined
     try {
-      const envelope = (Readable.toWeb(createReadStream(pack.filePath)) as ReadableStream<Uint8Array>).pipeThrough(
-        fee.encrypt({
-          cek: key.cek,
-          contentLength: pack.assembledBytes,
-          contentType: CAR_CONTENT_TYPE,
-          appMetadata: key.appMetadata,
-        })
-      )
-      sealedPath = (await createCarFromStream(envelope, ENCRYPTED_FILE_NAME, { tempDir: carStore })).carPath
+      const envelope = pack.readable
+        .pipeThrough(
+          fee.encrypt({ cek: key.cek, contentLength, contentType: CAR_CONTENT_TYPE, appMetadata: key.appMetadata })
+        )
+        .pipeThrough(counter)
+      const [car] = await Promise.all([
+        createCarFromStream(envelope, ENCRYPTED_FILE_NAME, { tempDir: carStore }),
+        // Without this a failed assembly would leave the importer waiting on a stream that never ends.
+        assembling.catch(async (err) => {
+          await packWriter.abort(err).catch(() => undefined)
+          throw err
+        }),
+      ])
+      sealedPath = car.carPath
       const pieceHasher = hasher()
       const sha = createHash('sha256')
       let assembledBytes = 0
@@ -519,15 +504,18 @@ export function sealedBinBuilder(target: WriteTarget, inner: BinBuilder = buildO
         sha.update(chunk)
         assembledBytes += chunk.length
       }
+      // The CAR framing around the envelope, which only the finished file shows.
+      count(assembledBytes - counted)
       const pieceCid = pieceHasher.finalize().toString()
       const filePath = path.join(carStore, `${pieceCid}.car`)
       await rename(sealedPath, filePath)
-      onBytes?.(assembledBytes)
-      if (await unlinkGone(pack.filePath)) onBytes?.(-pack.assembledBytes)
       return { pieceCid, assembledBytes, sha256: sha.digest('hex'), filePath }
     } catch (err) {
-      if (sealedPath != null) await unlinkGone(sealedPath)
-      if (await unlinkGone(pack.filePath)) onBytes?.(-pack.assembledBytes)
+      // Stop the assembly and let it close its member files before the caller retries.
+      await packWriter.abort(err).catch(() => undefined)
+      await assembling.catch(() => undefined)
+      // A failed createCarFromStream has already removed its own file.
+      if (sealedPath == null || (await unlinkGone(sealedPath))) onBytes?.(-counted)
       throw err
     } finally {
       key.cek.fill(0)

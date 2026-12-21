@@ -10,13 +10,20 @@ import { rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import type { PieceMetadata } from '@filoz/keysmith'
+import {
+  type ClaimChain,
+  COMMITMENT_KEY,
+  type PieceMetadata,
+  scopeAuthorizationHeader,
+  type WriteTarget,
+} from '@filoz/keysmith'
 import { AddPiecesPermission, CreateDataSetPermission } from '@filoz/synapse-core/session-key'
 import { SIZE_CONSTANTS } from '@filoz/synapse-core/utils'
-import type { Synapse } from '@filoz/synapse-sdk'
+import type { PullAuthorization, Synapse } from '@filoz/synapse-sdk'
 import pc from 'picocolors'
 import type { Logger } from 'pino'
 import type { Hex } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
 import { CliFatal, EXIT_CODE_INCOMPLETE, isCliFatal, isCliIncomplete } from '../common/cli-errors.js'
 import { ENCRYPTED_FILE_NAME, encryptPath } from '../common/encryption.js'
 import { assertUploadFunds, estimateInputBytes, rerunHint } from '../common/funds-preflight.js'
@@ -27,6 +34,7 @@ import {
   newPieceKey,
   OWNER_WALLET_REQUIRED,
   type OwnerGroupKey,
+  type OwnerSigner,
   ownerGroupKey,
   ownerSigner,
   READ_KEY,
@@ -34,7 +42,7 @@ import {
 } from '../common/group-key.js'
 import { grantGroupKey, loadGroupKeyGrants } from '../common/group-key-grant.js'
 import { describeLockupShortfall } from '../common/lockup-error.js'
-import { type CreatedShare, createShare, type ShareMode } from '../common/share-link.js'
+import { type CreatedShare, createShare, pieceClaim, type ShareMode, type ShareSender } from '../common/share-link.js'
 import {
   displayDryRunEstimate,
   displayUploadResults,
@@ -57,6 +65,7 @@ import { getClientAddress, initializeSynapse, isSessionKeyMode } from '../core/s
 import { cleanupTempCar, createCarFromPath } from '../core/unixfs/index.js'
 import { getNetworkSlug } from '../core/upload/index.js'
 import { createLogger } from '../logger.js'
+import { privateUploadsByDefault } from '../login/settings-file.js'
 import { noIpfsShare, printShare, shareReminder, shareSender } from '../share/get-share-link.js'
 import { parseCLIAuth, parseContextSelectionOptions } from '../utils/cli-auth.js'
 import { cancel, createSpinner, formatFileSize, intro, outro } from '../utils/cli-helpers.js'
@@ -114,6 +123,44 @@ async function copyServiceUrls(synapse: Synapse, copies: readonly { providerId: 
   return providers.flatMap((provider) => provider?.pdp?.serviceURL ?? [])
 }
 
+/** How long the claim behind a private upload's pull grants lasts: one `add` run, however long it takes. */
+const PULL_CLAIM_SECONDS = 24 * 3600
+/** How long each pull grant lives, in seconds. */
+const PULL_GRANT_LIFETIME = 240
+
+/**
+ * Returns the `Authorization` header for secondary providers' pull requests, which Curio passes on to the primary's
+ * `/download`. An `add` uploads one piece, and Synapse groups pulls by this function, so the claim names only that
+ * piece (`piece:<salt>`): the owner signs it as a root, and a session key delegates it from the Grant that covers the
+ * piece. A session Grant that allows no delegation (`--delegation-depth 0`) signs with its own chain instead, which
+ * reaches the Grant's whole group. Each call signs a fresh scope request, so a provider's retries never carry a stale one.
+ */
+async function pullGrants(
+  bearer: OwnerSigner,
+  sender: () => Promise<ShareSender>,
+  target: WriteTarget,
+  labels: PieceMetadata,
+  chainId: number,
+  grantChain: ClaimChain | undefined
+): Promise<PullAuthorization> {
+  let claim = grantChain
+  if (claim == null || (claim.links.at(-1)?.maxDepth ?? 0) >= 1) {
+    const from = await sender()
+    try {
+      const issued = await pieceClaim(from, target.ref, labels, bearer.address, {
+        chainId,
+        expires: Math.floor(Date.now() / 1000) + PULL_CLAIM_SECONDS,
+      })
+      issued.pieceKey.fill(0)
+      claim = issued.chain
+    } finally {
+      if ('grants' in from) for (const g of from.grants) g.key.fill(0)
+    }
+  }
+  const chain = claim
+  return () => scopeAuthorizationHeader(bearer, chain, { expiresIn: PULL_GRANT_LIFETIME })
+}
+
 /**
  * The group key (and group) a session key writes under, from its Grants. A missing or invalid
  * Grant, or a group no Grant covers, throws before anything is packed or uploaded: never fall
@@ -127,6 +174,19 @@ async function sessionGroupKey(
 ): Promise<OwnerGroupKey> {
   const session = { sessionKey: sessionKey as Hex, walletAddress: getClientAddress(synapse) }
   return grantGroupKey(synapse, await loadGroupKeyGrants(session, synapse.chain.id), group, logger)
+}
+
+/**
+ * Whether one upload is private: `--private` or `--public` decides it, else the setting
+ * (`FILECOIN_PIN_UPLOADS`, or `login --private-uploads`). Without either flag or the setting, an upload is public.
+ *
+ * @throws When both flags are given.
+ */
+export function resolvePrivate(flags: { private?: boolean; public?: boolean }, privateByDefault: boolean): boolean {
+  if (flags.private === true && flags.public === true) throw new Error('Choose --private or --public, not both')
+  if (flags.private === true) return true
+  if (flags.public === true) return false
+  return privateByDefault
 }
 
 /**
@@ -151,6 +211,7 @@ export async function runAddFromCli(path: string, options: Record<string, any>):
       minRunwayDays: _minRunwayDays,
       maxBalance: _maxBalance,
       egressProvider: rawEgressProvider,
+      public: _public,
       ...addOptionsFromCli
     } = options
     const { pieceMetadata, dataSetMetadata } = resolveMetadataOptions(options, { includeErc8004: true })
@@ -160,6 +221,7 @@ export async function runAddFromCli(path: string, options: Record<string, any>):
     addOptions = {
       ...addOptionsFromCli,
       ...autoFundOptions,
+      private: resolvePrivate(options, privateUploadsByDefault()),
       filePath: path,
       egressProvider,
       ...(pieceMetadata && { pieceMetadata }),
@@ -215,6 +277,8 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
   const cleanupSignals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const
   // Declared here so the finally below zeroes its key on every exit path.
   let groupKey: OwnerGroupKey | undefined
+  // A private upload's secondary copies pull from the primary's /download with a grant: who signs it, and for whom.
+  let pull: { bearer: OwnerSigner; sender: () => Promise<ShareSender> } | undefined
 
   try {
     // Checked by keysmith's rules before any signature or upload.
@@ -298,10 +362,19 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
         spinner.start('Deriving the encryption key from the owner wallet...')
         groupKey = await ownerGroupKey(synapse, signer, logger, group)
         spinner.stop(`${pc.green('✓')} Encryption key derived`)
+        if (options.private === true) {
+          const commitment = groupKey.dataSetMetadata[COMMITMENT_KEY]
+          pull = { bearer: signer, sender: async () => ({ owner: signer, ...(commitment != null && { commitment }) }) }
+        }
       } else if ('sessionKey' in config && config.sessionKey != null) {
         spinner.start("Opening this session key's group key Grant...")
         groupKey = await sessionGroupKey(synapse, config.sessionKey, group, logger)
         spinner.stop(`${pc.green('✓')} Group key Grant opened`)
+        if (options.private === true)
+          pull = {
+            bearer: privateKeyToAccount(config.sessionKey as Hex),
+            sender: () => shareSender(config, synapse.chain.id),
+          }
       } else {
         // A plain Error, so the catch below prints it (a CliFatal is taken as already shown).
         throw new Error(OWNER_WALLET_REQUIRED)
@@ -493,6 +566,17 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
 
     // Upload to Synapse (SDK handles provider selection and multi-copy)
     const requestedCopies = uploadOptions.copies ?? DEFAULT_COPIES
+    // Only secondary copies pull. Signed now the piece's salt exists, so the claim reaches only this upload.
+    if (pull != null && groupKey != null && encryptedLabels != null && requestedCopies > 1) {
+      uploadOptions.pullAuthorization = await pullGrants(
+        pull.bearer,
+        pull.sender,
+        groupKey.target,
+        encryptedLabels,
+        synapse.chain.id,
+        groupKey.readClaim
+      )
+    }
     const uploadResult = await performUpload(synapse, carData, rootCid, uploadOptions)
 
     // Display results

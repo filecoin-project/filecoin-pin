@@ -1,3 +1,5 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CID } from 'multiformats/cid'
 import { sha256 } from 'multiformats/hashes/sha2'
@@ -6,8 +8,10 @@ import { migrateCommand } from '../../commands/migrate.js'
 import { MigrationDB } from '../../migrate/db.js'
 import {
   dedupeCids,
+  lockStaging,
   MIGRATE_DATA_SET_METADATA,
   normalizeMigrateOptions,
+  providerDownHint,
   registerListing,
   resolveMigratePaths,
 } from '../../migrate/migrate.js'
@@ -229,7 +233,47 @@ describe('registerListing', () => {
     const key = `0x${'aa'.repeat(16)}`
     expect(await registerListing(db, 'gs://b/', gcs, fakeListing(['a']).fetchFn, key)).toBe(2)
     expect(db.sources().map((s) => s.groupKeyId)).toEqual([key, key])
-    expect(() => db.assertSourceMode(key, true)).not.toThrow()
+    expect(() => db.assertSourceMode(key, { staging: true })).not.toThrow()
     db.close()
+  })
+})
+
+describe('lockStaging', () => {
+  it('lets one run at a time use a staging directory', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fp-lock-'))
+    try {
+      const release = lockStaging(dir)
+      expect(() => lockStaging(dir)).toThrow(`another backup is using ${dir}; wait for it to finish, then re-run`)
+      release()
+      lockStaging(dir)()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('is not blocked by the lock file a killed run left behind', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fp-lock-'))
+    try {
+      writeFileSync(join(dir, 'run.lock'), '')
+      lockStaging(dir)()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('providerDownHint', () => {
+  const down =
+    'StorageContext smartSelect failed: No endorsed provider available — all endorsed provider(s) failed health check - Provider 0x25f7 (ID: 9): 503 - '
+
+  it('tells the user how to pick providers when every default provider fails its health check', () => {
+    const msg = providerDownHint(down)
+    expect(msg.startsWith(down)).toBe(true)
+    expect(msg).toContain('filecoin-pin provider list')
+    expect(msg).toContain('--provider-id')
+  })
+
+  it('leaves other errors alone', () => {
+    expect(providerDownHint('insufficient funds')).toBe('insufficient funds')
   })
 })

@@ -13,6 +13,7 @@
 
 import {
   authorizationHeader,
+  type ClaimChain,
   deriveGroupKey,
   COMMITMENT_KEY as GROUP_KEY_COMMITMENT_KEY,
   groupPath,
@@ -96,7 +97,7 @@ export const READ_KEY = 'read'
 export const READ_RESTRICTED = 'restricted'
 
 /**
- * `read` is set only by `add --private`, never by `--data-set-metadata`, so no data set
+ * `read` is set only by `add --private` and `backup --private`, never by `--data-set-metadata`, so no data set
  * is created with a visibility the upload did not choose (such as restricted plaintext).
  */
 export function assertNoReadMetadata(dataSetMetadata: Record<string, string> | undefined): void {
@@ -123,6 +124,11 @@ export interface OwnerGroupKey {
   target: WriteTarget
   /** `foc/enc`, `foc/gkid` and `foc/kc`, carried by every data set the upload writes to. */
   dataSetMetadata: Record<string, string>
+  /**
+   * A session key's Grant chain, which reaches every piece it writes. A private upload's pull grants use it
+   * when the Grant allows no delegation, so a narrower claim for the piece can't be made.
+   */
+  readClaim?: ClaimChain
 }
 
 /**

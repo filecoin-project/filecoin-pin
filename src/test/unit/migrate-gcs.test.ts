@@ -34,13 +34,17 @@ import { GROUP_KEY, OWNER } from '../fixtures/group-key-grants.js'
 const adc = vi.hoisted(() => ({
   headers: { authorization: 'Bearer token' } as Record<string, string>,
   loadError: undefined as Error | undefined,
+  headersError: undefined as Error | undefined,
 }))
 vi.mock('google-auth-library', () => ({
   GoogleAuth: class {
     getClient = async () => {
       if (adc.loadError != null) throw adc.loadError
     }
-    getRequestHeaders = async () => new Headers(adc.headers)
+    getRequestHeaders = async () => {
+      if (adc.headersError != null) throw adc.headersError
+      return new Headers(adc.headers)
+    }
   },
 }))
 
@@ -260,6 +264,29 @@ describe('listGcsObjects', () => {
       expect((await listing).map((o) => o.url)).toEqual(['gs://bk/a'])
     } finally {
       vi.useRealTimers()
+    }
+  })
+
+  it('names the gcloud login when the saved Google login has expired', async () => {
+    // What google-auth-library throws for a revoked refresh token: an HTTP 400 answer.
+    adc.headersError = Object.assign(new Error('invalid_grant'), { code: 400, response: { status: 400 } })
+    try {
+      await expect(adcFetch()).rejects.toThrow(/expired \(invalid_grant\): run `gcloud auth application-default login`/)
+    } finally {
+      adc.headersError = undefined
+    }
+  })
+
+  it('reports an unreachable token endpoint as a network failure, without the login advice', async () => {
+    adc.headersError = Object.assign(new Error('request to https://oauth2.googleapis.com/token failed'), {
+      code: 'ECONNREFUSED',
+    })
+    try {
+      const error = await adcFetch().catch((err: Error) => err)
+      expect(String(error)).toMatch(/could not reach Google to check the login: ECONNREFUSED/)
+      expect(String(error)).not.toMatch(/gcloud auth/)
+    } finally {
+      adc.headersError = undefined
     }
   })
 
@@ -536,7 +563,7 @@ describe('stageGcsObject with --encrypt', () => {
   ): Promise<{ pieceCid: string; bytes: Buffer }> {
     const db = new MigrationDB(dbPath, `${OWNER_SCOPE}gs://bk/${prefix}`)
     const groupKeyId = sealed ? GROUP_KEY : undefined
-    if (sealed) db.recordSourceMode(groupKeyId, true)
+    if (sealed) db.recordSourceMode(groupKeyId, { private: true })
     const names = Object.keys(objects)
     const listed = await Promise.all(
       names.map(async (name) => {
@@ -1365,7 +1392,7 @@ describe('MigrationDB object sources', () => {
         const db = new MigrationDB(join(dir, 'migrate.db'), scope)
         const before = db.sources()
         expect(() => db.addSources([obj('new.pdf')])).toThrow(encryptedRefusal)
-        expect(() => db.assertSourceMode(undefined, true)).toThrow(encryptedRefusal)
+        expect(() => db.assertSourceMode(undefined, { staging: true })).toThrow(encryptedRefusal)
         expect(db.sources()).toEqual(before)
         db.addSources([obj('new.pdf')], KEY_A)
         db.close()
