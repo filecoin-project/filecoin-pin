@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -7,6 +8,7 @@ import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { gzipSync } from 'node:zlib'
 import { deriveGroupKey, type WriteTarget, writeTarget } from '@filoz/keysmith'
+import { CarIndexedReader } from '@ipld/car'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { decryptToDirectory, unsealPack } from '../../common/encryption.js'
 import { ownerKeyResolver } from '../../common/group-key.js'
@@ -26,7 +28,7 @@ import {
 } from '../../migrate/gcs.js'
 import { sourceGroupKeyId } from '../../migrate/migrate.js'
 import { buildOneBin, sealedBinBuilder } from '../../migrate/pack-cars.js'
-import { fetchPack, restoreFromPack, runRestore } from '../../migrate/restore.js'
+import { fetchPack, fileCrc32c, restoreFromPack, runRestore } from '../../migrate/restore.js'
 import { GROUP_KEY, OWNER } from '../fixtures/group-key-grants.js'
 
 const adc = vi.hoisted(() => ({
@@ -446,12 +448,16 @@ describe('stageGcsObject with --encrypt', () => {
     await unsealPack(sealed.filePath, pack, ownerKeyResolver(OWNER))
     const names = Object.keys(objects)
     const out = join(dir, 'out')
+    const indexed = vi.spyOn(CarIndexedReader, 'fromFile')
     await restoreFromPack(
       pack,
       names.map((name, i) => ({ name, cid: staged[i]?.cid ?? '', encrypted: true })),
       out,
       ownerKeyResolver(OWNER)
     )
+    // Indexing reads the whole pack, so it happens once, not once per object.
+    expect(indexed).toHaveBeenCalledTimes(1)
+    indexed.mockRestore()
     for (const name of names) {
       expect((await readFile(join(out, name))).equals(objects[name as keyof typeof objects])).toBe(true)
     }
@@ -467,12 +473,15 @@ describe('stageGcsObject with --encrypt', () => {
     const bin = { memberCids: staged.map((m) => m.cid).sort(), totalRawSize: 0 }
     const pack = await buildOneBin(bin, dir, new Map(staged.map((m) => [m.cid, m.memberCarPath])))
     const out = join(dir, 'out')
+    const indexed = vi.spyOn(CarIndexedReader, 'fromFile')
     await restoreFromPack(
       pack.filePath,
       names.map((name, i) => ({ name, cid: staged[i]?.cid ?? '', encrypted: false })),
       out,
       ownerKeyResolver(OWNER)
     )
+    expect(indexed).toHaveBeenCalledTimes(1)
+    indexed.mockRestore()
     for (const name of names) {
       expect((await readFile(join(out, name))).equals(objects[name as keyof typeof objects])).toBe(true)
     }
@@ -487,6 +496,11 @@ describe('stageGcsObject with --encrypt', () => {
     await expect(fetchPack(pack.pieceCid, ['https://bad'], fetched, { fetch: provider })).rejects.toThrow(
       /do not match the piece CID/
     )
+    // A provider that sends more than a pack can hold is cut off, and nothing of it is kept.
+    await expect(
+      fetchPack(pack.pieceCid, ['https://good'], fetched, { fetch: provider, maxBytes: bytes.length - 1 })
+    ).rejects.toThrow(/larger than/)
+    expect(existsSync(fetched)).toBe(false)
 
     // A re-run skips what is there and never replaces a file that differs.
     await writeFile(join(out, 'top.bin'), 'mine')
@@ -502,19 +516,44 @@ describe('stageGcsObject with --encrypt', () => {
     expect(await readdir(out)).toEqual(['a', 'top.bin'])
   })
 
-  it('restores a prefix from the state database, and resumes without downloading again', async () => {
-    const objects = { 'scans/a/deed.pdf': randomBytes(70_000), 'scans/top.bin': randomBytes(30_000) }
+  type Bytes = Uint8Array<ArrayBuffer>
+  const OWNER_SCOPE = 'calibration:0xabc:'
+
+  async function crcOf(bytes: Bytes): Promise<string> {
+    const file = join(await mkdtemp(join(dir, 'crc-')), 'input')
+    await writeFile(file, bytes)
+    return fileCrc32c(file)
+  }
+
+  /**
+   * Back up `objects` (name in the bucket to bytes) of gs://bk/ as one committed pack in the state
+   * database at `dbPath`, under the source `gs://bk/<prefix>`: plain, or sealed `--private`.
+   */
+  async function backUp(
+    dbPath: string,
+    objects: Record<string, Bytes>,
+    { prefix = '', generation = 'g1', sealed = false }: { prefix?: string; generation?: string; sealed?: boolean } = {}
+  ): Promise<{ pieceCid: string; bytes: Buffer }> {
+    const db = new MigrationDB(dbPath, `${OWNER_SCOPE}gs://bk/${prefix}`)
+    const groupKeyId = sealed ? GROUP_KEY : undefined
+    if (sealed) db.recordSourceMode(groupKeyId, true)
     const names = Object.keys(objects)
-    const dbPath = join(dir, 'state.db')
-    const db = new MigrationDB(dbPath, 'calibration:0xabc:gs://bk/')
-    db.addSources(names.map((name) => ({ url: `gs://bk/${name}`, size: 1, generation: 'g1', crc32c: null })))
-    db.addSources([{ url: 'gs://bk/scans/pending.bin', size: 1, generation: 'g1', crc32c: null }])
+    const listed = await Promise.all(
+      names.map(async (name) => {
+        const bytes = objects[name] ?? new Uint8Array()
+        return { url: `gs://bk/${name}`, size: bytes.length, generation, crc32c: await crcOf(bytes) }
+      })
+    )
+    db.addSources(listed, groupKeyId)
     const staged = await Promise.all(
-      names.map((name) => stageGcsObject(`gs://bk/${name}`, dir, {}, fakeBucket(objects), 'g1'))
+      names.map((name) =>
+        stageGcsObject(`gs://bk/${name}`, dir, {}, fakeBucket(objects), generation, sealed ? target : undefined)
+      )
     )
     for (const member of staged) db.recordSourceSuccess(member.url, member)
     const bin = { memberCids: staged.map((m) => m.cid).sort(), totalRawSize: 0 }
-    const pack = await buildOneBin(bin, dir, new Map(staged.map((m) => [m.cid, m.memberCarPath])))
+    const build = sealed ? sealedBinBuilder(target) : buildOneBin
+    const pack = await build(bin, dir, new Map(staged.map((m) => [m.cid, m.memberCarPath])))
     db.recordBuiltSubPiece({
       subPieceCid: pack.pieceCid,
       assembledCarLength: pack.assembledBytes,
@@ -526,38 +565,223 @@ describe('stageGcsObject with --encrypt', () => {
     db.recordUploadParked(pack.pieceCid, '9', 'primary', '1')
     db.markUploadCommitted(pack.pieceCid, '9', { dataSetId: '1', pieceId: '1', txHash: null })
     db.close()
+    return { pieceCid: pack.pieceCid, bytes: await readFile(pack.filePath) }
+  }
 
-    const bytes = await readFile(pack.filePath)
-    let downloads = 0
-    const provider = (async () => {
-      downloads++
-      return new Response(bytes)
+  /** A provider serving `packs` by piece CID, plain at `/piece/` and gated at `/download/`. */
+  function providerOf(...packs: Array<{ pieceCid: string; bytes: Buffer }>) {
+    const requests: Array<{ url: string; authorization: string | null }> = []
+    const fetchPiece = (async (url: string | URL | Request, init?: RequestInit) => {
+      requests.push({ url: String(url), authorization: new Headers(init?.headers).get('authorization') })
+      const pack = packs.find((p) => String(url).endsWith(`/${p.pieceCid}`))
+      return pack == null ? new Response('missing', { status: 404 }) : new Response(new Uint8Array(pack.bytes))
     }) as typeof fetch
+    return { fetch: fetchPiece, requests }
+  }
+
+  const restoreOptions = (dbPath: string, provider: { fetch: typeof fetch }) => ({
+    dbPath,
+    owner: OWNER_SCOPE,
+    source: 'gs://bk/',
+    outDir: join(dir, 'restored'),
+    providers: async () => ['https://sp'],
+    resolveKey: ownerKeyResolver(OWNER),
+    fetch: provider.fetch,
+  })
+
+  it('computes the CRC32C a GCS listing records', async () => {
+    // The CRC-32C check value of "123456789" is 0xE3069283.
+    expect(await crcOf(new Uint8Array(Buffer.from('123456789')))).toBe('4waSgw==')
+  })
+
+  it('restores a prefix from the state database, and resumes without downloading again', async () => {
+    const objects = { 'scans/a/deed.pdf': randomBytes(70_000), 'scans/top.bin': randomBytes(30_000) }
+    const dbPath = join(dir, 'state.db')
+    const pack = await backUp(dbPath, objects)
+    const db = new MigrationDB(dbPath, `${OWNER_SCOPE}gs://bk/`)
+    db.addSources([{ url: 'gs://bk/scans/pending.bin', size: 1, generation: 'g1', crc32c: null }])
+    db.close()
+
+    const provider = providerOf(pack)
     const out = join(dir, 'restored')
+    let scratch = ''
     const options = {
-      dbPath,
-      owner: 'calibration:0xabc:',
+      ...restoreOptions(dbPath, provider),
       source: 'gs://bk/scans/',
-      outDir: out,
-      providers: async () => ['https://sp'],
-      resolveKey: ownerKeyResolver(OWNER),
-      fetch: provider,
+      onScratch: (path: string) => {
+        scratch = path
+      },
     }
     const first = await runRestore(options)
     expect(first.restored.sort()).toEqual(['a/deed.pdf', 'top.bin'])
     expect(first.notBackedUp).toBe(1)
     expect((await readFile(join(out, 'a/deed.pdf'))).equals(objects['scans/a/deed.pdf'])).toBe(true)
     expect((await readdir(out)).sort()).toEqual(['a', 'top.bin'])
+    // The one work directory a signal handler has to remove.
+    expect(scratch.startsWith(join(out, '.restore-'))).toBe(true)
 
     const again = await runRestore(options)
     expect(again.skipped.sort()).toEqual(['a/deed.pdf', 'top.bin'])
-    expect(downloads).toBe(1)
+    expect(provider.requests).toHaveLength(1)
+
+    // A file that is not the object is never taken for it: another size, or the same size and other bytes.
+    for (const wrong of [Buffer.from('mine'), randomBytes(30_000)]) {
+      await writeFile(join(out, 'top.bin'), wrong)
+      const differs = await runRestore(options)
+      expect(differs.skipped).toEqual(['a/deed.pdf'])
+      expect(differs.failed).toEqual([{ name: 'top.bin', reason: expect.stringMatching(/different content/) }])
+      expect((await readFile(join(out, 'top.bin'))).equals(wrong)).toBe(true)
+    }
+    expect(provider.requests).toHaveLength(1)
 
     const one = await runRestore({ ...options, source: 'gs://bk/scans/top.bin', outDir: join(dir, 'one') })
     expect(one.restored).toEqual(['top.bin'])
     await expect(runRestore({ ...options, source: 'gs://other/' })).rejects.toThrow(/recorded there: gs:\/\/bk\//)
     await expect(runRestore({ ...options, dbPath: join(dir, 'missing.db') })).rejects.toThrow(/pass --db/)
   })
+
+  it('restores a private backup through the restricted providers and the gated download', async () => {
+    const objects = { 'a/deed.pdf': randomBytes(70_000), 'scan.tiff': randomBytes(300_000) }
+    const dbPath = join(dir, 'state.db')
+    const pack = await backUp(dbPath, objects, { sealed: true })
+    const provider = providerOf(pack)
+    const restricted: boolean[] = []
+    const options = {
+      ...restoreOptions(dbPath, provider),
+      providers: async (onlyRestricted: boolean) => {
+        restricted.push(onlyRestricted)
+        return ['https://sp']
+      },
+    }
+
+    // Without the right to fetch a gated piece nothing is asked of the provider.
+    const refused = await runRestore(options)
+    expect(refused.restored).toEqual([])
+    expect(refused.failed.map((f) => f.name).sort()).toEqual(['a/deed.pdf', 'scan.tiff'])
+    expect(refused.failed[0]?.reason).toMatch(/private backup needs the owner wallet/)
+    expect(provider.requests).toEqual([])
+
+    const result = await runRestore({ ...options, authorizations: async () => ['FOC-Grant reaches'] })
+    expect(result.failed).toEqual([])
+    expect(result.restored.sort()).toEqual(['a/deed.pdf', 'scan.tiff'])
+    expect(restricted).toEqual([true])
+    expect(provider.requests).toEqual([
+      { url: `https://sp/download/${pack.pieceCid}`, authorization: 'FOC-Grant reaches' },
+    ])
+    for (const [name, bytes] of Object.entries(objects)) {
+      expect((await readFile(join(options.outDir, name))).equals(bytes)).toBe(true)
+    }
+    expect((await readdir(options.outDir)).sort()).toEqual(['a', 'scan.tiff'])
+  })
+
+  it('fails an object whose name leaves the output directory, and restores the rest', async () => {
+    const dbPath = join(dir, 'state.db')
+    const objects = { 'a/../../x': randomBytes(1000), 'ok.bin': randomBytes(1000) }
+    const provider = providerOf(await backUp(dbPath, objects))
+    const result = await runRestore(restoreOptions(dbPath, provider))
+    expect(result.restored).toEqual(['ok.bin'])
+    expect(result.failed).toEqual([
+      { name: 'a/../../x', reason: expect.stringMatching(/outside the output directory/) },
+    ])
+    expect(await readdir(dir)).not.toContain('x')
+  })
+
+  it('never reports an object as skipped when another name took its file in the same run', async () => {
+    // One file on a case-insensitive file system (the macOS default), two on any other.
+    const objects = { 'A.bin': randomBytes(1000), 'a.bin': randomBytes(1000), 'B.bin': randomBytes(1000) }
+    const dbPath = join(dir, 'state.db')
+    const first = await backUp(dbPath, objects)
+    // A second pack, so the clash is also met before a pack is downloaded.
+    const second = await backUp(dbPath, { 'b.bin': randomBytes(1000) })
+    const provider = providerOf(first, second)
+    const options = restoreOptions(dbPath, provider)
+    const result = await runRestore(options)
+
+    const foldsCase = existsSync(dir.toUpperCase()) && existsSync(dir.toLowerCase())
+    expect(result.skipped).toEqual([])
+    expect(result.failed.map((f) => f.reason)).toEqual(
+      foldsCase ? [expect.stringMatching(/already written/), expect.stringMatching(/already written/)] : []
+    )
+    expect(result.restored).toHaveLength(foldsCase ? 2 : 4)
+    for (const name of result.restored) {
+      const expected = objects[name as keyof typeof objects]
+      if (expected != null) expect((await readFile(join(options.outDir, name))).equals(expected)).toBe(true)
+    }
+  })
+
+  it('lists the providers once for all the packs of a run', async () => {
+    const dbPath = join(dir, 'state.db')
+    const first = await backUp(dbPath, { 'a.bin': randomBytes(1000) })
+    const second = await backUp(dbPath, { 'b.bin': randomBytes(1000) })
+    const providers = vi.fn(async () => ['https://sp'])
+    const result = await runRestore({ ...restoreOptions(dbPath, providerOf(first, second)), providers })
+    expect(result.restored.sort()).toEqual(['a.bin', 'b.bin'])
+    expect(providers).toHaveBeenCalledTimes(1)
+  })
+
+  it('reads `gs://bk` as the bucket bk, not as every bucket whose name starts with bk', async () => {
+    const dbPath = join(dir, 'state.db')
+    const provider = providerOf(await backUp(dbPath, { 'a.bin': randomBytes(1000) }))
+    const other = new MigrationDB(dbPath, `${OWNER_SCOPE}gs://bk-prod/`)
+    other.addSources([{ url: 'gs://bk-prod/b.bin', size: 1, generation: 'g1', crc32c: null }])
+    other.close()
+
+    const result = await runRestore({ ...restoreOptions(dbPath, provider), source: 'gs://bk' })
+    expect(result.restored).toEqual(['a.bin'])
+    expect(result.notBackedUp).toBe(0)
+    expect(await readdir(join(dir, 'restored'))).toEqual(['a.bin'])
+  })
+
+  it('restores the backed-up version, with a warning, while a changed object waits for its re-import', async () => {
+    const dbPath = join(dir, 'state.db')
+    const old = randomBytes(1000)
+    const provider = providerOf(await backUp(dbPath, { 'a.bin': old }))
+    // The next listing sees a new generation; its import has not run.
+    const db = new MigrationDB(dbPath, `${OWNER_SCOPE}gs://bk/`)
+    db.addSources([{ url: 'gs://bk/a.bin', size: 5, generation: 'g2', crc32c: 'newer' }])
+    db.close()
+
+    const lines: string[] = []
+    const options = { ...restoreOptions(dbPath, provider), log: (line: string) => lines.push(line) }
+    const result = await runRestore(options)
+    expect(result).toMatchObject({ restored: ['a.bin'], failed: [], notBackedUp: 0 })
+    expect((await readFile(join(options.outDir, 'a.bin'))).equals(old)).toBe(true)
+    expect(lines.filter((line) => line.startsWith('Warning: a.bin changed in the bucket'))).toHaveLength(1)
+
+    // A re-run knows the file only by what the pack holds.
+    expect(await runRestore(options)).toMatchObject({ restored: [], skipped: ['a.bin'], failed: [] })
+  })
+
+  it('restores an object backed up under two sources once, at its newest version', async () => {
+    const dbPath = join(dir, 'state.db')
+    const newest = randomBytes(1000)
+    // Generations are decimal strings: 10 is newer than 9.
+    const whole = await backUp(dbPath, { 'x/a.bin': randomBytes(1000) }, { generation: '9' })
+    const part = await backUp(dbPath, { 'x/a.bin': newest }, { prefix: 'x/', generation: '10' })
+    const options = { ...restoreOptions(dbPath, providerOf(whole, part)), source: 'gs://bk/x/' }
+    const result = await runRestore(options)
+    expect(result).toMatchObject({ restored: ['a.bin'], skipped: [], failed: [], notBackedUp: 0 })
+    expect((await readFile(join(options.outDir, 'a.bin'))).equals(newest)).toBe(true)
+  })
+
+  it('reports every object of a pack that cannot be downloaded, however many it holds', async () => {
+    const dbPath = join(dir, 'state.db')
+    const pack = await backUp(dbPath, { 'seed.bin': randomBytes(100) })
+    // More names than a spread into push() can pass as arguments.
+    const raw = new DatabaseSync(dbPath)
+    raw.exec(
+      `WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 149999)
+       INSERT INTO sources (scope, url, size, generation, crc32c, cid, cid_generation, updated_at)
+       SELECT scope, 'gs://bk/many/' || i, size, generation, crc32c, cid, cid_generation, updated_at
+       FROM sources, n WHERE scope = '${OWNER_SCOPE}gs://bk/' AND url = 'gs://bk/seed.bin'`
+    )
+    raw.close()
+
+    const options = { ...restoreOptions(dbPath, providerOf(pack)), providers: async () => [] }
+    const result = await runRestore(options)
+    expect(result.failed).toHaveLength(150_001)
+    expect(result.failed[0]?.reason).toMatch(/no provider holds it/)
+  }, 30_000)
 
   it.each(['dir/.', 'dir/..', 'dir/a\\b.txt'])('refuses %s before downloading it', async (name) => {
     let fetched = false

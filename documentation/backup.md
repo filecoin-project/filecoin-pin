@@ -26,7 +26,7 @@ State for a `gs://` source lives in its own `migrate-gcs.db`, apart from the CID
 
 Restore reads the state database the backup wrote, which maps each object to the pack holding it. Keep that file: run restore on the machine that has it, or copy it and pass `--db`. Without it, a single object can still be fetched with `filecoin-pin get <cid>` if you know its CID.
 
-Whole packs are downloaded, about 1000 MiB each, and checked against their piece CID before anything is written, so restoring one object needs room for its pack. A file already in `<output-dir>` is never replaced: one of the same size is skipped, so re-running after a failure resumes, and one of another size fails that object. The run ends with a `Restore summary:` line and exits 0 only when every matching object is on disk.
+Whole packs are downloaded, about 1000 MiB each, and checked against their piece CID before anything is written, so restoring one object needs room for its pack. A file already in `<output-dir>` is never replaced: one whose CRC32C matches the checksum the bucket listed for the object is skipped, so re-running after a failure resumes, and any other fails that object. Where the bucket listed no CRC32C (CMEK objects), the size is compared instead. Two objects whose names differ only by case cannot both be restored to a case-insensitive file system (the macOS default): the second one fails. An object that changed in the bucket after its last backup is restored at the backed-up version, with a warning. The run ends with a `Restore summary:` line and exits 0 only when every matching object is on disk.
 
 ## Why not just run `add` in a loop
 

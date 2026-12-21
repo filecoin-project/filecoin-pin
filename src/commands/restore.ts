@@ -13,8 +13,9 @@ export const restoreCommand = new Command('restore')
 Restore reads the state database the backup wrote, so run it where that file is, or pass --db
 with a copy. It needs the same wallet and --network as the backup. Whole packs are downloaded
 (about 1000 MiB each) and checked against their piece CID before anything is written. A file
-already in <output-dir> is skipped, so re-running after a failure resumes. Exits 0 only when
-every matching object is on disk.`
+already in <output-dir> with the object's content is skipped, so re-running after a failure
+resumes; one with other content fails that object. Exits 0 only when every matching object is
+on disk.`
   )
   .action(async (source: string, outputDir: string, options) => {
     try {
