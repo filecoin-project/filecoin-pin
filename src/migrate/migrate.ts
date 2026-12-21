@@ -18,8 +18,14 @@ import pino, { type Logger } from 'pino'
 import { type Address, concat, type Hex, keccak256, slice, toHex } from 'viem'
 import { CliFatal, isCliFatal } from '../common/cli-errors.js'
 import { assertUploadFunds, rerunHint } from '../common/funds-preflight.js'
-import { type OwnerGroupKey, ownerGroupKey, ownerSigner } from '../common/group-key.js'
-import { grantGroupKey, loadGroupKeyGrants } from '../common/group-key-grant.js'
+import {
+  GRANT_LOGIN_COMMAND,
+  OWNER_WALLET_REQUIRED,
+  type OwnerGroupKey,
+  ownerGroupKey,
+  ownerSigner,
+} from '../common/group-key.js'
+import { sessionGroupKey } from '../common/group-key-grant.js'
 import { assertExplicitDataSets, uploadExcludedKeys, validatePaymentSetup } from '../common/upload-flow.js'
 import { getDataDirectory } from '../config.js'
 import { DEFAULT_COPIES, IPFS_INDEXED_METADATA } from '../core/synapse/constants.js'
@@ -142,8 +148,8 @@ export function normalizeMigrateOptions(options: Record<string, unknown>, gcs = 
 const sourceIdKeyId = (owner: Address): Hex =>
   slice(keccak256(concat([toHex('filecoin/migrate-source-id'), owner])), 0, 16)
 
-export const MIGRATE_OWNER_WALLET_REQUIRED =
-  "migrate --encrypt needs the owner wallet (set PRIVATE_KEY): only it can derive a source's group key id."
+/** backup has no --group: with Grants for several groups, it needs the whole group key's. */
+const MIGRATE_WHOLE_GROUP_KEY_GRANT = `backup needs one for the whole group key, run \`${GRANT_LOGIN_COMMAND}\``
 
 export const MIGRATE_PRIVATE_BY_DEFAULT =
   'Uploads are private by default, and backup uploads publicly (with --encrypt, as public ciphertext): pass --public to back up anyway'
@@ -171,7 +177,7 @@ export async function sourceGroupKeyId(signer: TypedDataSigner, owner: Address, 
 /** The source's group key (see {@link sourceGroupKeyId}), derived by the owner wallet as `add --encrypt` derives one. */
 export async function migrateGroupKey(synapse: Synapse, source: string, logger?: Logger): Promise<OwnerGroupKey> {
   const signer = ownerSigner(synapse)
-  if (signer == null) throw new Error(MIGRATE_OWNER_WALLET_REQUIRED)
+  if (signer == null) throw new Error(OWNER_WALLET_REQUIRED)
   return ownerGroupKey(synapse, signer, logger, undefined, await sourceGroupKeyId(signer, signer.address, source))
 }
 
@@ -362,15 +368,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     if (normalized.encrypt) {
       spinner.start('Deriving the encryption key...')
       groupKey = isSessionKeyConfig(config)
-        ? await grantGroupKey(
-            synapse,
-            await loadGroupKeyGrants(
-              { sessionKey: config.sessionKey as Hex, walletAddress: getClientAddress(synapse) },
-              synapse.chain.id
-            ),
-            undefined,
-            logger
-          )
+        ? await sessionGroupKey(synapse, config.sessionKey, undefined, logger, MIGRATE_WHOLE_GROUP_KEY_GRANT)
         : await migrateGroupKey(synapse, sourceArg, logger)
       spinner.stop(`${pc.green('✓')} Encryption key derived`)
     }
