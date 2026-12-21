@@ -17,11 +17,21 @@ export async function isCar(source: AsyncIterable<Uint8Array> | ReadableStream<U
     (source as any)[Symbol.asyncIterator] == null
       ? fromReadableStream(source as ReadableStream<Uint8Array>)
       : (source as AsyncIterable<Uint8Array>)
+  const iterator = iter[Symbol.asyncIterator]()
+  const singlePass: AsyncIterable<Uint8Array> = {
+    [Symbol.asyncIterator]: () => iterator,
+  }
   try {
-    await createDecoder(asyncIterableReader(iter)).header()
+    await createDecoder(asyncIterableReader(singlePass)).header()
     return true
   } catch {
     return false
+  } finally {
+    try {
+      await iterator.return?.()
+    } catch {
+      // Ignore cleanup errors from errored/closed sources.
+    }
   }
 }
 

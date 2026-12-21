@@ -72,6 +72,30 @@ describe('isCar', () => {
     expect(await isCar(trickle())).toBe(true)
     expect(pulls).toBe(1)
   })
+
+  it('closes async iterator and cancels/unlocks ReadableStream after header detection', async () => {
+    let cancelled = false
+    let pulls = 0
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls++
+        if (pulls === 1) {
+          controller.enqueue(validSingleRoot)
+        } else {
+          controller.enqueue(new Uint8Array([0xde, 0xad, 0xbe, 0xef]))
+        }
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    // Simulate browser ReadableStream without Symbol.asyncIterator
+    Object.defineProperty(stream, Symbol.asyncIterator, { value: undefined })
+    expect(await isCar(stream)).toBe(true)
+    expect(cancelled).toBe(true)
+    expect(stream.locked).toBe(false)
+  })
+
 })
 
 describe('carInputError', () => {
