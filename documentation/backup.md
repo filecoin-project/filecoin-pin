@@ -20,7 +20,7 @@ State for a `gs://` source lives in its own `migrate-gcs.db`, apart from the CID
 
 ## Why not just run `add` in a loop
 
-Two reasons: cost and throughput. Each on-chain `addPieces` transaction can carry up to 40 pieces, and each piece can hold up to 1016 MiB. Uploading a 2 MiB CID as its own piece wastes both dimensions. Backup packs many source CIDs into one ~1000 MiB multi-root [CAR](glossary.md#car) and commits up to 40 of those pieces per transaction, so a million small files does not mean a million transactions.
+Two reasons: cost and throughput. Each on-chain `addPieces` transaction can carry up to 40 pieces, and each piece can hold up to about 63.5 GiB. Uploading a 2 MiB CID as its own piece wastes both dimensions. Backup packs many source CIDs into one ~1000 MiB multi-root [CAR](glossary.md#car) and commits up to 40 of those pieces per transaction, so a million small files does not mean a million transactions.
 
 ## The pipeline
 
@@ -33,7 +33,7 @@ download + verify --> pack --> upload --> commit --> evict
 ```
 
 1. **Download and verify.** Each CID is fetched from a trustless gateway as a CAR, once. There is no default gateway: `--gateway` names the trustless gateway that serves your content (repeatable, tried in order). In a single pass the bytes are written to a member file on disk while every block is hash-checked against its CID, the DAG is walked to confirm every reachable link is present, and the [CommP](glossary.md#commp) is computed. A truncated or corrupt gateway response fails that CID loudly instead of backing up incomplete data. The bytes that were verified are the bytes on disk, and later the bytes uploaded. For a `gs://` source this stage downloads each object from the bucket and builds its member file locally instead; that file is only hashed (sha256, for resume), since the importer wrote every block and the piece's CommP is computed when it is packed. Verification supports sha2-256 and sha2-512 multihashes (plus identity CIDs); a DAG hashed with anything else, such as blake2b, fails that CID with a `no hasher` error.
-2. **Pack.** When enough verified members accumulate to fill a piece (default target 1000 MiB), they are bin-packed and assembled into one multi-root CAR, streamed disk-to-disk. The assembled piece's CommP is computed during assembly. Member files are deleted only after the piece and its member list are recorded atomically. A CID too large to share a piece ships alone; a CID over the 1016 MiB cap cannot be backed up on this path and is reported, not dropped silently.
+2. **Pack.** When enough verified members accumulate to fill a piece (default target 1000 MiB), they are bin-packed and assembled into one multi-root CAR, streamed disk-to-disk. The assembled piece's CommP is computed during assembly. Member files are deleted only after the piece and its member list are recorded atomically. A CID too large to share a piece ships alone; a CID over the per-piece upload cap (about 63.5 GiB) cannot be backed up on this path and is reported, not dropped silently.
 3. **Upload.** Each packed piece is stored on the primary provider over HTTP. Secondary copies pull provider-to-provider from the primary, so your bandwidth is spent once per piece regardless of `--copies`. A stored-but-uncommitted piece is "parked": [Curio](glossary.md#curio) garbage-collects parked pieces after a window (roughly 2 hours, provider-configurable, not discoverable), which is why commit timing matters.
 4. **Commit and evict.** Parked pieces are flushed through one `addPieces` transaction when the batch reaches 40, when the oldest parked piece nears the assumed GC window (the margin adapts to observed confirmation times), or when the source drains. Once a piece is committed on chain, its staged file is deleted, which frees disk budget and unblocks the download stage.
 
@@ -63,7 +63,7 @@ State lives in `migrate.db` under the filecoin-pin data directory (`--db` overri
 - Nothing staged is deleted until the piece it belongs to is committed for every copy that still needs the local bytes.
 - Unfinished uploads are finished on the provider that holds them. If a resumed run would pick a different provider (for example, one failed the SDK's health check), it stops before downloading and names the `--provider-id` flags to re-run with.
 
-Two runs against the same `migrate.db` at the same time are not supported.
+Only one run per source works at a time: a second one started while the first is still going (a schedule overtaking a long first backup, say) exits with `another backup is using <staging directory>` and changes nothing. CID-list backups for one wallet and network share a staging directory, so they also run one at a time. The lock ends with the run that holds it, including one that was killed.
 
 ## Data sets and cost
 

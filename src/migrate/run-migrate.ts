@@ -408,7 +408,6 @@ export async function runMigrate(
   const checkStuck = (): void => {
     if (stuck || primaryProviderId == null) return
     if (!uploaderParked || budget.waiting === 0) return
-    // uploadable() covers collected primaries and skips deferred ones.
     if (uploadable() || db.parkedUploads(primaryProviderId).length > 0) {
       notifyUploader()
       return
@@ -436,7 +435,6 @@ export async function runMigrate(
         const packed = await runPackCars(
           db,
           {
-            final,
             targetSizeBytes: opts.packTargetBytes,
             carStore: opts.carStore,
             onBytesStaged: (delta) => {
@@ -455,7 +453,7 @@ export async function runMigrate(
         if (packed.built > 0) {
           notifyUploader()
         } else if (!final) {
-          // Nothing shipped (members under the upload floor, or a failed bin) and nothing woke.
+          // Nothing shipped (a failed bin) and nothing woke.
           idlePackFree = db.freeMemberBytes()
           checkStuck()
         }

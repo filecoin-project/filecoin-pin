@@ -14,7 +14,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
-import { decodeDelivery } from '@filoz/keysmith'
+import { decodeDelivery, decodePresentation } from '@filoz/keysmith'
 import { AddPiecesPermission, CreateDataSetPermission } from '@filoz/synapse-core/session-key'
 import { CarWriter } from '@ipld/car'
 import * as fee from 'filecoin-encryption-envelope'
@@ -25,7 +25,7 @@ import type { Logger } from 'pino'
 import { encodePacked, keccak256, slice } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { runAdd, runAddFromCli } from '../../add/add.js'
+import { resolvePrivate, runAdd, runAddFromCli } from '../../add/add.js'
 import type { AddDryRunResult, AddResult } from '../../add/types.js'
 import { EXIT_CODE_INCOMPLETE } from '../../common/cli-errors.js'
 import { decryptToDirectory } from '../../common/encryption.js'
@@ -186,6 +186,25 @@ vi.mock('../../utils/cli-helpers.js', () => ({
 const TEST_FILE_CID = 'bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi'
 const TEST_PIECE_CID = 'bafkzcibtest1234567890'
 const TEST_CAR_CONTENT = Buffer.from('mock-car-data')
+
+describe('resolvePrivate', () => {
+  it.each([
+    [{}, false, false],
+    [{}, true, true],
+    [{ private: true }, false, true],
+    [{ public: true }, true, false],
+    [{ private: true }, true, true],
+    [{ public: true }, false, false],
+  ])('flags %o with login --private-uploads %s: private is %s', (flags, privateByDefault, expected) => {
+    expect(resolvePrivate(flags, privateByDefault)).toBe(expected)
+  })
+
+  it('refuses --private with --public', () => {
+    expect(() => resolvePrivate({ private: true, public: true }, false)).toThrow(
+      'Choose --private or --public, not both'
+    )
+  })
+})
 
 describe('Add Command', () => {
   const testDir = join(process.cwd(), 'test-add-files')
@@ -891,10 +910,11 @@ describe('Add Command', () => {
 
       const { appMetadata } = await fee.parse(new Uint8Array(packedFile().bytes))
       expect(appMetadata?.['foc/gkid']).toBe(OWNER_DEFAULT_GROUP_KEY)
-      const { resolveUploadTargets } = await import('../../common/upload-flow.js')
+      const { performUpload, resolveUploadTargets } = await import('../../common/upload-flow.js')
       expect(vi.mocked(resolveUploadTargets).mock.calls[0]?.[2]).toMatchObject({
         requiredMetadata: { 'foc/enc': '1', 'foc/gkid': OWNER_DEFAULT_GROUP_KEY },
       })
+      expect(vi.mocked(performUpload).mock.calls[0]?.[3]).toMatchObject({ encrypted: true })
     })
 
     it('stops when the default group key is on chain but its data sets disagree on foc/kc', async () => {
@@ -1031,6 +1051,22 @@ describe('Add Command', () => {
         })
       })
 
+      it.each([
+        ['private', {}, 'restricted'],
+        ['private', { public: true }, undefined],
+        ['public', {}, undefined],
+      ])('from the CLI with FILECOIN_PIN_UPLOADS=%s and %j, uploads with read=%s', async (value, flags, read) => {
+        vi.stubEnv('FILECOIN_PIN_UPLOADS', value)
+        try {
+          await runAddFromCli(testFile, { ...auth, ...flags })
+        } finally {
+          vi.unstubAllEnvs()
+        }
+
+        const { resolveUploadTargets } = await import('../../common/upload-flow.js')
+        expect(vi.mocked(resolveUploadTargets).mock.calls[0]?.[2]?.requiredMetadata?.read).toBe(read)
+      })
+
       it('skips the IPNI wait, as private pieces are not announced in a form it reads', async () => {
         await runAdd({ ...auth, filePath: testFile, private: true })
 
@@ -1113,6 +1149,57 @@ describe('Add Command', () => {
         expect(final?.bearer).toBe(privateKeyToAccount(share.accessKey ?? '0x').address)
       })
 
+      it('signs pull grants for secondary copies with a claim for this piece only, fresh on every call', async () => {
+        await runAdd({ ...auth, filePath: testFile, private: true })
+
+        const { performUpload } = await import('../../common/upload-flow.js')
+        const pullAuthorization = vi.mocked(performUpload).mock.calls[0]?.[3]?.pullAuthorization
+        expect(pullAuthorization).toBeTypeOf('function')
+        vi.useFakeTimers({ toFake: ['Date'] })
+        let first: string | undefined
+        let second: string | undefined
+        try {
+          first = await pullAuthorization?.()
+          // A retry minutes later gets its own grant, not one about to expire
+          vi.advanceTimersByTime(200_000)
+          second = await pullAuthorization?.()
+        } finally {
+          vi.useRealTimers()
+        }
+        expect(first).toMatch(/^FOC-Grant [A-Za-z0-9_-]+$/)
+        const decode = (header: string | undefined) =>
+          decodePresentation(Buffer.from(header?.slice('FOC-Grant '.length) ?? '', 'base64url'))
+        const { chain, request } = decode(first)
+        expect(decode(second).request.expires - request.expires).toBe(200)
+        // A scope request (no CID), under the owner's root claim for this upload's piece
+        expect(request.pieceCid).toBeUndefined()
+        expect(chain.links).toHaveLength(1)
+        expect(chain.links[0]?.node).toMatch(/^piece:/)
+        expect(chain.links[0]?.bearer).toBe(OWNER.address)
+      })
+
+      it('signs the group key once for the pull claim, checked against its commitment', async () => {
+        const signTypedData = vi.spyOn(OWNER, 'signTypedData')
+        await runAdd({ ...auth, filePath: testFile, private: true })
+        const groupKeySignatures = signTypedData.mock.calls.filter(([args]) => args.primaryType === 'GroupKey')
+        // Two for the upload's own derivation (no recorded commitment yet), one for the pull claim
+        expect(groupKeySignatures).toHaveLength(3)
+      })
+
+      it('passes no pullAuthorization when there is only one copy', async () => {
+        await runAdd({ ...auth, filePath: testFile, private: true, copies: 1 })
+
+        const { performUpload } = await import('../../common/upload-flow.js')
+        expect(vi.mocked(performUpload).mock.calls[0]?.[3]).not.toHaveProperty('pullAuthorization')
+      })
+
+      it('passes no pullAuthorization for an encrypted upload that is not private', async () => {
+        await runAdd({ ...auth, filePath: testFile, encrypt: true })
+
+        const { performUpload } = await import('../../common/upload-flow.js')
+        expect(vi.mocked(performUpload).mock.calls[0]?.[3]).not.toHaveProperty('pullAuthorization')
+      })
+
       it('refuses read in --data-set-metadata on a plain upload too', async () => {
         const { performUpload } = await import('../../common/upload-flow.js')
         await expect(runAdd({ ...auth, filePath: testFile, dataSetMetadata: { read: 'restricted' } })).rejects.toThrow(
@@ -1180,6 +1267,30 @@ describe('Add Command', () => {
           read: 'restricted',
           withIPFSIndexing: '',
         })
+      })
+
+      /** The claim chain in the pull grant a private upload hands to performUpload. */
+      const pullChain = async () => {
+        const { performUpload } = await import('../../common/upload-flow.js')
+        const header = await vi.mocked(performUpload).mock.calls[0]?.[3]?.pullAuthorization?.()
+        expect(header).toMatch(/^FOC-Grant [A-Za-z0-9_-]+$/)
+        return decodePresentation(Buffer.from(header?.slice('FOC-Grant '.length) ?? '', 'base64url')).chain
+      }
+
+      it('with --private, delegates a claim for just this piece from a Grant that allows it', async () => {
+        vi.stubEnv('GROUP_KEY_GRANT', await makeGrant({ maxDepth: 1 }))
+        await runAdd({ ...session, filePath: testFile, private: true })
+
+        const chain = await pullChain()
+        expect(chain.links.map((link) => link.node)).toEqual(['groupKey', expect.stringMatching(/^piece:/)])
+        expect(chain.links[1]?.bearer).toBe(privateKeyToAccount(SESSION_KEY).address)
+      })
+
+      it('with --private, falls back to the Grant itself when it allows no delegation', async () => {
+        await runAdd({ ...session, filePath: testFile, private: true })
+
+        const chain = await pullChain()
+        expect(chain.links.map((link) => link.node)).toEqual(['groupKey'])
       })
 
       it("reuses only the Grant's group key, and only when its data sets agree with the Grant", async () => {

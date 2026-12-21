@@ -4,13 +4,37 @@
  */
 
 import pc from 'picocolors'
-import { buildRevokeUrl, resolveConsoleUrl } from '../core/session/console-url.js'
+import { buildRevokeUrl, consoleNetworkSlug, resolveConsoleUrl } from '../core/session/console-url.js'
+import { type NetworkCliOptions, resolveNetwork } from '../session/resolve-network.js'
 import { log } from '../utils/cli-logger.js'
 import { deleteSessionFile, getSessionFilePath, readSessionFile } from './session-file.js'
+import { getSettingsFilePath, privateUploadsByDefault } from './settings-file.js'
 
-export function runLogout(): void {
+/** Whether settings.env turns private uploads on; an unreadable file counts as on, as add treats it. */
+function privateUploadsSaved(): boolean {
+  try {
+    return privateUploadsByDefault(getSettingsFilePath(), {})
+  } catch {
+    return true
+  }
+}
+
+export async function runLogout({ network, rpcUrl }: NetworkCliOptions = {}): Promise<void> {
   const path = getSessionFilePath()
   const session = readSessionFile(path)
+  if (session !== undefined && (network !== undefined || rpcUrl !== undefined)) {
+    if (session.network === undefined) {
+      throw new Error('The saved session has no recorded network. Run logout without network flags to remove it.')
+    }
+    let requested = network
+    if (rpcUrl !== undefined) {
+      const { chain } = await resolveNetwork({ rpcUrl })
+      requested = consoleNetworkSlug(chain.id)
+    }
+    if (session.network !== requested) {
+      throw new Error(`The saved session belongs to ${session.network}. Use that network to log out.`)
+    }
+  }
   if (deleteSessionFile(path)) {
     const key = session ? ` ${session.sessionAddress}` : ''
     log.line(`${pc.green('✓')} Logged out: removed${key} from ${path}`)
@@ -29,6 +53,12 @@ export function runLogout(): void {
     // The link on its own line, unstyled, so it copies and parses cleanly.
     log.line(buildRevokeUrl(resolveConsoleUrl(), session.sessionAddress, session.network))
     log.line(`  or with the wallet key:  filecoin-pin session revoke ${session.sessionAddress}`)
+  }
+  // A preference, not a credential: it stays, but say so, since the next add is still private.
+  if (privateUploadsSaved()) {
+    log.line(
+      `${pc.gray('•')} Private uploads are still on (${getSettingsFilePath()}): login --no-private-uploads turns them off`
+    )
   }
   log.flush()
 }
