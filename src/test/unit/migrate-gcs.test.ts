@@ -775,8 +775,52 @@ describe('stageGcsObject with --encrypt', () => {
     expect((await readFile(join(options.outDir, 'a.bin'))).equals(old)).toBe(true)
     expect(lines.filter((line) => line.startsWith('Warning: a.bin changed in the bucket'))).toHaveLength(1)
 
-    // A re-run knows the file only by what the pack holds.
+    // A re-run knows the file by the backed-up version's checksum, not the newer listing's.
+    const downloads = provider.requests.length
     expect(await runRestore(options)).toMatchObject({ restored: [], skipped: ['a.bin'], failed: [] })
+    expect(provider.requests).toHaveLength(downloads)
+  })
+
+  it('restores an object deleted from the bucket, with a warning, until the bucket lists it again', async () => {
+    const dbPath = join(dir, 'state.db')
+    const objects = { 'a.bin': randomBytes(1000) }
+    const provider = providerOf(await backUp(dbPath, objects))
+    const listing = (listed: Parameters<MigrationDB['addSources']>[0]) => {
+      const db = new MigrationDB(dbPath, `${OWNER_SCOPE}gs://bk/`)
+      list(db, listed)
+      db.close()
+    }
+    // Overwritten, then deleted before the new version was imported.
+    listing([{ url: 'gs://bk/a.bin', size: 5, generation: 'g2', crc32c: 'newer' }])
+    listing([])
+
+    const lines: string[] = []
+    const options = { ...restoreOptions(dbPath, provider), log: (line: string) => lines.push(line) }
+    expect(await runRestore(options)).toMatchObject({ restored: ['a.bin'], failed: [], notBackedUp: 0 })
+    expect(lines.filter((line) => line.startsWith('Warning: a.bin is no longer in the bucket'))).toHaveLength(1)
+    expect(await runRestore(options)).toMatchObject({ skipped: ['a.bin'], failed: [] })
+
+    const crc32c = await crcOf(objects['a.bin'])
+    listing([{ url: 'gs://bk/a.bin', size: 1000, generation: 'g1', crc32c }])
+    lines.length = 0
+    await runRestore(options)
+    expect(lines.filter((line) => line.startsWith('Warning'))).toEqual([])
+  })
+
+  it('reads a database from before the backed-up size and checksum were recorded', async () => {
+    const dbPath = join(dir, 'state.db')
+    const provider = providerOf(await backUp(dbPath, { 'a.bin': randomBytes(1000), 'b.bin': randomBytes(1000) }))
+    const db = new MigrationDB(dbPath, `${OWNER_SCOPE}gs://bk/`)
+    db.addSources([{ url: 'gs://bk/b.bin', size: 5, generation: 'g2', crc32c: 'newer' }])
+    db.close()
+    const raw = new DatabaseSync(dbPath)
+    for (const column of ['cid_size', 'cid_crc32c', 'deleted_at']) raw.exec(`ALTER TABLE sources DROP COLUMN ${column}`)
+    raw.close()
+
+    const options = restoreOptions(dbPath, provider)
+    expect((await runRestore(options)).restored.sort()).toEqual(['a.bin', 'b.bin'])
+    // a.bin is known by its checksum; b.bin's was lost to the newer listing, so the pack decides.
+    expect((await runRestore(options)).skipped.sort()).toEqual(['a.bin', 'b.bin'])
   })
 
   it('restores an object backed up under two sources once, at its newest version', async () => {

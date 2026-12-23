@@ -117,12 +117,15 @@ export interface StagedMemberInfo {
 export interface RestoreRow {
   url: string
   cid: string
-  /** As last listed: the size and CRC32C of the backed-up version unless `stale`. */
-  size: number
+  /** Size of the backed-up version; null where an older database had already lost it to a newer listing. */
+  size: number | null
+  /** The bucket's CRC32C of the backed-up version, when the listing gave one. */
   crc32c: string | null
   encrypted: 0 | 1
   /** The object changed in the bucket since; `cid` is the older version, the last one backed up. */
   stale: 0 | 1
+  /** When a complete listing first no longer showed the object; null while it is in the bucket. */
+  deletedAt: string | null
   pieceCid: string
   private: 0 | 1
 }
@@ -168,8 +171,8 @@ export class MigrationDB {
       const objects = db.#db
         .prepare(
           // Generations are decimal strings, so longer then greater is newer.
-          `SELECT url, cid, size, crc32c, encrypted, stale, pieceCid, private FROM (
-             SELECT s.url, s.cid, s.size, s.crc32c, s.group_key_id IS NOT NULL AS encrypted,
+          `SELECT url, cid, size, crc32c, encrypted, stale, deletedAt, pieceCid, private FROM (
+             SELECT s.url, s.cid, s.cid_size AS size, s.cid_crc32c AS crc32c, s.deleted_at AS deletedAt, s.group_key_id IS NOT NULL AS encrypted,
                     s.cid_generation IS NOT s.generation AS stale, m.sub_piece_cid AS pieceCid,
                     COALESCE((SELECT private FROM source_modes WHERE scope = s.scope), 0) AS private,
                     row_number() OVER (PARTITION BY s.url
@@ -277,7 +280,8 @@ export class MigrationDB {
       -- Object-store items (gs://bucket/name) and the root CID each imported
       -- to; the manifest a restore walks. generation changes on every overwrite;
       -- crc32c is the listing's content hash, absent for CMEK objects. cid stays
-      -- on the last imported version (cid_generation) until a newer one lands.
+      -- on the last imported version (cid_generation, cid_size, cid_crc32c) until a newer one lands.
+      -- deleted_at is when a complete listing first no longer showed the object.
       -- group_key_id is the --encrypt group key (foc/gkid), NULL for plain.
       CREATE TABLE IF NOT EXISTS sources (
         scope            TEXT NOT NULL,
@@ -287,6 +291,9 @@ export class MigrationDB {
         crc32c           TEXT,
         cid              TEXT,
         cid_generation   TEXT,
+        cid_size         INTEGER,
+        cid_crc32c       TEXT,
+        deleted_at       TEXT,
         error            TEXT,
         failure_category TEXT,
         group_key_id     TEXT,
@@ -323,6 +330,18 @@ export class MigrationDB {
     const modeColumns = this.#db.prepare('PRAGMA table_info(source_modes)').all() as Array<{ name: string }>
     if (!modeColumns.some((column) => column.name === 'private')) {
       this.#db.exec('ALTER TABLE source_modes ADD COLUMN private INTEGER NOT NULL DEFAULT 0')
+    }
+    const sourceColumns = this.#db.prepare('PRAGMA table_info(sources)').all() as Array<{ name: string }>
+    if (!sourceColumns.some((column) => column.name === 'cid_size')) {
+      this.#transaction(() => {
+        this.#db.exec(`
+          ALTER TABLE sources ADD COLUMN cid_size INTEGER;
+          ALTER TABLE sources ADD COLUMN cid_crc32c TEXT;
+          ALTER TABLE sources ADD COLUMN deleted_at TEXT;
+          -- Where a newer version was listed since, the backed-up one's size and checksum are gone: they stay NULL.
+          UPDATE sources SET cid_size = size, cid_crc32c = crc32c WHERE cid_generation = generation;
+        `)
+      })
     }
   }
 
@@ -441,8 +460,9 @@ export class MigrationDB {
     const stmt = this.#db.prepare(
       `INSERT INTO sources (scope, url, size, generation, crc32c, group_key_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(scope, url) DO UPDATE SET size = excluded.size, generation = excluded.generation,
-         crc32c = excluded.crc32c, error = NULL, failure_category = NULL, updated_at = excluded.updated_at
-       WHERE sources.generation != excluded.generation`
+         crc32c = excluded.crc32c, deleted_at = NULL, error = NULL, failure_category = NULL,
+         updated_at = excluded.updated_at
+       WHERE sources.generation != excluded.generation OR sources.deleted_at IS NOT NULL`
     )
     const listed = this.#db.prepare('INSERT OR IGNORE INTO listed (scope, url) VALUES (?, ?)')
     const now = new Date().toISOString()
@@ -490,9 +510,12 @@ export class MigrationDB {
         .run(this.scope, this.scope)
       this.#db
         .prepare(
-          `UPDATE sources SET generation = cid_generation, error = NULL, failure_category = NULL WHERE ${unlisted}`
+          `UPDATE sources SET generation = cid_generation, size = COALESCE(cid_size, size),
+             crc32c = IIF(cid_size IS NULL, crc32c, cid_crc32c), deleted_at = COALESCE(deleted_at, ?),
+             error = NULL, failure_category = NULL
+           WHERE ${unlisted}`
         )
-        .run(this.scope, this.scope)
+        .run(new Date().toISOString(), this.scope, this.scope)
       this.#db.prepare('DELETE FROM listed WHERE scope = ?').run(this.scope)
       const row = this.#db.prepare('SELECT count(*) AS n FROM sources WHERE scope = ?').get(this.scope)
       return (row as { n: number }).n
@@ -568,7 +591,7 @@ export class MigrationDB {
       if (fresh) this.recordPieceSuccess(member.cid, member)
       this.#db
         .prepare(
-          `UPDATE sources SET cid = ?, cid_generation = generation, error = NULL, failure_category = NULL, updated_at = ?
+          `UPDATE sources SET cid = ?, cid_generation = generation, cid_size = size, cid_crc32c = crc32c, error = NULL, failure_category = NULL, updated_at = ?
            WHERE scope = ? AND url = ?`
         )
         .run(member.cid, new Date().toISOString(), this.scope, url)

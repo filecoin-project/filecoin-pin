@@ -234,7 +234,7 @@ export async function runRestore(options: RestoreOptions): Promise<RestoreResult
   // Paths are relative to the folder the typed source ends in, as `aws s3 cp` and rclone do.
   const base = source.slice(0, source.lastIndexOf('/') + 1)
   const packs = Map.groupBy(objects, (object) => object.pieceCid)
-  const bytes = objects.reduce((sum, object) => sum + object.size, 0)
+  const bytes = objects.reduce((sum, object) => sum + (object.size ?? 0), 0)
   log(`Restoring ${objects.length} object(s), ${formatFileSize(bytes)}, from ${packs.size} pack(s) into ${outDir}`)
 
   const result: RestoreResult & { notBackedUp: number } = { restored: [], skipped: [], failed: [], notBackedUp }
@@ -265,8 +265,11 @@ export async function runRestore(options: RestoreOptions): Promise<RestoreResult
           if (stale) {
             log(`Warning: ${name} changed in the bucket after its last backup; restoring the backed-up version`)
           }
-          // A stale row lists the newer version, so its file is checked against the pack instead.
-          if (!stale && existsSync(target)) {
+          if (row.deletedAt != null) {
+            log(`Warning: ${name} is no longer in the bucket; restoring its last backed-up version`)
+          }
+          // Without a recorded size the file is checked against the pack instead.
+          if (row.size != null && existsSync(target)) {
             await assertSameFile(target, written, row.crc32c, row.size)
             result.skipped.push(name)
             continue
@@ -275,7 +278,7 @@ export async function runRestore(options: RestoreOptions): Promise<RestoreResult
             name,
             cid: row.cid,
             encrypted: row.encrypted === 1,
-            ...(!stale && { crc32c: row.crc32c, size: row.size }),
+            ...(row.size != null && { crc32c: row.crc32c, size: row.size }),
           })
         } catch (error) {
           fail(name, error)
