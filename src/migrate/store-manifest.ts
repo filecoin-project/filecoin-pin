@@ -6,7 +6,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { readFile, rm } from 'node:fs/promises'
 import type { WriteTarget } from '@filoz/keysmith'
-import { calculate as calculatePieceCid } from '@filoz/synapse-core/piece'
+import { calculate as calculatePieceCid, from as pieceCidFrom } from '@filoz/synapse-core/piece'
 import * as fee from 'filecoin-encryption-envelope'
 import { CID } from 'multiformats/cid'
 import { ENCRYPTED_FILE_NAME, unsealBytes } from '../common/encryption.js'
@@ -231,6 +231,12 @@ export async function manifestPlan(options: {
   fetchPiece: (pieceCid: string) => Promise<Uint8Array>
 }): Promise<{ objects: RestoreRow[]; notBackedUp: number; recorded: string[] }> {
   const { pieceCid, owner, source, fetchPiece } = options
+  // Every provider would be asked for it, twice, before a typo came out.
+  try {
+    pieceCidFrom(pieceCid)
+  } catch (error) {
+    throw new Error(`not a piece CID: "${pieceCid}"`, { cause: error })
+  }
   const head = await readHead(await fetchPiece(pieceCid))
   if (`${head.network}:${head.owner.toLowerCase()}:` !== owner) {
     throw new Error(`manifest ${pieceCid} is for wallet ${head.owner} on ${head.network}, not this one`)

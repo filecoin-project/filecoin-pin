@@ -919,6 +919,9 @@ describe('stageGcsObject with --encrypt', () => {
     const provider = providerOf(pack, { pieceCid: head, bytes: forged })
     const options = { ...restoreOptions(join(dir, 'absent.db'), provider), manifest: head }
     await expect(runRestore(options)).rejects.toThrow(/do not match the piece CID/)
+    const asked = provider.requests.length
+    await expect(runRestore({ ...options, manifest: '' })).rejects.toThrow(/not a piece CID/)
+    expect(provider.requests).toHaveLength(asked)
   })
 
   it('stores a manifest again only when the backup changed or a copy failed', async () => {
