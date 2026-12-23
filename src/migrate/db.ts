@@ -113,6 +113,20 @@ export interface StagedMemberInfo {
   memberSha256: string
 }
 
+/** One backed-up object and the committed pack (piece) that holds it. */
+export interface RestoreRow {
+  url: string
+  cid: string
+  /** As last listed: the size and CRC32C of the backed-up version unless `stale`. */
+  size: number
+  crc32c: string | null
+  encrypted: 0 | 1
+  /** The object changed in the bucket since; `cid` is the older version, the last one backed up. */
+  stale: 0 | 1
+  pieceCid: string
+  private: 0 | 1
+}
+
 export class MigrationDB {
   #db: DatabaseSync
   /** The sqlite file path this instance opened, so callers can echo it back. */
@@ -133,6 +147,54 @@ export class MigrationDB {
     // Foreign keys are enforced: node:sqlite opens with
     // enableForeignKeyConstraints = true (covered by a test).
     this.#migrate()
+  }
+
+  /**
+   * What a restore of `url` (one object, else every object whose URL starts with it) needs, across
+   * the sources of `owner` (`network:address:`) in the DB at `path`: each backed-up object with the
+   * committed pack holding it, and how many matching objects have no committed pack yet. An object
+   * backed up under several sources (`gs://bk/` and `gs://bk/x/`) comes back once, at its newest version.
+   */
+  static restorePlan(
+    path: string,
+    owner: string,
+    url: string
+  ): { objects: RestoreRow[]; notBackedUp: number; recorded: string[] } {
+    const db = new MigrationDB(path, '')
+    try {
+      const mine = 'substr(s.scope, 1, length(?1)) = ?1'
+      const exact = db.#db.prepare(`SELECT 1 FROM sources s WHERE ${mine} AND s.url = ?2 LIMIT 1`).get(owner, url)
+      const match = exact == null ? 'substr(s.url, 1, length(?2)) = ?2' : 's.url = ?2'
+      const objects = db.#db
+        .prepare(
+          // Generations are decimal strings, so longer then greater is newer.
+          `SELECT url, cid, size, crc32c, encrypted, stale, pieceCid, private FROM (
+             SELECT s.url, s.cid, s.size, s.crc32c, s.group_key_id IS NOT NULL AS encrypted,
+                    s.cid_generation IS NOT s.generation AS stale, m.sub_piece_cid AS pieceCid,
+                    COALESCE((SELECT private FROM source_modes WHERE scope = s.scope), 0) AS private,
+                    row_number() OVER (PARTITION BY s.url
+                      ORDER BY length(s.cid_generation) DESC, s.cid_generation DESC, m.sub_piece_cid) AS pick
+             FROM sources s
+             JOIN sub_piece_members m ON m.scope = s.scope AND m.member_cid = s.cid
+             WHERE ${mine} AND ${match} AND EXISTS (
+               SELECT 1 FROM uploads u
+               WHERE u.scope = s.scope AND u.sub_piece_cid = m.sub_piece_cid AND u.status = 'committed'))
+           WHERE pick = 1
+           ORDER BY pieceCid, url`
+        )
+        .all(owner, url) as unknown as RestoreRow[]
+      const total = db.#db
+        .prepare(`SELECT count(DISTINCT s.url) AS n FROM sources s WHERE ${mine} AND ${match}`)
+        .get(owner, url)
+      const recorded = db.#db.prepare(`SELECT scope FROM source_modes s WHERE ${mine} ORDER BY scope`).all(owner)
+      return {
+        objects,
+        notBackedUp: Number(total?.n ?? 0) - objects.length,
+        recorded: recorded.map((r) => String(r.scope).slice(owner.length)),
+      }
+    } finally {
+      db.close()
+    }
   }
 
   /** Whether any wallet or network has state for `source` (`gs://bucket/prefix`) in the DB at `path`. */

@@ -408,7 +408,7 @@ function binMembers(
   })
 }
 
-async function buildOneBin(
+export async function buildOneBin(
   bin: PackedBin,
   carStore: string,
   memberPaths: Map<string, string>,

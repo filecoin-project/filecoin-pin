@@ -171,16 +171,19 @@ async function* capped(source: AsyncIterable<Uint8Array>, limit: bigint): AsyncG
  * The declared size of the whole tree (every file's UnixFS size, counted wherever it is linked)
  * is checked against the free space in `outDir` before the claim, so a small CAR that links one
  * leaf many times cannot fill the disk; each file is also stopped at its declared size.
+ *
+ * `carPath` may be a reader the caller opened, and closes: indexing a CAR reads all of it, so
+ * whoever extracts many roots from one CAR indexes it once.
  */
 export async function extractUnixfs(
-  carPath: string,
+  carPath: string | CarIndexedReader,
   root: CID,
   outDir: string,
   onClaim?: (path: string) => void
 ): Promise<{ files: number; dirs: number; path: string }> {
   const { outExists } = await checkOutputDir(outDir)
   if (!outExists) await mkdir(outDir, { mode: 0o700 })
-  const car = await CarIndexedReader.fromFile(carPath)
+  const car = typeof carPath === 'string' ? await CarIndexedReader.fromFile(carPath) : carPath
   const reader = anyCidVersion(car)
   const blockstore = {
     async *get(cid: { bytes: Uint8Array }): AsyncGenerator<Uint8Array> {
@@ -261,6 +264,6 @@ export async function extractUnixfs(
     removeDecryptOutput(outDir, !outExists, claimed)
     throw error
   } finally {
-    await car.close()
+    if (typeof carPath === 'string') await car.close()
   }
 }
