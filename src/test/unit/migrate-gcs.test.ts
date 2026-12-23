@@ -845,6 +845,11 @@ describe('stageGcsObject with --encrypt', () => {
 
     const options = restoreOptions(dbPath, provider)
     expect((await runRestore(options)).restored.sort()).toEqual(['a.bin', 'b.bin'])
+    const known = MigrationDB.restorePlan(dbPath, OWNER_SCOPE, 'gs://bk/').objects
+    expect(known.map(({ url, size }) => [url, size]).sort()).toEqual([
+      ['gs://bk/a.bin', 1000],
+      ['gs://bk/b.bin', null],
+    ])
     // a.bin is known by its checksum; b.bin's was lost to the newer listing, so the pack decides.
     expect((await runRestore(options)).skipped.sort()).toEqual(['a.bin', 'b.bin'])
   })
