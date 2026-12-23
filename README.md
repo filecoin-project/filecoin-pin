@@ -422,7 +422,7 @@ In session-key mode, each command checks only the on-chain permissions it needs 
 | `data-set terminate` | `terminateService` |
 | Pinning server (`filecoin-pinning-server`) | `createDataSet`, `addPieces`, `schedulePieceRemovals` |
 | `payments deposit`, `payments withdraw`, `payments fund`, `payments setup --auto` | Owner wallet only (session keys are refused) |
-| `add --encrypt`, `add --private`, `add --group <path>`; `get` and `decrypt` on encrypted or private content; `get-share-link` | The scopes above for `add`, plus a group key [Grant](documentation/glossary.md#grant) that covers the group written or read (`login --scopes createDataSet,addPieces,encrypt` for the whole group key, `login --group <path>` for one group). `get`, `decrypt` and `get-share-link` need no on-chain scope, only the Grant; a Share Link for a private upload also needs a Grant that allows delegation. |
+| `add --encrypt`, `add --private`, `add --group <path>`, `backup --encrypt`; `get` and `decrypt` on encrypted or private content; `get-share-link` | The scopes above for `add`, plus a group key [Grant](documentation/glossary.md#grant) that covers the group written or read (`login --scopes createDataSet,addPieces,encrypt` for the whole group key, `login --group <path>` for one group). `get`, `decrypt` and `get-share-link` need no on-chain scope, only the Grant; a Share Link for a private upload also needs a Grant that allows delegation. |
 
 If the session key is missing a required scope, the command fails up front with a console link to approve the missing scope with the owner wallet, plus the equivalent `filecoin-pin session authorize` / `filecoin-pin session create` commands for the account owner to run.
 
