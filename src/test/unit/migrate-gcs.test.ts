@@ -807,6 +807,32 @@ describe('stageGcsObject with --encrypt', () => {
     expect(lines.filter((line) => line.startsWith('Warning'))).toEqual([])
   })
 
+  it('restores the last committed version while a newer one is staged but not committed', async () => {
+    const dbPath = join(dir, 'state.db')
+    const old = randomBytes(1000)
+    const provider = providerOf(await backUp(dbPath, { 'a.bin': old }))
+    const newer = randomBytes(2000)
+    const member = await stageGcsObject('gs://bk/a.bin', dir, {}, fakeBucket({ 'a.bin': newer }), 'g2')
+    const db = new MigrationDB(dbPath, `${OWNER_SCOPE}gs://bk/`)
+    const newest = { url: 'gs://bk/a.bin', size: 2000, generation: 'g2', crc32c: await crcOf(newer) }
+    list(db, [newest])
+    db.recordSourceSuccess('gs://bk/a.bin', member)
+
+    const restored = async (name: string) => {
+      const outDir = join(dir, name)
+      const result = await runRestore({ ...restoreOptions(dbPath, provider), outDir })
+      expect(result).toMatchObject({ restored: ['a.bin'], failed: [], notBackedUp: 0 })
+      return await readFile(join(outDir, 'a.bin'))
+    }
+    expect((await restored('staged')).equals(old)).toBe(true)
+
+    // Deleted from the bucket with the newer version's import lost: only the old one can ever be read.
+    db.recordPieceFailure(member.cid, 'staged file lost', 'other')
+    list(db, [])
+    db.close()
+    expect((await restored('deleted')).equals(old)).toBe(true)
+  })
+
   it('reads a database from before the backed-up size and checksum were recorded', async () => {
     const dbPath = join(dir, 'state.db')
     const provider = providerOf(await backUp(dbPath, { 'a.bin': randomBytes(1000), 'b.bin': randomBytes(1000) }))
