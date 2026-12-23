@@ -5,14 +5,9 @@ import pino from 'pino'
 import { concat, type Hex, keccak256, sha256, slice, toHex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
-import { ownerGroupKey } from '../../common/group-key.js'
+import { OWNER_WALLET_REQUIRED, ownerGroupKey } from '../../common/group-key.js'
 import type { DataSetSummary } from '../../core/data-set/index.js'
-import {
-  assertMigrateDataSets,
-  MIGRATE_OWNER_WALLET_REQUIRED,
-  migrateGroupKey,
-  sourceGroupKeyId,
-} from '../../migrate/migrate.js'
+import { assertMigrateDataSets, migrateGroupKey, sourceGroupKeyId } from '../../migrate/migrate.js'
 import { groupKeyCommitment, OTHER_SESSION_KEY, OWNER } from '../fixtures/group-key-grants.js'
 
 const { mockListDataSets } = vi.hoisted(() => ({ mockListDataSets: vi.fn() }))
@@ -143,7 +138,7 @@ describe('migrateGroupKey', () => {
   it('needs the owner wallet, failing before any lookup for a session key or read-only client', async () => {
     const noOwner = { client: { account: OWNER.address }, chain: { id: 314159 } } as unknown as Synapse
     mockListDataSets.mockClear()
-    await expect(migrateGroupKey(noOwner, SOURCE)).rejects.toThrow(MIGRATE_OWNER_WALLET_REQUIRED)
+    await expect(migrateGroupKey(noOwner, SOURCE)).rejects.toThrow(OWNER_WALLET_REQUIRED)
     expect(mockListDataSets).not.toHaveBeenCalled()
   })
 })

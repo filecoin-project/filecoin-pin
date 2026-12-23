@@ -41,7 +41,7 @@ import type { Logger } from 'pino'
 import type { Address, Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { listDataSets } from '../core/data-set/index.js'
-import type { SynapseSetupConfig } from '../core/synapse/index.js'
+import { getClientAddress, type SynapseSetupConfig } from '../core/synapse/index.js'
 import { log } from '../utils/cli-logger.js'
 import {
   ENCRYPTION_VERSION,
@@ -372,11 +372,15 @@ export const groupLoginCommand = (group: string | undefined): string =>
 /**
  * The Grant a session key writes `group` with (undefined: the Grant's own group): the narrowest
  * one that covers it. With no group named and several Grants, the whole group key's Grant if held,
- * else the caller must choose.
+ * else the caller must choose: `choose` says how, for a command without `--group`.
  *
  * @throws GrantError when no Grant covers the group, or the choice is ambiguous.
  */
-export function grantForWrite(grants: readonly OpenedGrant[], group: string | undefined): OpenedGrant {
+export function grantForWrite(
+  grants: readonly OpenedGrant[],
+  group: string | undefined,
+  choose = 'choose one with --group'
+): OpenedGrant {
   const [first] = grants
   if (first == null) throw new GrantError(`This session key has no group key Grant. Run \`${GRANT_LOGIN_COMMAND}\`.`)
   if (group == null) {
@@ -384,7 +388,7 @@ export function grantForWrite(grants: readonly OpenedGrant[], group: string | un
     const whole = grants.find((g) => g.group == null)
     if (whole != null) return whole
     throw new GrantError(
-      `This session key holds Grants for several groups (${grants.map((g) => g.group).join(', ')}): choose one with --group.`
+      `This session key holds Grants for several groups (${grants.map((g) => g.group).join(', ')}): ${choose}.`
     )
   }
   const picked = pickGrant(
@@ -410,13 +414,30 @@ export async function grantGroupKey(
   synapse: Synapse,
   grants: readonly OpenedGrant[],
   group: string | undefined,
-  logger?: Logger
+  logger?: Logger,
+  choose?: string
 ): Promise<OwnerGroupKey> {
   try {
-    return await writeWith(synapse, grantForWrite(grants, group), group, logger)
+    return await writeWith(synapse, grantForWrite(grants, group, choose), group, logger)
   } finally {
     for (const g of grants) g.key.fill(0)
   }
+}
+
+/**
+ * The group key (and group) a session key writes under, from its Grants. A missing or invalid
+ * Grant, or a group no Grant covers, throws before anything is packed or uploaded: never fall
+ * back to plaintext. `choose` is passed to {@link grantForWrite}.
+ */
+export async function sessionGroupKey(
+  synapse: Synapse,
+  sessionKey: Hex,
+  group: string | undefined,
+  logger?: Logger,
+  choose?: string
+): Promise<OwnerGroupKey> {
+  const session = { sessionKey, walletAddress: getClientAddress(synapse) }
+  return grantGroupKey(synapse, await loadGroupKeyGrants(session, synapse.chain.id), group, logger, choose)
 }
 
 async function writeWith(
