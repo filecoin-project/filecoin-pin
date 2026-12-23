@@ -29,6 +29,7 @@ import {
 import { sourceGroupKeyId } from '../../migrate/migrate.js'
 import { buildOneBin, sealedBinBuilder } from '../../migrate/pack-cars.js'
 import { fetchPack, fileCrc32c, restoreFromPack, runRestore } from '../../migrate/restore.js'
+import { storeManifest } from '../../migrate/store-manifest.js'
 import { GROUP_KEY, OWNER } from '../fixtures/group-key-grants.js'
 
 const adc = vi.hoisted(() => ({
@@ -805,6 +806,102 @@ describe('stageGcsObject with --encrypt', () => {
     lines.length = 0
     await runRestore(options)
     expect(lines.filter((line) => line.startsWith('Warning'))).toEqual([])
+  })
+
+  /** Providers that keep what a manifest writer stores and commits. */
+  function manifestStore(failing: string[] = []) {
+    const pieces = new Map<string, { pieceCid: string; bytes: Buffer }>()
+    const commits: Array<{ dataSetId: string; pieceCids: string[] }> = []
+    return {
+      pieces,
+      commits,
+      store: (dbPath: string, prefix = '') => {
+        const db = new MigrationDB(dbPath, `${OWNER_SCOPE}gs://bk/${prefix}`)
+        return storeManifest(db, {
+          source: `gs://bk/${prefix}`,
+          owner: OWNER_SCOPE.split(':')[1] ?? '',
+          chainId: 314159,
+          network: OWNER_SCOPE.split(':')[0] ?? '',
+          listedAt: new Date(0),
+          dataSetIds: ['1', '2'],
+          contextFor: async (dataSetId) => ({
+            providerId: '9',
+            store: async (data, { pieceCid }) => {
+              const bytes = Buffer.from(data as Uint8Array)
+              pieces.set(String(pieceCid), { pieceCid: String(pieceCid), bytes })
+              return { pieceCid, size: bytes.length }
+            },
+            commit: async ({ pieces: committed }) => {
+              if (failing.includes(dataSetId)) throw new Error('commit failed')
+              commits.push({ dataSetId, pieceCids: committed.map((piece) => String(piece.pieceCid)) })
+              return { txHash: '0x1', pieceIds: committed.map(() => 1n), dataSetId: BigInt(dataSetId) }
+            },
+          }),
+        }).finally(() => db.close())
+      },
+    }
+  }
+
+  it('restores from the stored manifest on a machine without the state database', async () => {
+    const dbPath = join(dir, 'state.db')
+    const objects = { 'x/a.bin': randomBytes(1000), 'x/b.bin': randomBytes(2000), 'y.bin': randomBytes(10) }
+    const first = await backUp(dbPath, { 'x/a.bin': objects['x/a.bin'], 'y.bin': objects['y.bin'] })
+    const second = await backUp(dbPath, { 'x/b.bin': objects['x/b.bin'] })
+    const db = new MigrationDB(dbPath, `${OWNER_SCOPE}gs://bk/`)
+    db.addSources([{ url: 'gs://bk/x/never.bin', size: 1, generation: 'g1', crc32c: null }])
+    db.close()
+    const manifests = manifestStore()
+    const stored = await manifests.store(dbPath)
+    expect(stored).toMatchObject({ stored: true })
+    // Each copy gets the head and its segment in one commit, the head last.
+    expect(manifests.commits.map((commit) => commit.dataSetId)).toEqual(['1', '2'])
+    expect(manifests.commits[0]?.pieceCids).toHaveLength(2)
+    expect(manifests.commits[0]?.pieceCids.at(-1)).toBe(stored?.pieceCid)
+
+    const provider = providerOf(first, second, ...manifests.pieces.values())
+    const options = {
+      ...restoreOptions(join(dir, 'absent.db'), provider),
+      manifest: stored?.pieceCid,
+      source: 'gs://bk/x/',
+    }
+    const result = await runRestore(options)
+    expect(result.restored.sort()).toEqual(['a.bin', 'b.bin'])
+    expect(result).toMatchObject({ failed: [], notBackedUp: 1 })
+    expect((await readFile(join(options.outDir, 'b.bin'))).equals(objects['x/b.bin'])).toBe(true)
+    expect((await runRestore(options)).skipped.sort()).toEqual(['a.bin', 'b.bin'])
+
+    // One object by its name, and a manifest that is another wallet's.
+    const one = await runRestore({ ...options, source: 'gs://bk/x/a.bin', outDir: join(dir, 'one') })
+    expect(one).toMatchObject({ restored: ['a.bin'], notBackedUp: 0 })
+    await expect(runRestore({ ...options, owner: 'calibration:0xother:' })).rejects.toThrow(/is for wallet/)
+  })
+
+  it('refuses a manifest whose bytes are not the piece asked for', async () => {
+    const dbPath = join(dir, 'state.db')
+    const pack = await backUp(dbPath, { 'a.bin': randomBytes(1000) })
+    const manifests = manifestStore()
+    const head = (await manifests.store(dbPath))?.pieceCid ?? ''
+    const forged = Buffer.from(manifests.pieces.get(head)?.bytes.toString().replace('"seq":1', '"seq":2') ?? '')
+    const provider = providerOf(pack, { pieceCid: head, bytes: forged })
+    const options = { ...restoreOptions(join(dir, 'absent.db'), provider), manifest: head }
+    await expect(runRestore(options)).rejects.toThrow(/do not match the piece CID/)
+  })
+
+  it('stores a manifest again only when the backup changed or a copy failed', async () => {
+    const dbPath = join(dir, 'state.db')
+    await backUp(dbPath, { 'a.bin': randomBytes(1000) })
+    await expect(manifestStore(['2']).store(dbPath)).rejects.toThrow('commit failed')
+
+    const manifests = manifestStore()
+    const first = await manifests.store(dbPath)
+    expect(first).toMatchObject({ stored: true })
+    expect(await manifests.store(dbPath)).toEqual({ pieceCid: first?.pieceCid, stored: false })
+    expect(manifests.commits).toHaveLength(2)
+
+    await backUp(dbPath, { 'b.bin': randomBytes(1000) })
+    const next = await manifests.store(dbPath)
+    const head = JSON.parse(manifests.pieces.get(next?.pieceCid ?? '')?.bytes.toString() ?? '{}')
+    expect(head).toMatchObject({ prevHead: first?.pieceCid, snapshot: { seq: 2, objects: 2, bytes: 2000 } })
   })
 
   it('reads a database from before the backed-up size and checksum were recorded', async () => {

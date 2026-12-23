@@ -128,7 +128,7 @@ export interface DirectUploadDeps {
   dataSetPieceId(synapse: Synapse, dataSetId: string, pieceCid: string): Promise<string | null>
 }
 
-function wrapContext(ctx: StorageContext): UploadContextLike {
+export function wrapContext(ctx: StorageContext): UploadContextLike {
   const serviceURL = ctx.provider.pdp.serviceURL
   return {
     providerId: String(ctx.provider.id),

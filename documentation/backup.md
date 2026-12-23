@@ -24,7 +24,15 @@ State for a `gs://` source lives in its own `migrate-gcs.db`, apart from the CID
 
 `filecoin-pin restore gs://bucket[/prefix-or-object] <output-dir>` writes backed-up objects back to disk under their object paths. It works for plain, `--encrypt` and `--private` backups, with the same wallet and `--network` as the backup. Name one object to restore just that object, or a prefix to restore everything under it; paths are relative to the folder the source you type ends in, so `gs://bucket/scans/` restores `scans/a.tiff` as `<output-dir>/a.tiff`.
 
-Restore reads the state database the backup wrote, which maps each object to the pack holding it. Keep that file: run restore on the machine that has it, or copy it and pass `--db`. Without it, a single object can still be fetched with `filecoin-pin get <cid>` if you know its CID.
+Restore reads the state database the backup wrote, which maps each object to the pack holding it. Run restore on the machine that has it, or copy it and pass `--db`. Without it, a single object can still be fetched with `filecoin-pin get <cid>` if you know its CID.
+
+An unencrypted backup also stores that map with the data, as a manifest: small pieces in the same data sets, written at the end of each run that changed something. The run prints the manifest's piece CID. With it, any machine that has the same wallet can restore, with no state database:
+
+```sh
+filecoin-pin restore gs://bucket/prefix <output-dir> --manifest <piece-cid>
+```
+
+Keep that line: nothing lists stored manifests yet. A stored manifest is as public as the objects. It names the bucket and every object, with sizes and checksums. Pass `--no-manifest` to `backup` to not store one. `--encrypt` and `--private` backups do not store a manifest yet, so for those keep the state database. If a manifest cannot be stored, the run says so and exits 1, and the next run tries again; the objects themselves are backed up either way.
 
 Whole packs are downloaded, about 1000 MiB each, and checked against their piece CID before anything is written, so restoring one object needs room for its pack. A file already in `<output-dir>` is never replaced: one whose CRC32C matches the checksum the bucket listed for the object is skipped, so re-running after a failure resumes, and any other fails that object. Where the bucket listed no CRC32C (CMEK objects), the size is compared instead. Two objects whose names differ only by case cannot both be restored to a case-insensitive file system (the macOS default): the second one fails. An object that changed in the bucket after its last backup is restored at the backed-up version, with a warning; so is one that was deleted from the bucket. The run ends with a `Restore summary:` line and exits 0 only when every matching object is on disk.
 

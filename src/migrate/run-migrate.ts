@@ -89,6 +89,8 @@ export interface MigrateSummary extends DirectUploadSummary {
    * the run is incomplete and a re-run picks them up.
    */
   unpacked: string[]
+  /** The backup's manifest could not be stored. Set by the command, after the run. */
+  manifestFailed?: boolean
 }
 
 /** Raised into parked download workers when nothing can ever free the budget. */

@@ -1,5 +1,6 @@
 import { createReadStream, createWriteStream, existsSync, rmSync } from 'node:fs'
-import { link, mkdir, mkdtemp, rm, stat } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -30,6 +31,7 @@ import { log as cliLog } from '../utils/cli-logger.js'
 import { MigrationDB } from './db.js'
 import { parseGcsUrl } from './gcs.js'
 import { migrateDbPath } from './migrate.js'
+import { manifestPlan } from './store-manifest.js'
 
 export interface PackedObject {
   /** The object's path under the source, e.g. `scans/a.tiff`. */
@@ -195,6 +197,8 @@ export async function restoreFromPack(
 export interface RestoreOptions {
   /** The state database `backup` wrote. */
   dbPath: string
+  /** Piece CID of the manifest `backup` stored: read instead of the state database. */
+  manifest?: string | undefined
   /** `network:address:`, the owner's part of every scope in the database. */
   owner: string
   /** `gs://bucket/object`, or a prefix of the objects to restore. */
@@ -211,6 +215,22 @@ export interface RestoreOptions {
   onScratch?: (dir: string) => void
 }
 
+/** Fetches manifest pieces from the owner's providers, each checked against its piece CID. */
+function manifestFetcher(options: RestoreOptions): (pieceCid: string) => Promise<Uint8Array> {
+  let providers: Promise<string[]> | undefined
+  return async (pieceCid) => {
+    providers ??= options.providers(false)
+    const dir = await mkdtemp(join(tmpdir(), 'filecoin-pin-manifest-'))
+    try {
+      const path = join(dir, 'piece')
+      await fetchPack(pieceCid, await providers, path, { ...(options.fetch != null && { fetch: options.fetch }) })
+      return await readFile(path)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+}
+
 /**
  * Restore the backed-up objects under `source` into `outDir`, one whole pack at a time. A pack
  * whose objects are all on disk already is not downloaded, so a re-run resumes.
@@ -221,15 +241,19 @@ export async function runRestore(options: RestoreOptions): Promise<RestoreResult
   if (gcs == null) throw new Error(`restore reads gs:// backups; got ${options.source}`)
   // As `backup` keys a source, the bucket always with its slash: `gs://bk` must not match `gs://bk-prod/`.
   const source = `gs://${gcs.bucket}/${gcs.prefix}`
-  if (!existsSync(dbPath)) {
+  if (options.manifest == null && !existsSync(dbPath)) {
     throw new Error(
-      `no backup state at ${dbPath}: restore needs the state database from the machine that ran the backup; copy it here or pass --db`
+      `no backup state at ${dbPath}: restore needs the state database from the machine that ran the backup; copy it here, pass --db, or pass --manifest with the piece CID \`backup\` printed`
     )
   }
-  const { objects, notBackedUp, recorded } = MigrationDB.restorePlan(dbPath, owner, source)
+  const { objects, notBackedUp, recorded } =
+    options.manifest == null
+      ? MigrationDB.restorePlan(dbPath, owner, source)
+      : await manifestPlan({ pieceCid: options.manifest, owner, source, fetchPiece: manifestFetcher(options) })
   if (objects.length === 0) {
     const known = recorded.length === 0 ? 'none for this wallet and network' : recorded.join(', ')
-    throw new Error(`no backed-up objects match ${source} in ${dbPath} (backups recorded there: ${known})`)
+    const place = options.manifest == null ? dbPath : `manifest ${options.manifest}`
+    throw new Error(`no backed-up objects match ${source} in ${place} (backups recorded there: ${known})`)
   }
   // Paths are relative to the folder the typed source ends in, as `aws s3 cp` and rclone do.
   const base = source.slice(0, source.lastIndexOf('/') + 1)
@@ -329,7 +353,7 @@ export async function runRestore(options: RestoreOptions): Promise<RestoreResult
 export async function runRestoreFromCli(
   source: string,
   outDir: string,
-  options: CLIAuthOptions & { db?: string }
+  options: CLIAuthOptions & { db?: string; manifest?: string }
 ): Promise<boolean> {
   intro(pc.bold('Filecoin Pin Restore'))
   let scratch: string | undefined
@@ -357,6 +381,7 @@ export async function runRestoreFromCli(
     const result = await runRestore({
       dbPath: migrateDbPath(getDataDirectory(), options.db, true),
       owner: `${getNetworkSlug(synapse.chain)}:${address.toLowerCase()}:`,
+      manifest: options.manifest,
       source,
       outDir,
       providers: (restricted) => ownProviderUrls(synapse, logger, restricted),

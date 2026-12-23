@@ -41,6 +41,10 @@ export const migrateCommand = new Command('backup')
     'Back up even though uploads are private by default (login --private-uploads, FILECOIN_PIN_UPLOADS). Cannot be combined with --private.'
   )
   .option(
+    '--no-manifest',
+    'Do not store the manifest, the list of object names and where each is stored, with an unencrypted gs:// backup. Anyone can read a stored one; without it, only the state database can restore.'
+  )
+  .option(
     '--db <file>',
     'Migrate state database path (default: migrate.db in the filecoin-pin data directory, migrate-gcs.db for gs:// sources)'
   )
