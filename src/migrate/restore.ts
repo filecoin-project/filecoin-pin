@@ -1,5 +1,5 @@
 import { createReadStream, createWriteStream, existsSync, rmSync } from 'node:fs'
-import { link, mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Readable, Transform } from 'node:stream'
@@ -31,7 +31,7 @@ import { log as cliLog } from '../utils/cli-logger.js'
 import { MigrationDB } from './db.js'
 import { parseGcsUrl } from './gcs.js'
 import { migrateDbPath } from './migrate.js'
-import { manifestPlan } from './store-manifest.js'
+import { manifestPlan, readManifestPiece } from './store-manifest.js'
 
 export interface PackedObject {
   /** The object's path under the source, e.g. `scans/a.tiff`. */
@@ -215,16 +215,32 @@ export interface RestoreOptions {
   onScratch?: (dir: string) => void
 }
 
-/** Fetches manifest pieces from the owner's providers, each checked against its piece CID. */
+/**
+ * Fetches manifest pieces from the owner's providers, each checked against its piece CID and opened
+ * when sealed. The piece CID does not say whether the backup is private, so the gated path is tried
+ * once the open one fails.
+ */
 function manifestFetcher(options: RestoreOptions): (pieceCid: string) => Promise<Uint8Array> {
-  let providers: Promise<string[]> | undefined
+  const { authorizations } = options
+  const doFetch = options.fetch == null ? {} : { fetch: options.fetch }
+  let gated = false
   return async (pieceCid) => {
-    providers ??= options.providers(false)
     const dir = await mkdtemp(join(tmpdir(), 'filecoin-pin-manifest-'))
+    const path = join(dir, 'piece')
+    const download = async (): Promise<void> =>
+      fetchPack(pieceCid, await options.providers(gated), path, {
+        ...(gated && authorizations != null && { authorizations }),
+        ...doFetch,
+      })
     try {
-      const path = join(dir, 'piece')
-      await fetchPack(pieceCid, await providers, path, { ...(options.fetch != null && { fetch: options.fetch }) })
-      return await readFile(path)
+      await download().catch(async (error: unknown) => {
+        if (gated || authorizations == null) throw error
+        gated = true
+        await download().catch((again: unknown) => {
+          throw new Error(`${reasonOf(error)}; as a private piece: ${reasonOf(again)}`, { cause: again })
+        })
+      })
+      return await readManifestPiece(path, options.resolveKey)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

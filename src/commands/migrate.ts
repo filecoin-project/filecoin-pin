@@ -42,7 +42,7 @@ export const migrateCommand = new Command('backup')
   )
   .option(
     '--no-manifest',
-    'Do not store the manifest, the list of object names and where each is stored, with an unencrypted gs:// backup. Anyone can read a stored one; without it, only the state database can restore.'
+    'Do not store the manifest, the list of object names and where each is stored, with a gs:// backup. It is encrypted when the backup is, and as public as the objects otherwise; without it, only the state database can restore.'
   )
   .option(
     '--db <file>',

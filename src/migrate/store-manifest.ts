@@ -4,8 +4,14 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto'
+import { readFile, rm } from 'node:fs/promises'
+import type { WriteTarget } from '@filoz/keysmith'
 import { calculate as calculatePieceCid } from '@filoz/synapse-core/piece'
+import * as fee from 'filecoin-encryption-envelope'
 import { CID } from 'multiformats/cid'
+import { ENCRYPTED_FILE_NAME, unsealBytes } from '../common/encryption.js'
+import { newPieceKey } from '../common/group-key.js'
+import { createCarFromStream } from '../core/unixfs/car-builder.js'
 import type { MigrationDB, RestoreRow } from './db.js'
 import type { UploadContextLike } from './direct-upload.js'
 import { parseGcsUrl } from './gcs.js'
@@ -19,6 +25,9 @@ import {
   readRecords,
   writeSegments,
 } from './manifest.js'
+
+/** Public in a sealed manifest piece's envelope: tells it from a sealed pack without the key. */
+export const MANIFEST_CONTENT_TYPE = 'application/vnd.filecoin.backup-manifest+ndjson'
 
 /** The part of an upload context a manifest needs. */
 export type ManifestContext = Pick<UploadContextLike, 'providerId' | 'store' | 'commit'>
@@ -34,8 +43,40 @@ export interface StoreManifestOptions {
   writer?: string
   /** The data sets this run wrote to; each gets a copy. Older ones the backup names may have ended. */
   dataSetIds: string[]
+  /** For `--encrypt` and `--private` backups: the group key the objects were written under. */
+  encryption?: { target: WriteTarget; private: boolean } | undefined
   /** A context bound to an existing data set. */
   contextFor: (dataSetId: string) => Promise<ManifestContext>
+}
+
+/**
+ * One manifest piece as an envelope under a fresh key of `target`, wrapped as a single-root
+ * `encrypted.fee` CAR: the shape of a sealed pack, and the only one a private data set accepts.
+ */
+async function sealPiece(bytes: Uint8Array, target: WriteTarget): Promise<Uint8Array> {
+  const { cek, appMetadata } = newPieceKey(target)
+  let path: string | undefined
+  try {
+    const envelope = new Blob([new Uint8Array(bytes)])
+      .stream()
+      .pipeThrough(fee.encrypt({ cek, contentLength: bytes.length, contentType: MANIFEST_CONTENT_TYPE, appMetadata }))
+    path = (await createCarFromStream(envelope, ENCRYPTED_FILE_NAME)).carPath
+    return new Uint8Array(await readFile(path))
+  } finally {
+    cek.fill(0)
+    if (path != null) await rm(path, { force: true })
+  }
+}
+
+/** The records in the manifest piece downloaded to `path`, opened first when it is sealed. */
+export async function readManifestPiece(path: string, resolveKey: fee.KeyResolver): Promise<Uint8Array> {
+  const bytes = await readFile(path)
+  // A plain piece is JSON lines, so it starts with a brace; a CAR starts with its header's length, never 0x7b here.
+  if (bytes[0] === 0x7b) return bytes
+  return await unsealBytes(path, (info) => {
+    if (info.contentType !== MANIFEST_CONTENT_TYPE) throw new Error('this piece is not a manifest')
+    return resolveKey(info)
+  })
 }
 
 const nameIn = (bucket: string, url: string): string => url.slice(`gs://${bucket}/`.length)
@@ -43,7 +84,8 @@ const nameIn = (bucket: string, url: string): string => url.slice(`gs://${bucket
 /** The records of a source's backup and the data sets they refer to, from the state database. */
 export function manifestRecords(
   db: MigrationDB,
-  bucket: string
+  bucket: string,
+  sealedPacks = false
 ): { records: Array<ObjRecord | PackRecord | FailRecord>; dataSets: ManifestHeader['dataSets'] } {
   const dataSets: ManifestHeader['dataSets'] = []
   const copies = new Map<string, number[]>()
@@ -74,6 +116,7 @@ export function manifestRecords(
         pieceCid: row.pieceCid,
         size: row.pieceSize,
         in: copies.get(row.pieceCid) ?? [],
+        ...(sealedPacks && { sealed: true }),
       })
     }
     records.push({
@@ -106,26 +149,37 @@ export async function storeManifest(
 ): Promise<{ pieceCid: string; stored: boolean } | null> {
   const gcs = parseGcsUrl(options.source)
   if (gcs == null) throw new Error(`only gs:// sources have a manifest; got ${options.source}`)
-  const { records, dataSets } = manifestRecords(db, gcs.bucket)
+  const { records, dataSets } = manifestRecords(db, gcs.bucket, options.encryption?.private)
   if (dataSets.length === 0 || options.dataSetIds.length === 0) return null
 
-  const pieces: Array<{ pieceCid: string; bytes: Uint8Array }> = []
-  const segments: ManifestHeader['segments'] = []
-  for await (const { bytes, records: count } of writeSegments('gcs', records)) {
-    const pieceCid = String(await calculatePieceCid(bytes))
-    pieces.push({ pieceCid, bytes })
-    segments.push({ pieceCid, records: count })
+  // Compared before sealing: a sealed piece differs every time, its key being new.
+  const hash = createHash('sha256').update(JSON.stringify(dataSets))
+  const plain: Array<{ bytes: Uint8Array; records: number }> = []
+  for await (const segment of writeSegments('gcs', records)) {
+    hash.update(segment.bytes)
+    plain.push(segment)
   }
-  const digest = createHash('sha256').update(JSON.stringify({ segments, dataSets })).digest('hex')
+  const digest = hash.digest('hex')
   const last = db.storedManifest()
   if (last?.digest === digest) return { pieceCid: last.headPieceCid, stored: false }
+
+  const target = options.encryption?.target
+  const pieces: Array<{ pieceCid: string; bytes: Uint8Array }> = []
+  const addPiece = async (plaintext: Uint8Array): Promise<string> => {
+    const bytes = target == null ? plaintext : await sealPiece(plaintext, target)
+    const pieceCid = String(await calculatePieceCid(bytes))
+    pieces.push({ pieceCid, bytes })
+    return pieceCid
+  }
+  const segments: ManifestHeader['segments'] = []
+  for (const { bytes, records: count } of plain) segments.push({ pieceCid: await addPiece(bytes), records: count })
 
   const live = records.filter((record): record is ObjRecord => record.t === 'obj' && record.deletedAt == null)
   const sourceId = last?.sourceId ?? randomBytes(8).toString('hex')
   const seq = (last?.seq ?? 0) + 1
   const head = encodeHead({
     format: 'backup-manifest/1',
-    requires: [],
+    requires: options.encryption?.private === true ? ['sealed-packs'] : [],
     ...(options.writer != null && { writer: options.writer }),
     owner: options.owner.toLowerCase(),
     chainId: options.chainId,
@@ -138,13 +192,18 @@ export async function storeManifest(
       objects: live.length,
       bytes: live.reduce((sum, object) => sum + object.size, 0),
     },
-    encryption: null,
+    encryption:
+      options.encryption == null
+        ? null
+        : {
+            groupKeyId: options.encryption.target.ref.groupKeyId,
+            mode: options.encryption.private ? 'private' : 'encrypt',
+          },
     dataSets,
     segments,
     prevHead: last?.headPieceCid ?? null,
   })
-  const headPieceCid = String(await calculatePieceCid(head))
-  pieces.push({ pieceCid: headPieceCid, bytes: head })
+  const headPieceCid = await addPiece(head)
 
   await Promise.all(
     options.dataSetIds.map(async (dataSetId) => {
@@ -161,7 +220,7 @@ export async function storeManifest(
 /**
  * What a restore of `source` needs, from the stored manifest whose head is the piece `pieceCid`: the
  * same plan `MigrationDB.restorePlan` makes from the state database. `fetchPiece` returns a piece's
- * bytes checked against its CID, so the one CID the caller trusts vouches for every record.
+ * content (opened, when sealed) once its bytes are checked against its CID, so the one CID the caller trusts vouches for every record.
  */
 export async function manifestPlan(options: {
   pieceCid: string

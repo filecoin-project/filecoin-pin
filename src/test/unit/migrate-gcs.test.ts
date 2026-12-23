@@ -809,7 +809,7 @@ describe('stageGcsObject with --encrypt', () => {
   })
 
   /** Providers that keep what a manifest writer stores and commits. */
-  function manifestStore(failing: string[] = []) {
+  function manifestStore(failing: string[] = [], encryption?: { target: WriteTarget; private: boolean }) {
     const pieces = new Map<string, { pieceCid: string; bytes: Buffer }>()
     const commits: Array<{ dataSetId: string; pieceCids: string[] }> = []
     return {
@@ -824,6 +824,7 @@ describe('stageGcsObject with --encrypt', () => {
           network: OWNER_SCOPE.split(':')[0] ?? '',
           listedAt: new Date(0),
           dataSetIds: ['1', '2'],
+          encryption,
           contextFor: async (dataSetId) => ({
             providerId: '9',
             store: async (data, { pieceCid }) => {
@@ -874,6 +875,39 @@ describe('stageGcsObject with --encrypt', () => {
     const one = await runRestore({ ...options, source: 'gs://bk/x/a.bin', outDir: join(dir, 'one') })
     expect(one).toMatchObject({ restored: ['a.bin'], notBackedUp: 0 })
     await expect(runRestore({ ...options, owner: 'calibration:0xother:' })).rejects.toThrow(/is for wallet/)
+  })
+
+  it('seals the manifest of a private backup and restores from it with the key alone', async () => {
+    const dbPath = join(dir, 'state.db')
+    const objects = { 'county/deed.pdf': randomBytes(70_000), 'scan.tiff': randomBytes(1000) }
+    const pack = await backUp(dbPath, objects, { sealed: true })
+    const manifests = manifestStore([], { target, private: true })
+    const stored = await manifests.store(dbPath)
+    for (const { bytes } of manifests.pieces.values()) {
+      for (const leak of ['deed.pdf', 'gs://bk', 'backup-manifest/1']) expect(bytes.includes(leak)).toBe(false)
+    }
+    // Sealing uses a new key each time, yet an unchanged backup is still recognized.
+    expect(await manifests.store(dbPath)).toEqual({ pieceCid: stored?.pieceCid, stored: false })
+
+    const provider = providerOf(pack, ...manifests.pieces.values())
+    const options = {
+      ...restoreOptions(join(dir, 'absent.db'), provider),
+      manifest: stored?.pieceCid,
+      // The open data sets hold none of it.
+      providers: async (restricted: boolean) => (restricted ? ['https://sp'] : []),
+    }
+    await expect(runRestore(options)).rejects.toThrow(/no provider holds it/)
+
+    const authorizations = async () => ['FOC-Grant reaches']
+    const result = await runRestore({ ...options, authorizations })
+    expect(result).toMatchObject({ failed: [], notBackedUp: 0 })
+    for (const [name, bytes] of Object.entries(objects)) {
+      expect((await readFile(join(options.outDir, name))).equals(bytes)).toBe(true)
+    }
+    expect(provider.requests.every(({ url }) => url.startsWith('https://sp/download/'))).toBe(true)
+
+    // A sealed pack is not taken for a manifest.
+    await expect(runRestore({ ...options, authorizations, manifest: pack.pieceCid })).rejects.toThrow(/not a manifest/)
   })
 
   it('refuses a manifest whose bytes are not the piece asked for', async () => {
