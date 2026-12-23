@@ -249,7 +249,7 @@ export async function runRestore(options: RestoreOptions): Promise<RestoreResult
   const { objects, notBackedUp, recorded } =
     options.manifest == null
       ? MigrationDB.restorePlan(dbPath, owner, source)
-      : await manifestPlan({ pieceCid: options.manifest, owner, source, fetchPiece: manifestFetcher(options) })
+      : await manifestPlan({ pieceCid: options.manifest, owner, source, fetchPiece: manifestFetcher(options), log })
   if (objects.length === 0) {
     const known = recorded.length === 0 ? 'none for this wallet and network' : recorded.join(', ')
     const place = options.manifest == null ? dbPath : `manifest ${options.manifest}`

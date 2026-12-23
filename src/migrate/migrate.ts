@@ -493,7 +493,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
       }
 
       if (migrateIncomplete(summary)) {
-        outro('Backup finished with CIDs not backed up; see the summary above')
+        outro('Backup incomplete; see the summary above')
       } else {
         outro('Backup completed successfully')
       }
