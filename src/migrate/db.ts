@@ -130,6 +130,31 @@ export interface RestoreRow {
   private: 0 | 1
 }
 
+/** A `gs://` object as a stored manifest records it, with the committed pack that holds it, if one does. */
+export interface ManifestRow {
+  url: string
+  /** Null when no version of the object is in a committed pack. */
+  pieceCid: string | null
+  pieceSize: number | null
+  cid: string
+  size: number | null
+  generation: string
+  crc32c: string | null
+  deletedAt: string | null
+  error: string | null
+  /** The bucket listed a newer version since. */
+  stale: 0 | 1
+}
+
+/** The last manifest stored for a source: what the next one follows. */
+export interface StoredManifest {
+  sourceId: string
+  seq: number
+  headPieceCid: string
+  /** Hash of the records and copies it holds, to tell whether a new one would say anything new. */
+  digest: string
+}
+
 export class MigrationDB {
   #db: DatabaseSync
   /** The sqlite file path this instance opened, so callers can echo it back. */
@@ -199,6 +224,69 @@ export class MigrationDB {
     } finally {
       db.close()
     }
+  }
+
+  /**
+   * Every object of this source at its newest committed version, in an order that only changes when
+   * the backup does.
+   */
+  manifestRows(): ManifestRow[] {
+    return this.#db
+      .prepare(
+        `WITH held AS (
+           SELECT v.url, v.cid, v.generation, v.size, v.crc32c, m.sub_piece_cid AS pieceCid,
+                  row_number() OVER (PARTITION BY v.url
+                    ORDER BY length(v.generation) DESC, v.generation DESC, m.sub_piece_cid) AS pick
+           FROM source_versions v
+           JOIN sub_piece_members m ON m.scope = v.scope AND m.member_cid = v.cid
+           WHERE v.scope = ?1 AND EXISTS (
+             SELECT 1 FROM uploads u
+             WHERE u.scope = m.scope AND u.sub_piece_cid = m.sub_piece_cid AND u.status = 'committed'))
+         SELECT s.url, h.pieceCid, p.assembled_car_length AS pieceSize, h.cid, h.size, h.generation, h.crc32c,
+                s.deleted_at AS deletedAt, s.error, h.generation IS NOT s.generation AS stale
+         FROM sources s
+         LEFT JOIN held h ON h.url = s.url AND h.pick = 1
+         LEFT JOIN sub_pieces p ON p.scope = s.scope AND p.sub_piece_cid = h.pieceCid
+         WHERE s.scope = ?1 ORDER BY h.pieceCid, s.url`
+      )
+      .all(this.scope) as unknown as ManifestRow[]
+  }
+
+  /** Where each pack of this source is committed. */
+  committedCopies(): Array<{ pieceCid: string; providerId: string; dataSetId: string }> {
+    return this.#db
+      .prepare(
+        `SELECT sub_piece_cid AS pieceCid, provider_id AS providerId, data_set_id AS dataSetId FROM uploads
+         WHERE scope = ? AND status = 'committed' AND data_set_id IS NOT NULL
+         ORDER BY sub_piece_cid, role, provider_id`
+      )
+      .all(this.scope) as unknown as Array<{ pieceCid: string; providerId: string; dataSetId: string }>
+  }
+
+  storedManifest(): StoredManifest | null {
+    const row = this.#db
+      .prepare(
+        'SELECT source_id AS sourceId, seq, head_piece_cid AS headPieceCid, digest FROM manifests WHERE scope = ?'
+      )
+      .get(this.scope) as StoredManifest | undefined
+    return row ?? null
+  }
+
+  recordManifest(manifest: StoredManifest): void {
+    this.#db
+      .prepare(
+        `INSERT INTO manifests (scope, source_id, seq, head_piece_cid, digest, stored_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(scope) DO UPDATE SET source_id = excluded.source_id, seq = excluded.seq,
+           head_piece_cid = excluded.head_piece_cid, digest = excluded.digest, stored_at = excluded.stored_at`
+      )
+      .run(
+        this.scope,
+        manifest.sourceId,
+        manifest.seq,
+        manifest.headPieceCid,
+        manifest.digest,
+        new Date().toISOString()
+      )
   }
 
   /** Whether any wallet or network has state for `source` (`gs://bucket/prefix`) in the DB at `path`. */
@@ -315,6 +403,15 @@ export class MigrationDB {
         scope        TEXT PRIMARY KEY,
         group_key_id TEXT,
         private      INTEGER NOT NULL DEFAULT 0
+      );
+      -- The newest manifest stored with each source's backup (see manifest.ts).
+      CREATE TABLE IF NOT EXISTS manifests (
+        scope          TEXT PRIMARY KEY,
+        source_id      TEXT NOT NULL,
+        seq            INTEGER NOT NULL,
+        head_piece_cid TEXT NOT NULL,
+        digest         TEXT NOT NULL,
+        stored_at      TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS provider_windows (
         scope             TEXT NOT NULL,

@@ -39,6 +39,7 @@ import {
   isSessionKeyMode,
 } from '../core/synapse/index.js'
 import { getNetworkSlug } from '../core/upload/index.js'
+import { name as packageName, version as packageVersion } from '../core/utils/version.js'
 import { privateUploadsByDefault } from '../login/settings-file.js'
 import { parseCLIAuth, parseContextSelectionOptions } from '../utils/cli-auth.js'
 import {
@@ -53,10 +54,12 @@ import {
 import { log as cliLog } from '../utils/cli-logger.js'
 import { chainSupportsFilbeam, printEgressNotice } from '../utils/cli-options-egress.js'
 import { MigrationDB } from './db.js'
+import { wrapContext } from './direct-upload.js'
 import { DEFAULT_ASSUMED_WINDOW_MS } from './gc-window.js'
 import { adcFetch, type GcsFetch, gcsHasObjects, gcsSource, listGcsObjects, parseGcsUrl } from './gcs.js'
 import { DEFAULT_PACK_TARGET_BYTES, MAX_UPLOAD_BYTES, MIN_UPLOAD_BYTES, sealedBinBuilder } from './pack-cars.js'
 import { type MigrateSummary, runMigrate } from './run-migrate.js'
+import { storeManifest } from './store-manifest.js'
 import { parseCidList } from './util.js'
 
 /**
@@ -447,6 +450,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     try {
       db.addCids(cids)
       const groupKeyId = groupKey?.target.ref.groupKeyId
+      const listedAt = new Date()
       const objects =
         gcs != null && gcsFetch != null
           ? await registerListing(db, sourceArg, gcs, gcsFetch, groupKeyId, normalized.private)
@@ -480,9 +484,16 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
       })
 
       printSummary(summary)
+      if (gcs != null && options.manifest !== false) {
+        summary.manifestFailed = !(await storeRunManifest(db, synapse, summary, {
+          source: gcsSourceKey(gcs),
+          listedAt,
+          encrypted: normalized.encrypt,
+        }))
+      }
 
       if (migrateIncomplete(summary)) {
-        outro('Backup finished with CIDs not backed up; see the summary above')
+        outro('Backup incomplete; see the summary above')
       } else {
         outro('Backup completed successfully')
       }
@@ -504,6 +515,53 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
     throw new CliFatal(msg, { cause: error instanceof Error ? error : undefined })
   } finally {
     groupKey?.target.key.fill(0)
+  }
+}
+
+/**
+ * Store the source's manifest and print how to restore from it. False when it could not be stored: the
+ * objects are safe, but only this machine's state database can restore them until a re-run stores it.
+ */
+async function storeRunManifest(
+  db: MigrationDB,
+  synapse: Synapse,
+  summary: MigrateSummary,
+  { source, listedAt, encrypted }: { source: string; listedAt: Date; encrypted: boolean }
+): Promise<boolean> {
+  if (encrypted) {
+    // Unsealed, it would publish every object name and checksum.
+    cliLog.line(`No manifest is stored for an encrypted backup yet: keep ${db.path} to restore from`)
+    cliLog.flush()
+    return true
+  }
+  try {
+    const manifest = await storeManifest(db, {
+      source,
+      owner: getClientAddress(synapse),
+      chainId: synapse.chain.id,
+      network: getNetworkSlug(synapse.chain),
+      listedAt,
+      writer: `${packageName}/${packageVersion}`,
+      dataSetIds: summary.providers.flatMap(({ dataSetId }) => dataSetId ?? []),
+      contextFor: async (dataSetId) =>
+        wrapContext(await synapse.storage.createContext({ dataSetId: BigInt(dataSetId) })),
+    })
+    if (manifest != null) {
+      cliLog.line(`Manifest: ${manifest.pieceCid}${manifest.stored ? '' : ' (nothing changed since it was stored)'}`)
+      cliLog.line(
+        `Restore on any machine with this wallet: filecoin-pin restore ${source} <output-dir> --manifest ${manifest.pieceCid}`
+      )
+      for (const reason of manifest.failed) {
+        cliLog.line(pc.yellow(`One copy of the manifest was not stored (re-run to retry): ${reason}`))
+      }
+    }
+    return manifest == null || manifest.failed.length === 0
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    cliLog.line(pc.yellow(`The manifest was not stored (re-run to retry): ${reason}`))
+    return false
+  } finally {
+    cliLog.flush()
   }
 }
 
@@ -559,6 +617,7 @@ export function migrateIncomplete(summary: MigrateSummary): boolean {
     summary.overCap.length > 0 ||
     summary.unpacked.length > 0 ||
     summary.unstored.length > 0 ||
+    summary.manifestFailed === true ||
     summary.providers.some((p) => p.failed > 0 || p.collected > 0 || p.addUnconfirmed > 0)
   )
 }
