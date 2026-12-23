@@ -28,7 +28,7 @@ import {
 } from '../../migrate/gcs.js'
 import { sourceGroupKeyId } from '../../migrate/migrate.js'
 import { buildOneBin, sealedBinBuilder } from '../../migrate/pack-cars.js'
-import { fetchPack, fileCrc32c, restoreFromPack, runRestore } from '../../migrate/restore.js'
+import { fetchPack, fileCrc32c, listLine, restoreFromPack, restorePlan, runRestore } from '../../migrate/restore.js'
 import { storeManifest } from '../../migrate/store-manifest.js'
 import { GROUP_KEY, OWNER } from '../fixtures/group-key-grants.js'
 
@@ -916,6 +916,12 @@ describe('stageGcsObject with --encrypt', () => {
       expect((await readFile(join(options.outDir, name))).equals(bytes)).toBe(true)
     }
     expect(provider.requests.every(({ url }) => url.startsWith('https://sp/download/'))).toBe(true)
+
+    const listed = await restorePlan({ ...options, authorizations })
+    expect(listed.objects.map((row) => JSON.parse(listLine(row, true)))).toMatchObject([
+      { url: 'gs://bk/county/deed.pdf', size: 70_000, pieceCid: pack.pieceCid, private: true, deletedAt: null },
+      { url: 'gs://bk/scan.tiff', size: 1000, pieceCid: pack.pieceCid, private: true, deletedAt: null },
+    ])
 
     // A sealed pack is not taken for a manifest.
     await expect(runRestore({ ...options, authorizations, manifest: pack.pieceCid })).rejects.toThrow(/not a manifest/)
