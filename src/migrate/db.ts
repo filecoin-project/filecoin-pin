@@ -113,6 +113,20 @@ export interface StagedMemberInfo {
   memberSha256: string
 }
 
+/** One backed-up object and the committed pack (piece) that holds it. */
+export interface RestoreRow {
+  url: string
+  cid: string
+  /** As last listed: the size and CRC32C of the backed-up version unless `stale`. */
+  size: number
+  crc32c: string | null
+  encrypted: 0 | 1
+  /** The object changed in the bucket since; `cid` is the older version, the last one backed up. */
+  stale: 0 | 1
+  pieceCid: string
+  private: 0 | 1
+}
+
 export class MigrationDB {
   #db: DatabaseSync
   /** The sqlite file path this instance opened, so callers can echo it back. */
@@ -133,6 +147,54 @@ export class MigrationDB {
     // Foreign keys are enforced: node:sqlite opens with
     // enableForeignKeyConstraints = true (covered by a test).
     this.#migrate()
+  }
+
+  /**
+   * What a restore of `url` (one object, else every object whose URL starts with it) needs, across
+   * the sources of `owner` (`network:address:`) in the DB at `path`: each backed-up object with the
+   * committed pack holding it, and how many matching objects have no committed pack yet. An object
+   * backed up under several sources (`gs://bk/` and `gs://bk/x/`) comes back once, at its newest version.
+   */
+  static restorePlan(
+    path: string,
+    owner: string,
+    url: string
+  ): { objects: RestoreRow[]; notBackedUp: number; recorded: string[] } {
+    const db = new MigrationDB(path, '')
+    try {
+      const mine = 'substr(s.scope, 1, length(?1)) = ?1'
+      const exact = db.#db.prepare(`SELECT 1 FROM sources s WHERE ${mine} AND s.url = ?2 LIMIT 1`).get(owner, url)
+      const match = exact == null ? 'substr(s.url, 1, length(?2)) = ?2' : 's.url = ?2'
+      const objects = db.#db
+        .prepare(
+          // Generations are decimal strings, so longer then greater is newer.
+          `SELECT url, cid, size, crc32c, encrypted, stale, pieceCid, private FROM (
+             SELECT s.url, s.cid, s.size, s.crc32c, s.group_key_id IS NOT NULL AS encrypted,
+                    s.cid_generation IS NOT s.generation AS stale, m.sub_piece_cid AS pieceCid,
+                    COALESCE((SELECT private FROM source_modes WHERE scope = s.scope), 0) AS private,
+                    row_number() OVER (PARTITION BY s.url
+                      ORDER BY length(s.cid_generation) DESC, s.cid_generation DESC, m.sub_piece_cid) AS pick
+             FROM sources s
+             JOIN sub_piece_members m ON m.scope = s.scope AND m.member_cid = s.cid
+             WHERE ${mine} AND ${match} AND EXISTS (
+               SELECT 1 FROM uploads u
+               WHERE u.scope = s.scope AND u.sub_piece_cid = m.sub_piece_cid AND u.status = 'committed'))
+           WHERE pick = 1
+           ORDER BY pieceCid, url`
+        )
+        .all(owner, url) as unknown as RestoreRow[]
+      const total = db.#db
+        .prepare(`SELECT count(DISTINCT s.url) AS n FROM sources s WHERE ${mine} AND ${match}`)
+        .get(owner, url)
+      const recorded = db.#db.prepare(`SELECT scope FROM source_modes s WHERE ${mine} ORDER BY scope`).all(owner)
+      return {
+        objects,
+        notBackedUp: Number(total?.n ?? 0) - objects.length,
+        recorded: recorded.map((r) => String(r.scope).slice(owner.length)),
+      }
+    } finally {
+      db.close()
+    }
   }
 
   /** Whether any wallet or network has state for `source` (`gs://bucket/prefix`) in the DB at `path`. */
@@ -243,7 +305,8 @@ export class MigrationDB {
       -- Outlives its sources rows: a replaced version's staged piece is on none of them.
       CREATE TABLE IF NOT EXISTS source_modes (
         scope        TEXT PRIMARY KEY,
-        group_key_id TEXT
+        group_key_id TEXT,
+        private      INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS provider_windows (
         scope             TEXT NOT NULL,
@@ -257,6 +320,10 @@ export class MigrationDB {
       INSERT OR IGNORE INTO source_modes (scope, group_key_id)
         SELECT scope, max(group_key_id) FROM sources GROUP BY scope;
     `)
+    const modeColumns = this.#db.prepare('PRAGMA table_info(source_modes)').all() as Array<{ name: string }>
+    if (!modeColumns.some((column) => column.name === 'private')) {
+      this.#db.exec('ALTER TABLE source_modes ADD COLUMN private INTEGER NOT NULL DEFAULT 0')
+    }
   }
 
   /** Register CIDs for processing. Existing rows are left untouched (resumable). */
@@ -312,19 +379,28 @@ export class MigrationDB {
   /**
    * Throws if the scope has staged work under another group key or the other `--encrypt` mode.
    * `staging` also refuses a scope with nothing staged yet: the mode it was registered in is the one to stage in.
+   * `private` is `--private`; left out, the recorded visibility is not compared.
    */
-  assertSourceMode(groupKeyId?: string, staging = false): void {
+  assertSourceMode(
+    groupKeyId?: string,
+    { staging = false, private: isPrivate }: { staging?: boolean; private?: boolean } = {}
+  ): void {
     const other = this.#db
       .prepare(
-        `SELECT group_key_id FROM source_modes WHERE scope = ?1 AND group_key_id IS NOT ?2
+        `SELECT group_key_id, private FROM source_modes
+         WHERE scope = ?1 AND (group_key_id IS NOT ?2 OR (?4 IS NOT NULL AND private IS NOT ?4))
            AND (?3 OR EXISTS (SELECT 1 FROM pieces WHERE scope = ?1))`
       )
-      .get(this.scope, groupKeyId ?? null, staging ? 1 : 0) as { group_key_id: string | null } | undefined
+      .get(this.scope, groupKeyId ?? null, staging ? 1 : 0, isPrivate == null ? null : Number(isPrivate)) as
+      | { group_key_id: string | null; private: number }
+      | undefined
     if (other != null) {
-      const mode = (id: string | null): string =>
-        id == null ? 'without --encrypt' : `with --encrypt under group key ${id}`
+      const mode = (id: string | null, priv: boolean): string => {
+        if (id == null) return 'without --encrypt'
+        return `with ${priv ? '--private' : '--encrypt'} under group key ${id}`
+      }
       throw new Error(
-        `this source was migrated ${mode(other.group_key_id)} in ${this.path}, not ${mode(groupKeyId ?? null)}; re-run it that way`
+        `this source was migrated ${mode(other.group_key_id, other.private === 1)} in ${this.path}, not ${mode(groupKeyId ?? null, isPrivate ?? other.private === 1)}; re-run it that way`
       )
     }
   }
@@ -333,18 +409,19 @@ export class MigrationDB {
    * Record the mode this run lists the scope in and relabel the objects already registered.
    * Throws as `assertSourceMode` does: only a scope with nothing staged changes mode.
    */
-  recordSourceMode(groupKeyId?: string): void {
-    this.assertSourceMode(groupKeyId)
-    this.#transaction(() => this.#setSourceMode(groupKeyId))
+  recordSourceMode(groupKeyId?: string, { private: isPrivate = false }: { private?: boolean } = {}): void {
+    this.assertSourceMode(groupKeyId, { private: isPrivate })
+    this.#transaction(() => this.#setSourceMode(groupKeyId, isPrivate))
   }
 
-  #setSourceMode(groupKeyId?: string): void {
+  /** Without `isPrivate` the recorded visibility stays. */
+  #setSourceMode(groupKeyId?: string, isPrivate?: boolean): void {
     this.#db
       .prepare(
-        `INSERT INTO source_modes (scope, group_key_id) VALUES (?, ?)
-         ON CONFLICT(scope) DO UPDATE SET group_key_id = excluded.group_key_id`
+        `INSERT INTO source_modes (scope, group_key_id, private) VALUES (?1, ?2, COALESCE(?3, 0))
+         ON CONFLICT(scope) DO UPDATE SET group_key_id = excluded.group_key_id, private = COALESCE(?3, private)`
       )
-      .run(this.scope, groupKeyId ?? null)
+      .run(this.scope, groupKeyId ?? null, isPrivate == null ? null : Number(isPrivate))
     this.#db
       .prepare('UPDATE sources SET group_key_id = ?2 WHERE scope = ?1 AND group_key_id IS NOT ?2')
       .run(this.scope, groupKeyId ?? null)

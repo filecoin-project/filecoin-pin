@@ -97,7 +97,7 @@ export const READ_KEY = 'read'
 export const READ_RESTRICTED = 'restricted'
 
 /**
- * `read` is set only by `add --private`, never by `--data-set-metadata`, so no data set
+ * `read` is set only by `add --private` and `backup --private`, never by `--data-set-metadata`, so no data set
  * is created with a visibility the upload did not choose (such as restricted plaintext).
  */
 export function assertNoReadMetadata(dataSetMetadata: Record<string, string> | undefined): void {

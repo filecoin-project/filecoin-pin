@@ -244,11 +244,11 @@ The [IPFS Root CID](#ipfs-root-cid) of the original content of an [Encrypted Upl
 
 ## Private Data Set
 
-A [Data Set](#data-set) created with `read: restricted` [Metadata](#metadata) by `add --private`. Its [Service Provider](#service-provider) serves its pieces only on the authenticated `/download/` path, to a request carrying a [Claim Chain](#claim-chain) from the [Owner](#owner) that reaches the piece's [Group Key](#group-key) or [Group](#group): the Owner wallet itself, a [Session Key](#session-key) presenting its [Grant](#grant), or a private [Share Link](#share-link). It is one of three kinds of data set Filecoin Pin writes, which `data-set show` and `data-set ls` print as Visibility:
+A [Data Set](#data-set) created with `read: restricted` [Metadata](#metadata) by `add --private` or `backup --private`. Its [Service Provider](#service-provider) serves its pieces only on the authenticated `/download/` path, to a request carrying a [Claim Chain](#claim-chain) from the [Owner](#owner) that reaches the piece's [Group Key](#group-key) or [Group](#group): the Owner wallet itself, a [Session Key](#session-key) presenting its [Grant](#grant), or a private [Share Link](#share-link). It is one of three kinds of data set Filecoin Pin writes, which `data-set show` and `data-set ls` print as Visibility:
 
 - `public`: plain uploads (`add`, `import`, `backup`/`migrate`).
 - `public encrypted`: `add --encrypt`, tagged `foc/enc`, `foc/gkid` and `foc/kc`; anyone can download the ciphertext.
-- `private`: `add --private`, tagged the same plus `read: restricted`; every upload on it is encrypted.
+- `private`: `add --private` and `backup --private`, tagged the same plus `read: restricted`; every upload on it is encrypted.
 
 The kind is fixed at creation, and each kind takes only its own uploads: default reuse never mixes them, and a `--data-set-id` of another kind is refused. A data set with a `read` value this version does not know shows as `unknown visibility` and is never used. See [Three kinds of data set](encryption.md#three-kinds-of-data-set) in the Encryption guide.
 

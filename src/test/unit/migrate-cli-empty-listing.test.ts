@@ -68,6 +68,22 @@ describe('migrate gs:// with an empty listing', () => {
     }
   })
 
+  it('rejects conflicting visibility flags before listing', async () => {
+    await expect(runMigrateFromCli('gs://empty/', { private: true, public: true, copies: '1' })).rejects.toThrow(
+      /mutually exclusive/
+    )
+    expect(fake.adcFetch).not.toHaveBeenCalled()
+  })
+
+  it('allows sealed packs when uploads are private by default', async () => {
+    vi.stubEnv('FILECOIN_PIN_UPLOADS', 'private')
+    try {
+      await expect(runMigrateFromCli('gs://empty/', { private: true, copies: '1' })).rejects.toThrow(/no objects found/)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('backs up with --public while uploads are private by default', async () => {
     vi.stubEnv('FILECOIN_PIN_UPLOADS', 'private')
     try {
@@ -105,6 +121,18 @@ describe('backup gs:// --encrypt with a session key', () => {
     expect(fake.assertUploadFunds.mock.calls[0]?.[2].metadata).toMatchObject({
       'foc/gkid': GROUP_KEY,
       'foc/kc': await groupKeyCommitment(),
+    })
+  })
+
+  it("with --private, tags a restricted data set with the Grant's group key", async () => {
+    vi.stubEnv('GROUP_KEY_GRANT', await makeGrant())
+    const { encrypt: _, ...session } = auth
+    await expect(runMigrateFromCli('gs://bk/', { ...session, private: true, copies: '1' })).rejects.toThrow(
+      /funds check reached/
+    )
+    expect(fake.assertUploadFunds.mock.calls[0]?.[2].metadata).toMatchObject({
+      'foc/gkid': GROUP_KEY,
+      read: 'restricted',
     })
   })
 

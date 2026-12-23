@@ -66,11 +66,11 @@ Every data set Filecoin Pin writes to is one of three kinds, fixed when it is cr
 | --- | --- | --- |
 | `public` | none of the keys below | plain `add`, `import`, `backup`/`migrate` |
 | `public encrypted` | `foc/enc`, `foc/gkid`, `foc/kc` | `add --encrypt` |
-| `private` | `foc/enc`, `foc/gkid`, `foc/kc`, `read: restricted` | `add --private` |
+| `private` | `foc/enc`, `foc/gkid`, `foc/kc`, `read: restricted` | `add --private`, `backup --private` |
 
 - Each kind takes only its own uploads. Default reuse never mixes them, and a `--data-set-id` of another kind is refused before upload (`Data set 12 is public encrypted, this upload is private`). An encrypted or private upload also needs a data set of its own group key.
 - A data set with a `read` value this version does not know, or `read: restricted` without `foc/enc`, shows as `unknown visibility`. It is never reused, and `--data-set-id` pointing at it is refused.
-- Only `add --private` sets `read`: `--data-set-metadata read=…` is refused, so no data set is created with a visibility the upload did not choose.
+- Only `add --private` and `backup --private` set `read`: `--data-set-metadata read=…` is refused, so no data set is created with a visibility the upload did not choose.
 - `--no-ipfs` uploads go to data sets without `withIPFSIndexing`, within each kind. Indexed and `--no-ipfs` data sets never share uploads.
 
 ## Two ways to hold the key
