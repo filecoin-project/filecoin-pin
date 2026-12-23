@@ -262,10 +262,22 @@ export async function runRestore(options: RestoreOptions): Promise<RestoreResult
       `no backup state at ${dbPath}: restore needs the state database from the machine that ran the backup; copy it here, pass --db, or pass --manifest with the piece CID \`backup\` printed`
     )
   }
+  // The owner's providers, listed from the chain once for plain pieces and once for private ones.
+  const providers = new Map<boolean, Promise<string[]>>()
+  const providersOf = (restricted: boolean): Promise<string[]> => {
+    const listed = providers.get(restricted) ?? options.providers(restricted)
+    providers.set(restricted, listed)
+    return listed
+  }
   const { objects, notBackedUp, recorded } =
     options.manifest == null
       ? MigrationDB.restorePlan(dbPath, owner, source)
-      : await manifestPlan({ pieceCid: options.manifest, owner, source, fetchPiece: manifestFetcher(options) })
+      : await manifestPlan({
+          pieceCid: options.manifest,
+          owner,
+          source,
+          fetchPiece: manifestFetcher({ ...options, providers: providersOf }),
+        })
   if (objects.length === 0) {
     const known = recorded.length === 0 ? 'none for this wallet and network' : recorded.join(', ')
     const place = options.manifest == null ? dbPath : `manifest ${options.manifest}`
@@ -283,13 +295,6 @@ export async function runRestore(options: RestoreOptions): Promise<RestoreResult
   }
   // The files this run wrote, to tell a second name for one of them from a file an earlier run left.
   const written = new Set<string>()
-  // The owner's providers, listed from the chain once for plain packs and once for private ones.
-  const providers = new Map<boolean, Promise<string[]>>()
-  const providersOf = (restricted: boolean): Promise<string[]> => {
-    const listed = providers.get(restricted) ?? options.providers(restricted)
-    providers.set(restricted, listed)
-    return listed
-  }
   await mkdir(outDir, { recursive: true, mode: 0o700 })
   const scratch = await mkdtemp(join(outDir, '.restore-'))
   options.onScratch?.(scratch)

@@ -902,13 +902,16 @@ describe('stageGcsObject with --encrypt', () => {
       ...restoreOptions(join(dir, 'absent.db'), provider),
       manifest: stored?.pieceCid,
       // The open data sets hold none of it.
-      providers: async (restricted: boolean) => (restricted ? ['https://sp'] : []),
+      providers: vi.fn(async (restricted: boolean) => (restricted ? ['https://sp'] : [])),
     }
     await expect(runRestore(options)).rejects.toThrow(/no provider holds it/)
+    options.providers.mockClear()
 
     const authorizations = async () => ['FOC-Grant reaches']
     const result = await runRestore({ ...options, authorizations })
     expect(result).toMatchObject({ failed: [], notBackedUp: 0 })
+    // Listing them reads every data set of the wallet from the chain.
+    expect(options.providers.mock.calls).toEqual([[false], [true]])
     for (const [name, bytes] of Object.entries(objects)) {
       expect((await readFile(join(options.outDir, name))).equals(bytes)).toBe(true)
     }
