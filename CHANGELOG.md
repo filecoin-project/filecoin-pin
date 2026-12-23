@@ -1,5 +1,14 @@
 # Changelog
 
+## [3.2.0](https://github.com/filecoin-project/filecoin-pin/compare/v3.1.0...v3.2.0) (2026-12-23)
+
+
+### Features
+
+* **backup:** add --private sealed packs ([#901](https://github.com/filecoin-project/filecoin-pin/issues/901)) ([aee64d4](https://github.com/filecoin-project/filecoin-pin/commit/aee64d453e95aa1a8bbd578d46dfb0c3c4e7456c))
+* **backup:** add restore command ([#904](https://github.com/filecoin-project/filecoin-pin/issues/904)) ([4e4e795](https://github.com/filecoin-project/filecoin-pin/commit/4e4e79561bc8d771cc4a2f4a4c632df35c63533c))
+* **backup:** encrypt with a session key ([#910](https://github.com/filecoin-project/filecoin-pin/issues/910)) ([89d8c49](https://github.com/filecoin-project/filecoin-pin/commit/89d8c4976d101980246103b26ce76383588d1c75)), closes [#860](https://github.com/filecoin-project/filecoin-pin/issues/860)
+
 ## [3.1.0](https://github.com/filecoin-project/filecoin-pin/compare/v3.0.0...v3.1.0) (2026-12-21)
 
 
