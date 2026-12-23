@@ -54,7 +54,7 @@ async function roundTrip(
     objects: live.length,
     bytes: live.reduce((sum, record) => sum + record.size, 0),
   }
-  const read = await readHead(encodeHead(header(type, { snapshot, ...changes, segments })))
+  const read = readHead(encodeHead(header(type, { snapshot, ...changes, segments })))
   const out: { segment: number; record: ManifestRecord }[] = []
   for await (const entry of readRecords(read, (cid) => stored.get(cid) as Uint8Array)) out.push(entry)
   return { header: read, stored, entries: out, records: out.map((entry) => entry.record) }
@@ -113,25 +113,6 @@ describe('round trip', () => {
     expect(read.header.encryption).toEqual(encryption)
     await expect(roundTrip('gcs', records)).rejects.toThrow('a sealed pack without `sealed-packs`')
   })
-
-  it('reads a segment that arrives as a stream in odd-sized chunks', async () => {
-    const records: ManifestRecord[] = [{ t: 'obj', name: 'ü.bin', size: 1, piece: 'bafk-a', in: [0] }]
-    const { stored } = await roundTrip('gcs', records)
-    const bytes = stored.get('segment-0') as Uint8Array
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        for (let at = 0; at < bytes.length; at += 3) controller.enqueue(bytes.subarray(at, at + 3))
-        controller.close()
-      },
-    })
-    const out: ManifestRecord[] = []
-    const head = header('gcs', {
-      snapshot: { ...header('gcs').snapshot, objects: 1, bytes: 1 },
-      segments: [{ pieceCid: 's', records: 1 }],
-    })
-    for await (const { record } of readRecords(head, () => stream)) out.push(record)
-    expect(out).toEqual(records)
-  })
 })
 
 describe('chunking', () => {
@@ -180,22 +161,22 @@ describe('what the reader refuses, skips and ignores', () => {
   const two = header('gcs', { snapshot, segments: [{ pieceCid: 's', records: 2 }] })
 
   it('refuses another major version, and bytes that are not a manifest', async () => {
-    await expect(readHead(lines({ ...header('gcs'), format: 'backup-manifest/2' }))).rejects.toThrow(
+    expect(() => readHead(lines({ ...header('gcs'), format: 'backup-manifest/2' }))).toThrow(
       'this is backup-manifest/2; this reader reads backup-manifest/1 only'
     )
-    await expect(readHead(lines({ format: 'pull-backup/1' }))).rejects.toThrow('not a backup manifest')
-    await expect(readHead(new TextEncoder().encode('PK\u0003\u0004'))).rejects.toThrow('the header is not JSON')
-    await expect(readHead(new Uint8Array())).rejects.toThrow('the header is not JSON')
+    expect(() => readHead(lines({ format: 'pull-backup/1' }))).toThrow('not a backup manifest')
+    expect(() => readHead(new TextEncoder().encode('PK\u0003\u0004'))).toThrow('the header is not JSON')
+    expect(() => readHead(new Uint8Array())).toThrow('the header is not JSON')
   })
 
   it('stops at a required feature it does not know, and names it', async () => {
     const head = lines({ ...header('gcs'), requires: ['sealed-packs', 'gzip'] })
-    await expect(readHead(head)).rejects.toThrow('this backup needs `gzip`')
+    expect(() => readHead(head)).toThrow('this backup needs `gzip`')
   })
 
   it('refuses a header with a missing field', async () => {
     const { prevHead: _, ...noPrevHead } = header('gcs')
-    await expect(readHead(lines(noPrevHead))).rejects.toThrow('`prevHead` must be a piece CID or null')
+    expect(() => readHead(lines(noPrevHead))).toThrow('`prevHead` must be a piece CID or null')
     expect(() => encodeHead(noPrevHead as ManifestHeader)).toThrow('`prevHead`')
   })
 

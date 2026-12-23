@@ -277,6 +277,7 @@ export async function runRestore(options: RestoreOptions): Promise<RestoreResult
           owner,
           source,
           fetchPiece: manifestFetcher({ ...options, providers: providersOf }),
+          log,
         })
   if (objects.length === 0) {
     const known = recorded.length === 0 ? 'none for this wallet and network' : recorded.join(', ')
