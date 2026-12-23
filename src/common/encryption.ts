@@ -157,6 +157,19 @@ export async function unsealPack(sealedPath: string, packPath: string, resolveKe
   }
 }
 
+/** Open a small sealed file into memory, so its plaintext never reaches the disk. */
+export async function unsealBytes(sealedPath: string, resolveKey: fee.KeyResolver): Promise<Uint8Array> {
+  const envelope = await openEnvelope(sealedPath)
+  try {
+    return new Uint8Array(await new Response(envelope.stream.pipeThrough(fee.decrypt(resolveKey))).arrayBuffer())
+  } catch (error) {
+    if (error instanceof fee.errors.KeyResolutionError && error.cause instanceof Error) throw error.cause
+    throw error
+  } finally {
+    await envelope.close()
+  }
+}
+
 type BlockGetter = { get(cid: CID): Promise<{ bytes: Uint8Array } | undefined> }
 
 /**

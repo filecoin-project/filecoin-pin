@@ -59,7 +59,7 @@ import { DEFAULT_ASSUMED_WINDOW_MS } from './gc-window.js'
 import { adcFetch, type GcsFetch, gcsHasObjects, gcsSource, listGcsObjects, parseGcsUrl } from './gcs.js'
 import { DEFAULT_PACK_TARGET_BYTES, MAX_UPLOAD_BYTES, MIN_UPLOAD_BYTES, sealedBinBuilder } from './pack-cars.js'
 import { type MigrateSummary, runMigrate } from './run-migrate.js'
-import { storeManifest } from './store-manifest.js'
+import { type StoreManifestOptions, storeManifest } from './store-manifest.js'
 import { parseCidList } from './util.js'
 
 /**
@@ -488,7 +488,7 @@ export async function runMigrateFromCli(sourceArg: string, options: Record<strin
         summary.manifestFailed = !(await storeRunManifest(db, synapse, summary, {
           source: gcsSourceKey(gcs),
           listedAt,
-          encrypted: normalized.encrypt,
+          encryption: groupKey == null ? undefined : { target: groupKey.target, private: normalized.private },
         }))
       }
 
@@ -526,14 +526,8 @@ async function storeRunManifest(
   db: MigrationDB,
   synapse: Synapse,
   summary: MigrateSummary,
-  { source, listedAt, encrypted }: { source: string; listedAt: Date; encrypted: boolean }
+  { source, listedAt, encryption }: Pick<StoreManifestOptions, 'source' | 'listedAt' | 'encryption'>
 ): Promise<boolean> {
-  if (encrypted) {
-    // Unsealed, it would publish every object name and checksum.
-    cliLog.line(`No manifest is stored for an encrypted backup yet: keep ${db.path} to restore from`)
-    cliLog.flush()
-    return true
-  }
   try {
     const manifest = await storeManifest(db, {
       source,
@@ -541,6 +535,7 @@ async function storeRunManifest(
       chainId: synapse.chain.id,
       network: getNetworkSlug(synapse.chain),
       listedAt,
+      encryption,
       writer: `${packageName}/${packageVersion}`,
       dataSetIds: summary.providers.flatMap(({ dataSetId }) => dataSetId ?? []),
       contextFor: async (dataSetId) =>
