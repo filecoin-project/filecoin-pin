@@ -19,6 +19,7 @@ import {
   resolveConsoleUrl,
 } from '../core/session/console-url.js'
 import { checkAccountReadiness, formatReadinessLines, type UploadFunds } from '../login/index.js'
+import { approvePrompt } from '../login/readiness.js'
 import type { Spinner } from '../utils/cli-helpers.js'
 import { log } from '../utils/cli-logger.js'
 import { CliFatal } from './cli-errors.js'
@@ -128,7 +129,7 @@ export async function assertUploadFunds(
       shortfall > 0n ? summary.availableFunds + shortfall : estimate.costs.lockups.total + estimate.costs.fees.total,
     covered: shortfall === 0n,
   }
-  if (readiness.serviceApproved && estimate.costs.ready) return
+  if (readiness.serviceApproval === 'approved' && estimate.costs.ready) return
 
   const consoleUrl = resolveConsoleUrl()
   const headline = `${pc.red('✗')} Account can't pay for this upload`
@@ -136,8 +137,8 @@ export async function assertUploadFunds(
   else spinner.stop(headline)
   for (const line of formatReadinessLines(readiness, true, funds)) log.line(line)
   // The link on its own line, unstyled, so it copies and parses cleanly.
-  if (!readiness.serviceApproved && funds.covered) {
-    log.line('  Approve the storage service in the console:')
+  if (readiness.serviceApproval !== 'approved' && funds.covered) {
+    log.line(`  ${approvePrompt(readiness.serviceApproval)}`)
     log.line(buildApproveUrl(consoleUrl, synapse.chain.id))
   } else {
     log.line('  Top up (amount pre-filled, one transaction):')

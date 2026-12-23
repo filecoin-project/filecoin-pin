@@ -113,11 +113,91 @@ export interface VerifyCarOptions {
    * bytes with one negative call before trying the next gateway.
    */
   onBytes?: ((delta: number) => void) | undefined
+  /** Like `onBytes`, for a temporary file that is gone before the member is recorded. */
+  onTempBytes?: ((delta: number) => void) | undefined
 }
 
 interface CarSink {
   write(chunk: Uint8Array): Promise<void>
   end(): Promise<void>
+}
+
+const DOWNLOAD_WINDOW_MS = 5 * 60_000
+const MIN_KIB_PER_SECOND = 1
+const MIN_WINDOW_BYTES = MIN_KIB_PER_SECOND * 1024 * (DOWNLOAD_WINDOW_MS / 1000)
+
+/**
+ * A trickle can keep resetting the HTTP idle timeout. Check each full window
+ * of time spent waiting for the gateway, excluding hashing and disk writes.
+ * A large CAR can take as many windows as it needs.
+ */
+function gatewayReader(body: ReadableStream<Uint8Array>) {
+  const reader = body.getReader()
+  let bytes = 0
+  let waitedMs = 0
+  let readingSince: number | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let timeout: StagingError | undefined
+
+  function checkWindow(): StagingError | undefined {
+    if (readingSince == null) return
+    const now = performance.now()
+    waitedMs += now - readingSince
+    readingSince = now
+    while (waitedMs >= DOWNLOAD_WINDOW_MS) {
+      if (bytes < MIN_WINDOW_BYTES) {
+        return new StagingError(
+          `gateway download timed out: received ${bytes} bytes in the last ${DOWNLOAD_WINDOW_MS / 1000}s of waiting (minimum ${MIN_KIB_PER_SECOND} KiB/s)`,
+          'source_gateway_timeout'
+        )
+      }
+      bytes = 0
+      waitedMs -= DOWNLOAD_WINDOW_MS
+    }
+    return undefined
+  }
+
+  // Keep one timer across reads. If it fires during local work the next read re-arms it.
+  function onTimer(): void {
+    timer = undefined
+    if (readingSince == null) return
+    timeout = checkWindow()
+    if (timeout == null) armTimer()
+    else void reader.cancel(timeout).catch(() => undefined)
+  }
+
+  function armTimer(): void {
+    timer ??= setTimeout(onTimer, Math.ceil(DOWNLOAD_WINDOW_MS - waitedMs))
+  }
+
+  return {
+    async read(): Promise<ReadableStreamReadResult<Uint8Array>> {
+      readingSince = performance.now()
+      armTimer()
+      let next: ReadableStreamReadResult<Uint8Array>
+      try {
+        next = await reader.read()
+      } catch (err) {
+        throw (
+          timeout ??
+          checkWindow() ??
+          new StagingError(`gateway stream failed: ${rootCause(err)}`, categoryForFetchError(err), { cause: err })
+        )
+      }
+      // cancel() resolves a pending read as EOF. Check before accepting it or
+      // counting a late chunk toward a window that has already ended.
+      const error = timeout ?? checkWindow()
+      readingSince = undefined
+      if (error != null) throw error
+      if (next.done === false) bytes += next.value.length
+      return next
+    },
+    async close(): Promise<void> {
+      clearTimeout(timer)
+      if (timeout == null) await reader.cancel().catch(() => undefined)
+      reader.releaseLock()
+    },
+  }
 }
 
 /**
@@ -141,15 +221,10 @@ export async function verifyCarStream(
   let tapError: unknown
 
   async function* tap(): AsyncIterable<Uint8Array> {
-    const reader = body.getReader()
+    const reader = gatewayReader(body)
     try {
       for (;;) {
-        let next: ReadableStreamReadResult<Uint8Array>
-        try {
-          next = await reader.read()
-        } catch (err) {
-          throw new StagingError(`gateway stream failed: ${rootCause(err)}`, categoryForFetchError(err), { cause: err })
-        }
+        const next = await reader.read()
         if (next.done) return
         const chunk = next.value
         opts.onBytes?.(chunk.length)
@@ -163,8 +238,7 @@ export async function verifyCarStream(
       tapError = err
       throw err
     } finally {
-      await reader.cancel().catch(() => undefined)
-      reader.releaseLock()
+      await reader.close()
     }
   }
 
@@ -275,8 +349,8 @@ export function createFileSink(filePath: string): FileSink {
 export interface StagedMember {
   /** The CID as requested. */
   cid: string
-  /** PieceCID v2 of the member CAR. */
-  pieceCid: string
+  /** PieceCID v2 of the member CAR; null for a bucket object, whose CAR is built locally. */
+  pieceCid: string | null
   /** Member CAR byte length. */
   rawSize: number
   /** The gateway that served the verified CAR. */

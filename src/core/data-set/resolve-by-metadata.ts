@@ -7,7 +7,7 @@ export type MetadataResolution =
   | { kind: 'no-match' }
   | { kind: 'matched'; dataSetIds: bigint[]; matchedDataSets: DataSetSummary[] }
   | { kind: 'too-many-matches'; matchedIds: bigint[]; matchedDataSets: DataSetSummary[]; expected: number }
-  | { kind: 'too-few-matches'; matchedIds: bigint[]; expected: number }
+  | { kind: 'too-few-matches'; matchedIds: bigint[]; matchedDataSets: DataSetSummary[]; expected: number }
 
 export interface ResolveByMetadataOptions {
   expectedCopies: number
@@ -93,7 +93,7 @@ export async function resolveDataSetIdsByMetadata(
   }
 
   if (matched.length < options.expectedCopies) {
-    return { kind: 'too-few-matches', matchedIds, expected: options.expectedCopies }
+    return { kind: 'too-few-matches', matchedIds, matchedDataSets: matched, expected: options.expectedCopies }
   }
 
   return { kind: 'matched', dataSetIds: matchedIds, matchedDataSets: matched }

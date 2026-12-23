@@ -6,7 +6,14 @@
  */
 
 import { isCancel, multiselect } from '@clack/prompts'
-import { type CopyResult, type FailedAttempt, METADATA_KEYS, type Synapse, type UploadCosts } from '@filoz/synapse-sdk'
+import {
+  type CopyResult,
+  type FailedAttempt,
+  METADATA_KEYS,
+  type PullAuthorization,
+  type Synapse,
+  type UploadCosts,
+} from '@filoz/synapse-sdk'
 import type { CID } from 'multiformats/cid'
 import pc from 'picocolors'
 import type { Logger } from 'pino'
@@ -32,7 +39,13 @@ import { log } from '../utils/cli-logger.js'
 import { truncate } from '../utils/format.js'
 import { createSpinnerFlow } from '../utils/multi-operation-spinner.js'
 import { CliFatal } from './cli-errors.js'
-import { ENCRYPTED_DATA_SET_KEYS } from './group-key.js'
+import {
+  assertNoReadMetadata,
+  dataSetVisibility,
+  ENCRYPTED_DATA_SET_KEYS,
+  READ_KEY,
+  READ_RESTRICTED,
+} from './group-key.js'
 
 /**
  * Find the metadata keys whose values differ across the candidate set.
@@ -228,25 +241,38 @@ export async function resolveDefaultDataSetReuse(
   return chosen
 }
 
-/**
- * Keys a data set must not carry to take this upload. Plain uploads stay out of
- * encrypted data sets, and `--no-ipfs` uploads stay out of IPFS-indexed ones.
- * (IPFS-indexed uploads require `withIPFSIndexing` through the requested
- * metadata instead, so the two never share a data set in either direction.)
- */
-export function uploadExcludedKeys(options: { encrypted: boolean; ipfsIndexing: boolean }): string[] {
+/** Data set keys that rule a data set out for this upload: the encryption keys, `read` or `withIPFSIndexing` the upload doesn't have. */
+export function uploadExcludedKeys(options: {
+  encrypted: boolean
+  restricted?: boolean
+  ipfsIndexing: boolean
+}): string[] {
   return [
     ...(options.encrypted ? [] : ENCRYPTED_DATA_SET_KEYS),
+    ...(options.restricted === true ? [] : [READ_KEY]),
     ...(options.ipfsIndexing ? [] : [METADATA_KEYS.WITH_IPFS_INDEXING]),
   ]
 }
 
+/** Why a data set of unknown visibility can't take this upload. */
+function unknownVisibilityError(id: bigint, metadata: Record<string, string>): Error {
+  if (metadata[READ_KEY] === READ_RESTRICTED) {
+    return new Error(
+      `Data set ${id} is restricted but not encrypted, which filecoin-pin does not support: it cannot take uploads`
+    )
+  }
+  return new Error(
+    `Data set ${id} has a ${READ_KEY} value this version of filecoin-pin does not know (${JSON.stringify(metadata[READ_KEY])}): update filecoin-pin to use it`
+  )
+}
+
 /**
- * Check that explicitly chosen data sets carry `required` and none of
- * `excludedKeys`, so `--data-set-id` cannot put an encrypted upload in a plain
- * or foreign-group-key data set, or a `--no-ipfs` upload in an indexed one.
+ * Check that explicitly chosen data sets have the upload's visibility (see
+ * {@link dataSetVisibility}), carry `required` and none of `excludedKeys`, so
+ * `--data-set-id` cannot put an upload in a data set of another visibility or a
+ * foreign group key, or a `--no-ipfs` upload in an indexed one.
  */
-async function assertExplicitDataSets(
+export async function assertExplicitDataSets(
   synapse: Synapse,
   dataSetIds: bigint[],
   required: Record<string, string>,
@@ -255,10 +281,16 @@ async function assertExplicitDataSets(
 ): Promise<void> {
   const wanted = new Set(dataSetIds)
   const found = await listDataSets(synapse, { filter: (dataSet) => wanted.has(dataSet.dataSetId), logger })
+  const uploadVisibility = dataSetVisibility(required)
   for (const id of dataSetIds) {
     const metadata = found.find((dataSet) => dataSet.dataSetId === id)?.metadata
     if (metadata == null) {
       throw new Error(`Data set ${id} was not found for this wallet, so it cannot be checked for this upload`)
+    }
+    const visibility = dataSetVisibility(metadata)
+    if (visibility === 'unknown visibility') throw unknownVisibilityError(id, metadata)
+    if (visibility !== uploadVisibility) {
+      throw new Error(`Data set ${id} is ${visibility}, this upload is ${uploadVisibility}`)
     }
     for (const [key, value] of Object.entries(required)) {
       if (metadata[key] !== value) {
@@ -304,7 +336,7 @@ export async function resolveUploadTargets(
      * Metadata every target data set must carry (for example the group key of an
      * encrypted upload). Narrows the default reuse and is written to any data set
      * created, without turning on the strict `--data-set-metadata` matching.
-     * Its presence marks the upload as encrypted.
+     * Its presence marks the upload as encrypted, and a `read` key in it as private.
      */
     requiredMetadata?: Record<string, string>
     /** False for `--no-ipfs`: only data sets without `withIPFSIndexing` qualify. Default true. */
@@ -314,7 +346,12 @@ export async function resolveUploadTargets(
   const { withCDN, spinner, logger, requiredMetadata } = options
   const expectedCopies = options.copies ?? DEFAULT_COPIES
   const ipfsIndexing = options.ipfsIndexing ?? true
-  const excludedKeys = uploadExcludedKeys({ encrypted: requiredMetadata != null, ipfsIndexing })
+  assertNoReadMetadata(options.dataSetMetadata)
+  const excludedKeys = uploadExcludedKeys({
+    encrypted: requiredMetadata != null,
+    restricted: requiredMetadata?.[READ_KEY] != null,
+    ipfsIndexing,
+  })
 
   if (contextSelection.dataSetIds != null || contextSelection.providerIds != null) {
     if (contextSelection.dataSetIds != null) {
@@ -358,9 +395,12 @@ export async function resolveUploadTargets(
 
   if (resolution.kind === 'too-few-matches') {
     spinner.stop(`${pc.red('✗')} --data-set-metadata matched too few data sets`)
+    const matches = resolution.matchedDataSets.map((dataSet) => `${dataSet.dataSetId} (provider ${dataSet.providerId})`)
     throw new Error(
-      `--data-set-metadata matched only ${resolution.matchedIds.length} data set(s) (${resolution.matchedIds.join(', ')}) ` +
-        `but expected ${resolution.expected} (lower --copies, widen the filter, or pass --data-set-id).`
+      `--data-set-metadata matched only ${matches.length} data set(s) (${matches.join(', ')}) ` +
+        `but expected ${resolution.expected}. Keep the same --data-set-metadata and repeat --provider-id once per requested copy. ` +
+        'Include the listed providers and choose distinct providers for any remaining copies. ' +
+        'To target existing data sets directly, pass --data-set-id instead.'
     )
   }
 
@@ -424,11 +464,21 @@ export interface UploadFlowOptions {
   /** Data set metadata applied when creating or matching contexts. */
   metadata?: Record<string, string>
 
+  /** Whether the caller encrypted the input, for upload metrics. */
+  encrypted?: boolean
+
   /** Skip IPNI advertisement verification after upload */
   skipIpniVerification?: boolean
 
   /** Inject `withIPFSIndexing` into new or matched data sets (default true). */
   ipfsIndexing?: boolean
+
+  /**
+   * Returns the `Authorization` header for secondary providers' pull requests, such as a grant so they can copy a
+   * private (`read: restricted`) piece from the primary's `/download`. Required for a private upload with
+   * more than one copy.
+   */
+  pullAuthorization?: PullAuthorization
 }
 
 export interface UploadFlowResult extends SynapseUploadResult {
@@ -872,6 +922,7 @@ export async function performUpload(
   const uploadResult = await executeUpload(synapse, carData, rootCid, {
     logger,
     contextId: `${contextType}-${Date.now()}`,
+    ...(options.encrypted !== undefined && { encrypted: options.encrypted }),
     ...(pieceMetadata && { pieceMetadata }),
     ...(options.copies != null && { copies: options.copies }),
     ...(options.providerIds != null && { providerIds: options.providerIds }),
@@ -880,6 +931,7 @@ export async function performUpload(
     ...(options.metadata != null && { metadata: options.metadata }),
     ...(options.skipIpniVerification && { ipniValidation: { enabled: false } }),
     ...(options.ipfsIndexing != null && { ipfsIndexing: options.ipfsIndexing }),
+    ...(options.pullAuthorization != null && { pullAuthorization: options.pullAuthorization }),
     onProgress(event) {
       switch (event.type) {
         case 'uploadProgress': {

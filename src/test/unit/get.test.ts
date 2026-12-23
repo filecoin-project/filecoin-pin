@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Writable } from 'node:stream'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { keyspaceKeys as deriveGroupKey, type PieceMetadata, writeTarget } from '@filoz/keysmith'
+import { decodePresentation, deriveGroupKey, type PieceMetadata, writeTarget } from '@filoz/keysmith'
 import { CarBlockIterator, CarIndexedReader, CarWriter } from '@ipld/car'
 import * as dagCbor from '@ipld/dag-cbor'
 import * as dagPb from '@ipld/dag-pb'
@@ -22,13 +22,15 @@ import { encryptPath } from '../../common/encryption.js'
 import { newPieceKey, ownerKeyResolver, type PieceKey } from '../../common/group-key.js'
 import {
   BODY_IDLE_TIMEOUT_MS,
+  checkFraming,
   DISCOVERY_TIMEOUT_MS,
   FETCH_CONCURRENCY,
   FetchFailedError,
-  ipniProviderUrls,
+  ipniLookup,
   NoProviderError,
   NotUnixfsError,
   type ProviderSource,
+  publicIpniUrls,
   RESPONSE_TIMEOUT_MS,
   UnsupportedHashError,
 } from '../../common/ipfs-car-fetch.js'
@@ -36,8 +38,8 @@ import { type GetOptions, getToDirectory, NotEnoughSpaceError } from '../../comm
 import { createShare } from '../../common/share-link.js'
 import { CAR_CONTENT_TYPE, encodeVarint, isUnsafeName } from '../../common/unixfs-car-layout.js'
 import { createCarFromPath } from '../../core/unixfs/index.js'
-import { runGet } from '../../get/get.js'
-import { makeGrant, SESSION_KEY } from '../fixtures/group-key-grants.js'
+import { runGet, sharedProviders } from '../../get/get.js'
+import { groupKeyCommitment, makeGrant, SESSION_KEY } from '../fixtures/group-key-grants.js'
 
 // Lets a test act right after get claims its entry, before anything is written into it.
 const claimHook = vi.hoisted(() => ({ after: undefined as undefined | ((path: string) => void) }))
@@ -74,6 +76,12 @@ vi.mock('../../core/synapse/index.js', async (importOriginal) => ({
 vi.mock('../../core/data-set/index.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../core/data-set/index.js')>()),
   listDataSets: vi.fn(async () => []),
+}))
+
+const approvedIds = vi.hoisted(() => ({ read: vi.fn(async () => ({ items: [] as bigint[] })) }))
+vi.mock('@filoz/synapse-core/warm-storage', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@filoz/synapse-core/warm-storage')>()),
+  getApprovedProviderIds: approvedIds.read,
 }))
 
 vi.mock('../../utils/cli-auth.js', async (importOriginal) => ({
@@ -181,6 +189,26 @@ function fakeNetwork(providers: Record<string, Handler>, ipni: string[] | Handle
   return { fetch: fetchFn as unknown as typeof fetch, calls, fetched }
 }
 
+/** IPNI metadata of one protocol with no payload (`<varint code><varint 0>`), base64 as the indexer sends it. */
+const metadataOf = (code: number): string => Buffer.from([(code & 0x7f) | 0x80, code >> 7, 0]).toString('base64')
+const ACL = metadataOf(0x0922)
+const GATEWAY = metadataOf(0x0920)
+
+/** An IPNI answer with one record per `[address, metadata]`. */
+const ipniRecords =
+  (records: Array<[string, string?]>): Handler =>
+  async () =>
+    Response.json({
+      MultihashResults: [
+        {
+          ProviderResults: records.map(([addr, Metadata], i) => ({
+            Provider: { ID: `peer${i}`, Addrs: [addr] },
+            ...(Metadata != null && { Metadata }),
+          })),
+        },
+      ],
+    })
+
 const CAR_HEADERS = { 'content-type': `${CAR_CONTENT_TYPE}; version=1; order=dfs; dups=n` }
 
 const serve =
@@ -207,6 +235,10 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   })
   return { promise, resolve }
 }
+
+/** A gated provider answering `/download/` with the stored piece as raw bytes. */
+const servePiece = (piece: Uint8Array) =>
+  (async () => new Response(new Uint8Array(piece), { status: 200 })) as typeof fetch
 
 const only = (...urls: string[]): ProviderSource[] => [{ name: 'Test', find: async () => urls }]
 
@@ -239,7 +271,7 @@ describe('get', () => {
   let pieceKey: () => PieceKey
 
   beforeAll(async () => {
-    const { kk, descriptor } = await deriveGroupKey(OWNER, { owner: OWNER.address, keyspace: GROUP_KEY })
+    const { groupKey: kk, descriptor } = await deriveGroupKey(OWNER, { owner: OWNER.address, groupKeyId: GROUP_KEY })
     const target = writeTarget(descriptor, kk)
     pieceKey = () => newPieceKey(target)
   })
@@ -300,6 +332,84 @@ describe('get', () => {
 
       expect(result).toMatchObject({ encrypted: true, files: 1, provider: GOOD })
       expect((await readFile(join(outDir, 'report.pdf'))).equals(content)).toBe(true)
+    })
+
+    it('decrypts a private piece served from /download/ as add stored it: leaves first, root last', async () => {
+      const content = randomBytes(2.5 * MiB)
+      await writeFile(join(dir, 'report.pdf'), content)
+      const upload = await encryptedUpload(join(dir, 'report.pdf'))
+      const stored = await encodeCar(upload.root, [...upload.blocks].reverse())
+      const download = { cid: upload.root.toString(), authorizations: async () => ['FOC-Grant reaches'] }
+
+      // The gateway order check would refuse this CAR; the stored piece is checked in any order.
+      await expect(get(upload.root, fakeNetwork({ [GOOD]: serve(stored) }), [GOOD])).rejects.toThrow(/out of order/)
+      const result = await get(upload.root, fakeNetwork({}), [GOOD], undefined, { download, fetch: servePiece(stored) })
+
+      expect(result).toMatchObject({ encrypted: true, files: 1, provider: GOOD })
+      expect((await readFile(join(outDir, 'report.pdf'))).equals(content)).toBe(true)
+    })
+
+    it('refuses a private piece from /download/ that lacks a block', async () => {
+      await writeFile(join(dir, 'report.pdf'), randomBytes(2.5 * MiB))
+      const upload = await encryptedUpload(join(dir, 'report.pdf'))
+      const stored = await encodeCar(upload.root, upload.blocks.slice(0, -1).reverse())
+      const download = { cid: upload.root.toString(), authorizations: async () => ['FOC-Grant reaches'] }
+
+      await expect(
+        get(upload.root, fakeNetwork({}), [GOOD], undefined, { download, fetch: servePiece(stored) })
+      ).rejects.toThrow(/block \S+ is missing/)
+    })
+
+    describe('a private piece that splits one block across CID versions', () => {
+      // The honest DAG under its CIDv1 keys, and another upload's root node filed under the
+      // CIDv0 key of the requested root: a reader that looked the root up by the header's
+      // form would decrypt bytes the walk never hashed.
+      async function splitPiece(headerRoot: (root: CID) => CID): Promise<{ root: CID; stored: Uint8Array }> {
+        // Over one leaf, so both roots are dag-pb and have a CIDv0 form.
+        await writeFile(join(dir, 'honest.txt'), randomBytes(1.5 * MiB))
+        await writeFile(join(dir, 'other.txt'), randomBytes(1.5 * MiB))
+        const honest = await encryptedUpload(join(dir, 'honest.txt'))
+        const other = await encryptedUpload(join(dir, 'other.txt'))
+        const [otherRoot, ...otherRest] = other.blocks
+        if (otherRoot == null) throw new Error('no root block')
+        const stored = await encodeCar(headerRoot(honest.root), [
+          ...honest.blocks,
+          { cid: honest.root.toV0(), bytes: otherRoot.bytes },
+          ...otherRest,
+        ])
+        return { root: honest.root, stored }
+      }
+      const privateGet = (root: CID, stored: Uint8Array) =>
+        get(root, fakeNetwork({}), [GOOD], undefined, {
+          download: { cid: root.toString(), authorizations: async () => ['FOC-Grant reaches'] },
+          fetch: servePiece(stored),
+        })
+
+      it('refuses a header root in the other CID version', async () => {
+        const { root, stored } = await splitPiece((r) => r.toV0())
+        await expect(privateGet(root, stored)).rejects.toThrow(/not rooted at the requested CID/)
+        expect(existsSync(outDir)).toBe(false)
+      })
+
+      it('still reads an honest piece asked for by its CIDv0 root', async () => {
+        await writeFile(join(dir, 'honest.txt'), randomBytes(1.5 * MiB))
+        const honest = await encryptedUpload(join(dir, 'honest.txt'))
+        const stored = await encodeCar(honest.root, honest.blocks)
+        await expect(privateGet(honest.root.toV0(), stored)).resolves.toMatchObject({ encrypted: true })
+      })
+
+      it('refuses a second section for a block already in the CAR', async () => {
+        const { root, stored } = await splitPiece((r) => r)
+        await expect(privateGet(root, stored)).rejects.toThrow(/appears twice in the CAR/)
+      })
+
+      it('refuses a section the DAG does not reach', async () => {
+        await writeFile(join(dir, 'honest.txt'), 'honest')
+        const honest = await encryptedUpload(join(dir, 'honest.txt'))
+        const stray = await block(0x55, new TextEncoder().encode('stray'))
+        const stored = await encodeCar(honest.root, [...honest.blocks, stray])
+        await expect(privateGet(honest.root, stored)).rejects.toThrow(/not part of the DAG/)
+      })
     })
 
     it('decrypts an encrypted folder under its own name', async () => {
@@ -556,6 +666,49 @@ describe('get', () => {
       upload = await plainUpload(join(dir, 'tiny.txt'))
     })
 
+    it('fetches a private piece from /download/, trying the next Grant while the provider answers 403', async () => {
+      const PIECE = 'bafkzcibcgmcfzo4vnay2rysh5udpp4ut7lprug3enpwikqvmnjgnekjjcnrwsjy'
+      const seen: string[] = []
+      const gated = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        expect(String(input)).toBe(`${GOOD}/download/${PIECE}`)
+        const authorization = new Headers(init?.headers).get('authorization') ?? ''
+        seen.push(authorization)
+        // A signed request never follows a redirect to another host.
+        expect(init?.redirect).toBe('error')
+        // The stored piece is served as raw bytes: no CAR content type, still verified against the root.
+        return authorization === 'FOC-Grant reaches'
+          ? new Response(new Uint8Array(upload.car), { status: 200 })
+          : new Response('does not reach this piece', { status: 403 })
+      })
+
+      const result = await getToDirectory(upload.root, outDir, only(GOOD), ownerKeyResolver(OWNER), {
+        tempDir,
+        fetch: gated as unknown as typeof fetch,
+        download: { cid: PIECE, authorizations: async () => ['FOC-Grant misses', 'FOC-Grant reaches'] },
+      })
+
+      expect(result.provider).toBe(GOOD)
+      expect(seen).toEqual(['FOC-Grant misses', 'FOC-Grant reaches'])
+    })
+
+    it('reports a 403 when no held Grant reaches the private piece', async () => {
+      const gated = vi.fn(async () => new Response('does not reach this piece', { status: 403 }))
+
+      await expect(
+        getToDirectory(upload.root, outDir, only(GOOD), ownerKeyResolver(OWNER), {
+          tempDir,
+          fetch: gated as unknown as typeof fetch,
+          download: {
+            cid: 'bafkzcibcgmcfzo4vnay2rysh5udpp4ut7lprug3enpwikqvmnjgnekjjcnrwsjy',
+            authorizations: async () => ['FOC-Grant a', 'FOC-Grant b'],
+          },
+        })
+      ).rejects.toThrow(
+        /HTTP 403: the provider refused access\. The Share link or Grant may have expired, been revoked, or not cover this upload: ask for a new one/
+      )
+      expect(gated).toHaveBeenCalledTimes(2)
+    })
+
     it('takes the first 200 and aborts every other request', async () => {
       const losers = ['https://slow.example', 'https://hang.example']
       const network = fakeNetwork({
@@ -602,7 +755,7 @@ describe('get', () => {
           upload.root,
           outDir,
           [
-            { name: 'IPNI', find: (signal) => ipniProviderUrls(upload.root, { fetch: network.fetch, signal }) },
+            { name: 'IPNI', find: () => publicIpniUrls(ipniLookup(upload.root, { fetch: network.fetch })) },
             { name: 'Data set', find: async () => ['https://sp1.example/', 'https://sp3.example'] },
           ],
           ownerKeyResolver(OWNER),
@@ -613,6 +766,39 @@ describe('get', () => {
       const tried = network.calls.filter((c) => c.url.includes('/ipfs/')).map((c) => new URL(c.url).origin)
       expect(tried.sort()).toEqual(['https://sp1.example', 'https://sp2.example', 'https://sp3.example'])
       expect(network.calls[0]?.url).toBe(`https://cid.contact/cid/${upload.root}`)
+    })
+
+    describe('IPNI records by retrieval protocol', () => {
+      const urls = (records: Array<[string, string?]>) =>
+        publicIpniUrls(ipniLookup(upload.root, { fetch: fakeNetwork({}, ipniRecords(records)).fetch }))
+
+      it('skips a provider whose records advertise only the ACL protocol: it would 404 on /ipfs/', async () => {
+        await expect(
+          urls([
+            ['/dns/private.example/https', ACL],
+            ['/dns/public.example/https', GATEWAY],
+          ])
+        ).resolves.toEqual(['https://public.example'])
+      })
+
+      it('keeps a provider holding the CID both publicly and privately', async () => {
+        await expect(
+          urls([
+            ['/dns/both.example/https', ACL],
+            ['/dns/both.example/https', GATEWAY],
+          ])
+        ).resolves.toEqual(['https://both.example'])
+      })
+
+      it('keeps a provider with another public route, or with metadata it cannot read', async () => {
+        await expect(
+          urls([
+            ['/dns/piece.example/https', metadataOf(0x0930)],
+            ['/dns/odd.example/https', '!!'],
+            ['/dns/none.example/https'],
+          ])
+        ).resolves.toEqual(['https://piece.example', 'https://odd.example', 'https://none.example'])
+      })
     })
 
     it('fails clearly when no provider serves the CID', async () => {
@@ -828,6 +1014,302 @@ describe('get', () => {
       expect(await readFile(join(outDir, upload.root.toString()), 'utf8')).toBe('tiny')
     })
 
+    describe('with PRIVATE_KEY and an RPC that fails', () => {
+      const RPC_ERROR = 'HTTP request failed. URL: http://127.0.0.1:1/rpc/v1?apikey=secret'
+      beforeEach(async () => {
+        const { initializeSynapse } = await import('../../core/synapse/index.js')
+        vi.mocked(initializeSynapse).mockRejectedValue(new Error(RPC_ERROR))
+      })
+
+      it('still downloads a public CID through IPNI', async () => {
+        await writeFile(join(dir, 'tiny.txt'), 'tiny')
+        const upload = await plainUpload(join(dir, 'tiny.txt'))
+        vi.stubGlobal('fetch', fakeNetwork({ [GOOD]: serve(upload.car) }, ['/dns/good.example/https']).fetch)
+
+        await runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })
+
+        expect(await readFile(join(outDir, upload.root.toString()), 'utf8')).toBe('tiny')
+      })
+
+      it('with --piece, fails without printing the RPC URL', async () => {
+        await writeFile(join(dir, 'tiny.txt'), 'tiny')
+        const upload = await plainUpload(join(dir, 'tiny.txt'))
+        vi.stubGlobal('fetch', fakeNetwork({}).fetch)
+        const PIECE = 'bafkzcibcgmcfzo4vnay2rysh5udpp4ut7lprug3enpwikqvmnjgnekjjcnrwsjy'
+
+        const failure = await runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY, piece: PIECE }).catch(
+          (error: unknown) => error
+        )
+
+        expect(errorChain(failure)).toMatch(/lookup failed/)
+        expect(errorChain(failure)).not.toMatch(/127\.0\.0\.1|apikey/)
+      })
+    })
+
+    describe('a private upload', () => {
+      const PRIVATE = 'https://private.example'
+      const restricted = async () => {
+        const { listDataSets } = await import('../../core/data-set/index.js')
+        const { initializeSynapse } = await import('../../core/synapse/index.js')
+        vi.mocked(initializeSynapse).mockResolvedValue({ chain: { id: 314159 } } as never)
+        const dataSets = [
+          {
+            dataSetId: 1n,
+            isLive: true,
+            hasActivePieces: true,
+            metadata: {
+              read: 'restricted',
+              'foc/enc': '1',
+              'foc/gkid': GROUP_KEY,
+              'foc/kc': await groupKeyCommitment(GROUP_KEY),
+            },
+            provider: { pdp: { serviceURL: PRIVATE } },
+          },
+        ]
+        vi.mocked(listDataSets).mockImplementation(
+          async (_synapse, options) => dataSets.filter((d) => options?.filter?.(d as never) ?? true) as never
+        )
+      }
+
+      it('is fetched from /download/<root>, signed over the root, with no registry read while IPNI names nothing', async () => {
+        await writeFile(join(dir, 'tiny.txt'), 'tiny')
+        const upload = await plainUpload(join(dir, 'tiny.txt'))
+        await restricted()
+        const urls: string[] = []
+        const signed: Uint8Array[] = []
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+            urls.push(String(input))
+            if (!String(input).includes('/download/')) return new Response('', { status: 404 })
+            const token = new Headers(init?.headers).get('authorization')?.slice('FOC-Grant '.length) ?? ''
+            signed.push(
+              decodePresentation(new Uint8Array(Buffer.from(token, 'base64url'))).request.pieceCid ?? new Uint8Array()
+            )
+            return new Response(new Uint8Array(upload.car), { status: 200 })
+          })
+        )
+
+        await runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })
+
+        expect(urls).toEqual([`https://cid.contact/cid/${upload.root}`, `${PRIVATE}/download/${upload.root}`])
+        expect(approvedIds.read).not.toHaveBeenCalled()
+        expect(signed).toEqual([upload.root.bytes])
+        expect(await readFile(join(outDir, upload.root.toString()), 'utf8')).toBe('tiny')
+      })
+
+      it("with a private --share, presents its Grant only to the sharer's on-chain providers, never the link's hints", async () => {
+        await writeFile(join(dir, 'report.pdf'), 'quarterly numbers')
+        const upload = await encryptedUpload(join(dir, 'report.pdf'))
+        await restricted()
+        // The link's s= host, as an edited link would name it.
+        const share = await createShare({
+          sender: { owner: OWNER },
+          rootCid: upload.root,
+          labels: upload.labels,
+          mode: 'open',
+          private: { cid: upload.root.toString(), providers: ['https://edited.example'], chainId: 314159 },
+        })
+        const urls: string[] = []
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async (input: string | URL | Request) => {
+            urls.push(String(input))
+            if (!String(input).startsWith(`${PRIVATE}/download/`)) return new Response('', { status: 404 })
+            return new Response(new Uint8Array(upload.car), { status: 200 })
+          })
+        )
+
+        await runGet(outDir, undefined, { share: share.link })
+
+        expect(urls).toEqual([`https://cid.contact/cid/${upload.root}`, `${PRIVATE}/download/${upload.root}`])
+        expect(await readFile(join(outDir, 'report.pdf'), 'utf8')).toBe('quarterly numbers')
+      })
+
+      describe("a private share's providers", () => {
+        const HINT = ['https://edited.example']
+        const auth = { walletAddress: OWNER.address } as never
+        const find = () => sharedProviders(auth, OWNER.address, HINT, pino({ level: 'silent' }))
+
+        it("are the sharer's on-chain ones, never the link's hints, while the chain names any", async () => {
+          await restricted()
+
+          await expect(find()).resolves.toEqual([PRIVATE])
+        })
+
+        it.each([
+          [
+            'names none',
+            async () => vi.mocked((await import('../../core/data-set/index.js')).listDataSets).mockResolvedValue([]),
+          ],
+          [
+            'fails',
+            async () =>
+              vi
+                .mocked((await import('../../core/data-set/index.js')).listDataSets)
+                .mockRejectedValue(new Error('rpc down')),
+          ],
+        ])("fall back to the link's hints when the chain %s", async (_case, arrange) => {
+          await arrange()
+
+          await expect(find()).resolves.toEqual(HINT)
+        })
+      })
+
+      describe('found through IPNI private root ads', () => {
+        const APPROVED = 'https://approved.example'
+        const STRANGER_SP = 'https://stranger.example'
+        let upload: { root: CID; car: Uint8Array }
+        let downloads: Array<{ url: string; authorization: string | null }>
+
+        /** The registry approves `serviceUrls`; IPNI lists `records`; `/download/` serves the CAR at `serving`. */
+        const setup = async (
+          records: Array<[string, string?]>,
+          serviceUrls: string[],
+          serving: string[] = [APPROVED]
+        ) => {
+          await writeFile(join(dir, 'tiny.txt'), 'tiny')
+          upload = await plainUpload(join(dir, 'tiny.txt'))
+          const { initializeSynapse } = await import('../../core/synapse/index.js')
+          vi.mocked(initializeSynapse).mockResolvedValue({
+            chain: { id: 314159 },
+            client: {},
+            providers: {
+              getProviders: async ({ providerIds }: { providerIds: bigint[] }) =>
+                providerIds.map((id) => ({ id, pdp: { serviceURL: serviceUrls[Number(id)] } })),
+            },
+          } as never)
+          approvedIds.read.mockResolvedValue({ items: serviceUrls.map((_, i) => BigInt(i)) })
+          downloads = []
+          vi.stubGlobal(
+            'fetch',
+            vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+              const url = String(input)
+              if (url.startsWith('https://cid.contact/')) return ipniRecords(records)(init?.signal ?? undefined)
+              if (!url.includes('/download/')) return new Response('', { status: 404 })
+              downloads.push({ url, authorization: new Headers(init?.headers).get('authorization') })
+              return serving.some((base) => url.startsWith(base))
+                ? new Response(new Uint8Array(upload.car), { status: 200 })
+                : new Response('', { status: 404 })
+            })
+          )
+        }
+        /** Every `/download/` asked of a provider other than the owner's own data set. */
+        const sent = () => downloads.map((d) => d.url).filter((url) => !url.startsWith(PRIVATE))
+
+        it('tries an approved ACL provider at /download/<root> with a Grant', async () => {
+          await restricted()
+          await setup([['/dns/approved.example/tcp/443/https', ACL]], [APPROVED])
+
+          await runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })
+
+          expect(sent()).toEqual([`${APPROVED}/download/${upload.root}`])
+          expect(downloads.find((d) => d.url.startsWith(APPROVED))?.authorization).toMatch(/^FOC-Grant /)
+          expect(await readFile(join(outDir, upload.root.toString()), 'utf8')).toBe('tiny')
+        })
+
+        it('never sends a Grant to an ACL provider the registry does not approve', async () => {
+          await restricted()
+          await setup(
+            [
+              ['/dns/stranger.example/https', ACL],
+              // The same host over plain http is no match either.
+              ['/dns/approved.example/http', ACL],
+            ],
+            [APPROVED],
+            []
+          )
+
+          await expect(runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })).rejects.toThrow()
+
+          expect(sent()).toEqual([])
+        })
+
+        it('merges the data sets and IPNI, asking a provider both name only once', async () => {
+          await restricted()
+          await setup(
+            [
+              ['/dns/private.example/https', ACL],
+              ['/dns/approved.example/https', ACL],
+            ],
+            [PRIVATE, APPROVED],
+            []
+          )
+
+          await expect(runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })).rejects.toThrow()
+
+          expect(downloads.map((d) => d.url).sort()).toEqual([
+            `${APPROVED}/download/${upload.root}`,
+            `${PRIVATE}/download/${upload.root}`,
+          ])
+        })
+
+        it('trusts no IPNI provider when the registry cannot be read, and says so', async () => {
+          await restricted()
+          await setup([['/dns/approved.example/https', ACL]], [APPROVED])
+          approvedIds.read.mockRejectedValue(new Error('rpc down'))
+
+          await expect(runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })).rejects.toThrow()
+
+          expect(sent()).toEqual([])
+          expect(logs.join('')).toContain('could not check IPNI providers against the provider registry: rpc down')
+        })
+
+        it("for a share, keeps the link's hints a fallback for a failed chain lookup, and trusts no IPNI provider then", async () => {
+          await setup([['/dns/stranger.example/https', ACL]], [APPROVED], [])
+          const { listDataSets } = await import('../../core/data-set/index.js')
+          vi.mocked(listDataSets).mockRejectedValue(new Error('rpc down'))
+          approvedIds.read.mockRejectedValue(new Error('rpc down'))
+          const share = await createShare({
+            sender: { owner: OWNER },
+            rootCid: upload.root,
+            labels: (await encryptedUpload(join(dir, 'tiny.txt'))).labels,
+            mode: 'open',
+            private: { cid: upload.root.toString(), providers: ['https://hint.example'], chainId: 314159 },
+          })
+
+          await expect(runGet(outDir, undefined, { share: share.link })).rejects.toThrow()
+
+          expect(downloads.map((d) => d.url)).toEqual([`https://hint.example/download/${upload.root}`])
+        })
+
+        it('does not ask an ACL-only provider on the public /ipfs/ path', async () => {
+          await restricted()
+          await setup([['/dns/stranger.example/https', ACL]], [STRANGER_SP], [])
+
+          await expect(runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })).rejects.toThrow(
+            'No provider serves'
+          )
+
+          const asked = vi.mocked(fetch).mock.calls.map(([input]) => String(input))
+          expect(asked.filter((url) => url.startsWith(`${STRANGER_SP}/ipfs/`))).toEqual([])
+        })
+      })
+
+      it('falls back to the public path when no private data set serves it', async () => {
+        await writeFile(join(dir, 'tiny.txt'), 'tiny')
+        const upload = await plainUpload(join(dir, 'tiny.txt'))
+        await restricted()
+        const network = fakeNetwork({ [GOOD]: serve(upload.car) }, ['/dns/good.example/https'])
+        const gated: string[] = []
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+            if (!String(input).includes('/download/')) return network.fetch(input, init)
+            gated.push(String(input))
+            return new Response('not here', { status: 404 })
+          })
+        )
+
+        await runGet(upload.root.toString(), outDir, { privateKey: OWNER_KEY })
+
+        expect(gated).toEqual([`${PRIVATE}/download/${upload.root}`])
+        // The private attempt and the public fallback share one cid.contact answer.
+        expect(network.calls.filter((call) => call.url.startsWith('https://cid.contact/'))).toHaveLength(1)
+        expect(await readFile(join(outDir, upload.root.toString()), 'utf8')).toBe('tiny')
+      })
+    })
+
     it("with a session key, opens the owner's encrypted upload with the session's Grant", async () => {
       await writeFile(join(dir, 'report.pdf'), 'quarterly numbers')
       const upload = await encryptedUpload(join(dir, 'report.pdf'))
@@ -872,6 +1354,27 @@ describe('get', () => {
         walletAddress: OWNER.address,
         readOnly: true,
       })
+    })
+
+    it('with --share, refuses plain content at the link root and writes nothing', async () => {
+      await writeFile(join(dir, 'report.pdf'), 'quarterly numbers')
+      const upload = await encryptedUpload(join(dir, 'report.pdf'))
+      await writeFile(join(dir, 'tiny.txt'), 'tiny')
+      const plain = await plainUpload(join(dir, 'tiny.txt'))
+      vi.stubGlobal('fetch', fakeNetwork({ [GOOD]: serve(plain.car) }, ['/dns/good.example/https']).fetch)
+      const share = await createShare({
+        sender: { owner: OWNER },
+        rootCid: upload.root,
+        labels: upload.labels,
+        mode: 'open',
+      })
+      // The link's root is not covered by its share: swapped in transit for a plain upload's.
+      const swapped = share.link.replace(upload.root.toString(), plain.root.toString())
+
+      await expect(runGet(outDir, undefined, { share: swapped })).rejects.toThrow(
+        /plain content, not an encrypted upload/
+      )
+      expect(existsSync(outDir)).toBe(false)
     })
 
     it('with --share, takes the CID from the link: the lone argument is the output directory', async () => {
@@ -1170,7 +1673,7 @@ describe('get', () => {
     it('says which lookup failed, without URLs', async () => {
       const network = fakeNetwork({}, async () => new Response('busy', { status: 503 }))
       const sources: ProviderSource[] = [
-        { name: 'IPNI', find: (signal) => ipniProviderUrls(upload.root, { fetch: network.fetch, signal }) },
+        { name: 'IPNI', find: () => publicIpniUrls(ipniLookup(upload.root, { fetch: network.fetch })) },
         {
           name: 'Data set',
           find: () => Promise.reject(new Error('request to https://rpc.example/v1/SECRET-API-KEY failed')),
@@ -1325,6 +1828,29 @@ describe('get', () => {
       await expect(get(upload.root, fakeNetwork({ [BAD]: serve(forged) }), [BAD])).rejects.toThrow(
         `a CAR section is ${3 * MiB} bytes, more than the ${2 * MiB}-byte block limit`
       )
+    })
+
+    describe('section framing', () => {
+      const framed = async (...sections: Uint8Array[]) => {
+        const header = dagCbor.encode({ version: 1, roots: [upload.root] })
+        const path = join(dir, 'framed.car')
+        await writeFile(path, Buffer.concat([encodeVarint(header.length), header, ...sections]))
+        return path
+      }
+
+      it('refuses an empty section, which would cost a read per byte', async () => {
+        const path = await framed(encodeVarint(0), encodeVarint(0))
+
+        await expect(checkFraming(path)).rejects.toThrow('a CAR section is empty')
+      })
+
+      it('refuses more sections than the cap, before the CAR is indexed', async () => {
+        const section = Buffer.concat([encodeVarint(1), Uint8Array.of(1)])
+        const path = await framed(section, section, section)
+
+        await expect(checkFraming(path, 3)).rejects.toThrow('more than 3 sections')
+        await expect(checkFraming(path, 4)).resolves.toBeUndefined()
+      })
     })
 
     it('refuses a CAR that ends inside a section length', async () => {
