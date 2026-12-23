@@ -85,7 +85,7 @@ export function manifestRecords(
       cid: row.cid,
       pack,
       ...(row.deletedAt != null && { deletedAt: row.deletedAt }),
-      ...(row.error != null && { lastError: row.error }),
+      ...(row.stale === 1 && { lastError: row.error ?? 'a newer version was listed but is not backed up yet' }),
     })
   }
   return { records, dataSets }
@@ -96,18 +96,19 @@ export function manifestRecords(
  * head. Returns the last one's, storing nothing, when nothing changed since, and null when no object
  * has been backed up.
  *
- * A manifest counts only once every copy has it, so a failed copy makes the next run store it again.
+ * A manifest counts only once every copy has it: when some copy failed (`failed` says why) the next run
+ * stores it again. Throws when no copy has it.
  * ponytail: the copies that did succeed then hold it twice, at about 0.003 USDFC a piece; skip pieces
  * already active in the data set if that adds up.
  */
 export async function storeManifest(
   db: MigrationDB,
   options: StoreManifestOptions
-): Promise<{ pieceCid: string; stored: boolean } | null> {
+): Promise<{ pieceCid: string; stored: boolean; failed: string[] } | null> {
   const gcs = parseGcsUrl(options.source)
   if (gcs == null) throw new Error(`only gs:// sources have a manifest; got ${options.source}`)
   const { records, dataSets } = manifestRecords(db, gcs.bucket)
-  if (dataSets.length === 0 || options.dataSetIds.length === 0) return null
+  if (dataSets.length === 0) return null
 
   const pieces: Array<{ pieceCid: string; bytes: Uint8Array }> = []
   const segments: ManifestHeader['segments'] = []
@@ -118,7 +119,8 @@ export async function storeManifest(
   }
   const digest = createHash('sha256').update(JSON.stringify({ segments, dataSets })).digest('hex')
   const last = db.storedManifest()
-  if (last?.digest === digest) return { pieceCid: last.headPieceCid, stored: false }
+  if (last?.digest === digest) return { pieceCid: last.headPieceCid, stored: false, failed: [] }
+  if (options.dataSetIds.length === 0) throw new Error('this run wrote to no data set to store it in')
 
   const live = records.filter((record): record is ObjRecord => record.t === 'obj' && record.deletedAt == null)
   const sourceId = last?.sourceId ?? randomBytes(8).toString('hex')
@@ -146,7 +148,7 @@ export async function storeManifest(
   const headPieceCid = String(await calculatePieceCid(head))
   pieces.push({ pieceCid: headPieceCid, bytes: head })
 
-  await Promise.all(
+  const copies = await Promise.allSettled(
     options.dataSetIds.map(async (dataSetId) => {
       const context = await options.contextFor(dataSetId)
       for (const { pieceCid, bytes } of pieces) await context.store(bytes, { pieceCid: CID.parse(pieceCid) })
@@ -154,8 +156,11 @@ export async function storeManifest(
       await context.commit({ pieces: pieces.map(({ pieceCid }) => ({ pieceCid: CID.parse(pieceCid) })) })
     })
   )
-  db.recordManifest({ sourceId, seq, headPieceCid, digest })
-  return { pieceCid: headPieceCid, stored: true }
+  const failures = copies.flatMap((copy) => (copy.status === 'rejected' ? [copy.reason] : []))
+  if (failures.length === copies.length) throw failures[0]
+  const failed = failures.map((reason) => (reason instanceof Error ? reason.message : String(reason)))
+  if (failed.length === 0) db.recordManifest({ sourceId, seq, headPieceCid, digest })
+  return { pieceCid: headPieceCid, stored: true, failed }
 }
 
 /**
@@ -179,6 +184,10 @@ export async function manifestPlan(options: {
   const gcs = parseGcsUrl(head.source.url ?? '')
   if (head.source.type !== 'gcs' || gcs == null) {
     throw new Error(`manifest ${pieceCid} lists a ${head.source.type} source; restore reads gs:// backups`)
+  }
+  // It would restore what it has and look complete.
+  if (!source.startsWith(head.source.url ?? '')) {
+    throw new Error(`manifest ${pieceCid} covers only ${head.source.url}; ${source} is more than that`)
   }
   const matching: RestoreRow[] = []
   const missing: string[] = []

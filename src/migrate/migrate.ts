@@ -551,8 +551,11 @@ async function storeRunManifest(
       cliLog.line(
         `Restore on any machine with this wallet: filecoin-pin restore ${source} <output-dir> --manifest ${manifest.pieceCid}`
       )
+      for (const reason of manifest.failed) {
+        cliLog.line(pc.yellow(`One copy of the manifest was not stored (re-run to retry): ${reason}`))
+      }
     }
-    return true
+    return manifest == null || manifest.failed.length === 0
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error)
     cliLog.line(pc.yellow(`The manifest was not stored (re-run to retry): ${reason}`))
