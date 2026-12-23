@@ -39,11 +39,17 @@ download + verify --> pack --> upload --> commit --> evict
 3. **Upload.** Each packed piece is stored on the primary provider over HTTP. Secondary copies pull provider-to-provider from the primary, so your bandwidth is spent once per piece regardless of `--copies`. A stored-but-uncommitted piece is "parked": [Curio](glossary.md#curio) garbage-collects parked pieces after a window (roughly 2 hours, provider-configurable, not discoverable), which is why commit timing matters.
 4. **Commit and evict.** Parked pieces are flushed through one `addPieces` transaction when the batch reaches 40, when the oldest parked piece nears the assumed GC window (the margin adapts to observed confirmation times), or when the source drains. Once a piece is committed on chain, its staged file is deleted, which frees disk budget and unblocks the download stage.
 
+### Slow IPFS gateways
+
+Backup puts no limit on the total download time for a [CAR](glossary.md#car). For each gateway attempt, it checks how much data arrived in each full five-minute window spent waiting for the response body. Local verification and disk writes do not count toward that time.
+
+If a window delivers less than 300 KiB (1 KiB/s on average), backup cancels the download, frees its staging space, and tries the next `--gateway` in order. If all gateways time out, backup lists the [CID](glossary.md#cid) as failed and continues. Re-run the backup to retry it.
+
 ## The disk budget
 
 At startup, backup measures free space in its staging directory and takes a budget (capped by `--max-staged-bytes` if you set it). Everything staged counts against it: member files, in-flight downloads, the piece being assembled, and packed pieces not yet committed. When the budget is full, downloads block until eviction frees space. A `gs://` object reserves its listed size plus CAR framing before it downloads, and one that cannot fit is failed without reading it, even when its content would deduplicate into a smaller CAR.
 
-The budget is the whole flow-control mechanism. There is no rate probing and no schedule: a bounded pipeline runs at the speed of its slowest stage automatically, and it keeps adapting when the gateway throttles or a provider slows down. If your disk is smaller than your backup, the pipeline cycles through it; a full staging directory is the normal steady state, not a failure. A budget too small to assemble even one piece is refused up front with a clear error.
+The budget is the whole flow-control mechanism. A bounded pipeline runs at the speed of its slowest stage automatically, and it keeps adapting when the gateway throttles or a provider slows down. If your disk is smaller than your backup, the pipeline cycles through it; a full staging directory is the normal steady state, not a failure. A budget too small to assemble even one piece is refused up front with a clear error.
 
 ## The GC window
 

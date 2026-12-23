@@ -273,6 +273,159 @@ describe('verifyCarStream', () => {
   })
 })
 
+describe('gateway download rate', () => {
+  const minute = 60_000
+  const windowBytes = 300 * 1024
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+  })
+
+  afterEach(() => {
+    const timers = vi.getTimerCount()
+    vi.useRealTimers()
+    expect(timers).toBe(0)
+  })
+
+  function download(root: CID, sink = memorySink().sink) {
+    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
+    const result = verifyCarStream(readable, root, sink).catch((err: unknown) => err)
+    return { readable, writer: writable.getWriter(), result }
+  }
+
+  it('times out a gateway that trickles one byte per minute without going idle', async () => {
+    const leaf = await rawBlock(7)
+    const car = await buildCar([leaf.cid], [leaf])
+    const { readable, writer, result } = download(leaf.cid)
+
+    for (let i = 0; i < 5; i++) {
+      await writer.write(car.subarray(i, i + 1))
+      await vi.advanceTimersByTimeAsync(minute)
+    }
+
+    expect(readable.locked).toBe(false)
+    expect(await result).toMatchObject({ name: 'StagingError', category: 'source_gateway_timeout' })
+  })
+
+  it('allows successive windows exactly at the floor, including a slow start and a short final window', async () => {
+    const leaf = await rawBlock(7, 2 * windowBytes)
+    const car = await buildCar([leaf.cid], [leaf])
+    const { readable, writer, result } = download(leaf.cid)
+
+    await writer.write(car.subarray(0, 1))
+    await vi.advanceTimersByTimeAsync(4 * minute)
+    await writer.write(car.subarray(1, windowBytes))
+    await vi.advanceTimersByTimeAsync(minute)
+    await writer.write(car.subarray(windowBytes, 2 * windowBytes))
+    await vi.advanceTimersByTimeAsync(5 * minute)
+    await writer.write(car.subarray(2 * windowBytes))
+    await writer.close()
+
+    expect(await result).toMatchObject({ rawSize: car.length, sha256: sha256Hex(car) })
+    expect(readable.locked).toBe(false)
+  })
+
+  it('fails one byte below the floor even after a fast window', async () => {
+    const leaf = await rawBlock(7, 3 * windowBytes)
+    const car = await buildCar([leaf.cid], [leaf])
+    const { readable, writer, result } = download(leaf.cid)
+
+    await writer.write(car.subarray(0, 2 * windowBytes))
+    await vi.advanceTimersByTimeAsync(5 * minute)
+    await writer.write(car.subarray(2 * windowBytes, 3 * windowBytes - 1))
+    await vi.advanceTimersByTimeAsync(5 * minute)
+
+    expect(readable.locked).toBe(false)
+    expect(await result).toMatchObject({
+      category: 'source_gateway_timeout',
+      message: expect.stringContaining(String(windowBytes - 1)),
+    })
+  })
+
+  it.each([
+    { event: 'chunk', elapsed: 5 * minute + 1, category: 'source_gateway_timeout' },
+    { event: 'disconnect', elapsed: 5 * minute - 1, category: 'source_gateway_network' },
+    { event: 'disconnect', elapsed: 5 * minute + 1, category: 'source_gateway_timeout' },
+  ])('classifies a $event at $elapsed ms before the timer fires', async ({ event, elapsed, category }) => {
+    const leaf = await rawBlock(7, windowBytes)
+    const car = await buildCar([leaf.cid], [leaf])
+    const { readable, writer, result } = download(leaf.cid)
+    await writer.write(car.subarray(0, 1))
+    await vi.advanceTimersByTimeAsync(0)
+    const now = vi.spyOn(performance, 'now').mockReturnValue(elapsed)
+    try {
+      if (event === 'chunk') await writer.write(car.subarray(1))
+      else await writer.abort(Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(readable.locked).toBe(false)
+      expect(await result).toMatchObject({ category })
+    } finally {
+      now.mockRestore()
+    }
+  })
+
+  it.each([2, 6])('excludes a %i-minute disk write from the wait for EOF', async (minutes) => {
+    const leaf = await rawBlock(7)
+    const car = await buildCar([leaf.cid], [leaf])
+    const { readable, writer, result } = download(leaf.cid, {
+      ...memorySink().sink,
+      async write() {
+        await new Promise((resolve) => setTimeout(resolve, minutes * minute))
+      },
+    })
+
+    await vi.advanceTimersByTimeAsync(minute)
+    await writer.write(car)
+    // The original timer fires either during the write or during the next read.
+    await vi.advanceTimersByTimeAsync((minutes + 4) * minute - 1)
+    expect(readable.locked).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(readable.locked).toBe(false)
+    expect(await result).toMatchObject({ category: 'source_gateway_timeout' })
+  })
+
+  it.each(['finishes', 'times out'])('refunds a slow attempt before the next gateway %s', async (outcome) => {
+    const leaf = await rawBlock(7)
+    const cid = leaf.cid.toString()
+    const car = await buildCar([leaf.cid], [leaf])
+    const first = new TransformStream<Uint8Array, Uint8Array>()
+    const second = new TransformStream<Uint8Array, Uint8Array>()
+    const deltas: number[] = []
+    const dir = await mkdtemp(join(tmpdir(), 'fp-stage-'))
+    try {
+      const result = stageMember(
+        cid,
+        ['fake://first', 'fake://second'],
+        dir,
+        { onBytes: (n) => deltas.push(n) },
+        async (gateway) => ({ url: gateway, body: gateway === 'fake://first' ? first.readable : second.readable })
+      ).catch((err: unknown) => err)
+
+      await first.writable.getWriter().write(car.subarray(0, 20))
+      await vi.advanceTimersByTimeAsync(5 * minute)
+      const writer = second.writable.getWriter()
+      await writer.write(car)
+      expect(first.readable.locked).toBe(false)
+      expect(deltas).toEqual([20, -20, car.length])
+      await vi.advanceTimersByTimeAsync(5 * minute - 1)
+      expect(second.readable.locked).toBe(true)
+      if (outcome === 'finishes') {
+        await writer.close()
+        expect(await result).toMatchObject({ gateway: 'fake://second', rawSize: car.length })
+        expect(await readdir(dir)).toEqual([`${cid}.car`])
+      } else {
+        await vi.advanceTimersByTimeAsync(1)
+        expect(await result).toMatchObject({ category: 'source_gateway_timeout' })
+        expect(deltas).toEqual([20, -20, car.length, -car.length])
+        expect(await readdir(dir)).toEqual([])
+      }
+      expect(second.readable.locked).toBe(false)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('stageMember', () => {
   let dir: string
   beforeEach(async () => {
