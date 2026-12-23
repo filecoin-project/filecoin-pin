@@ -243,7 +243,8 @@ export class MigrationDB {
       -- Outlives its sources rows: a replaced version's staged piece is on none of them.
       CREATE TABLE IF NOT EXISTS source_modes (
         scope        TEXT PRIMARY KEY,
-        group_key_id TEXT
+        group_key_id TEXT,
+        private      INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS provider_windows (
         scope             TEXT NOT NULL,
@@ -257,6 +258,10 @@ export class MigrationDB {
       INSERT OR IGNORE INTO source_modes (scope, group_key_id)
         SELECT scope, max(group_key_id) FROM sources GROUP BY scope;
     `)
+    const modeColumns = this.#db.prepare('PRAGMA table_info(source_modes)').all() as Array<{ name: string }>
+    if (!modeColumns.some((column) => column.name === 'private')) {
+      this.#db.exec('ALTER TABLE source_modes ADD COLUMN private INTEGER NOT NULL DEFAULT 0')
+    }
   }
 
   /** Register CIDs for processing. Existing rows are left untouched (resumable). */
@@ -312,19 +317,28 @@ export class MigrationDB {
   /**
    * Throws if the scope has staged work under another group key or the other `--encrypt` mode.
    * `staging` also refuses a scope with nothing staged yet: the mode it was registered in is the one to stage in.
+   * `private` is `--private`; left out, the recorded visibility is not compared.
    */
-  assertSourceMode(groupKeyId?: string, staging = false): void {
+  assertSourceMode(
+    groupKeyId?: string,
+    { staging = false, private: isPrivate }: { staging?: boolean; private?: boolean } = {}
+  ): void {
     const other = this.#db
       .prepare(
-        `SELECT group_key_id FROM source_modes WHERE scope = ?1 AND group_key_id IS NOT ?2
+        `SELECT group_key_id, private FROM source_modes
+         WHERE scope = ?1 AND (group_key_id IS NOT ?2 OR (?4 IS NOT NULL AND private IS NOT ?4))
            AND (?3 OR EXISTS (SELECT 1 FROM pieces WHERE scope = ?1))`
       )
-      .get(this.scope, groupKeyId ?? null, staging ? 1 : 0) as { group_key_id: string | null } | undefined
+      .get(this.scope, groupKeyId ?? null, staging ? 1 : 0, isPrivate == null ? null : Number(isPrivate)) as
+      | { group_key_id: string | null; private: number }
+      | undefined
     if (other != null) {
-      const mode = (id: string | null): string =>
-        id == null ? 'without --encrypt' : `with --encrypt under group key ${id}`
+      const mode = (id: string | null, priv: boolean): string => {
+        if (id == null) return 'without --encrypt'
+        return `with ${priv ? '--private' : '--encrypt'} under group key ${id}`
+      }
       throw new Error(
-        `this source was migrated ${mode(other.group_key_id)} in ${this.path}, not ${mode(groupKeyId ?? null)}; re-run it that way`
+        `this source was migrated ${mode(other.group_key_id, other.private === 1)} in ${this.path}, not ${mode(groupKeyId ?? null, isPrivate ?? other.private === 1)}; re-run it that way`
       )
     }
   }
@@ -333,18 +347,19 @@ export class MigrationDB {
    * Record the mode this run lists the scope in and relabel the objects already registered.
    * Throws as `assertSourceMode` does: only a scope with nothing staged changes mode.
    */
-  recordSourceMode(groupKeyId?: string): void {
-    this.assertSourceMode(groupKeyId)
-    this.#transaction(() => this.#setSourceMode(groupKeyId))
+  recordSourceMode(groupKeyId?: string, { private: isPrivate = false }: { private?: boolean } = {}): void {
+    this.assertSourceMode(groupKeyId, { private: isPrivate })
+    this.#transaction(() => this.#setSourceMode(groupKeyId, isPrivate))
   }
 
-  #setSourceMode(groupKeyId?: string): void {
+  /** Without `isPrivate` the recorded visibility stays. */
+  #setSourceMode(groupKeyId?: string, isPrivate?: boolean): void {
     this.#db
       .prepare(
-        `INSERT INTO source_modes (scope, group_key_id) VALUES (?, ?)
-         ON CONFLICT(scope) DO UPDATE SET group_key_id = excluded.group_key_id`
+        `INSERT INTO source_modes (scope, group_key_id, private) VALUES (?1, ?2, COALESCE(?3, 0))
+         ON CONFLICT(scope) DO UPDATE SET group_key_id = excluded.group_key_id, private = COALESCE(?3, private)`
       )
-      .run(this.scope, groupKeyId ?? null)
+      .run(this.scope, groupKeyId ?? null, isPrivate == null ? null : Number(isPrivate))
     this.#db
       .prepare('UPDATE sources SET group_key_id = ?2 WHERE scope = ?1 AND group_key_id IS NOT ?2')
       .run(this.scope, groupKeyId ?? null)
