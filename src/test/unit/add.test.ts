@@ -143,8 +143,8 @@ vi.mock('../../common/group-key-grant.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../common/group-key-grant.js')>()
   return {
     ...actual,
-    grantGroupKey: async (...args: Parameters<typeof actual.grantGroupKey>) => {
-      grantKeys.last = await actual.grantGroupKey(...args)
+    sessionGroupKey: async (...args: Parameters<typeof actual.sessionGroupKey>) => {
+      grantKeys.last = await actual.sessionGroupKey(...args)
       return grantKeys.last
     },
   }

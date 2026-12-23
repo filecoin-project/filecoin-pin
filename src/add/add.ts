@@ -21,7 +21,6 @@ import { AddPiecesPermission, CreateDataSetPermission } from '@filoz/synapse-cor
 import { SIZE_CONSTANTS } from '@filoz/synapse-core/utils'
 import type { PullAuthorization, Synapse } from '@filoz/synapse-sdk'
 import pc from 'picocolors'
-import type { Logger } from 'pino'
 import type { Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { CliFatal, EXIT_CODE_INCOMPLETE, isCliFatal, isCliIncomplete } from '../common/cli-errors.js'
@@ -40,7 +39,7 @@ import {
   READ_KEY,
   READ_RESTRICTED,
 } from '../common/group-key.js'
-import { grantGroupKey, loadGroupKeyGrants } from '../common/group-key-grant.js'
+import { sessionGroupKey } from '../common/group-key-grant.js'
 import { describeLockupShortfall } from '../common/lockup-error.js'
 import { type CreatedShare, createShare, pieceClaim, type ShareMode, type ShareSender } from '../common/share-link.js'
 import {
@@ -61,7 +60,7 @@ import {
   withDerivedNameMetadata,
 } from '../core/metadata/index.js'
 import { DEFAULT_COPIES } from '../core/synapse/constants.js'
-import { getClientAddress, initializeSynapse, isSessionKeyMode } from '../core/synapse/index.js'
+import { initializeSynapse, isSessionKeyMode } from '../core/synapse/index.js'
 import { cleanupTempCar, createCarFromPath } from '../core/unixfs/index.js'
 import { getNetworkSlug } from '../core/upload/index.js'
 import { createLogger } from '../logger.js'
@@ -159,21 +158,6 @@ async function pullGrants(
   }
   const chain = claim
   return () => scopeAuthorizationHeader(bearer, chain, { expiresIn: PULL_GRANT_LIFETIME })
-}
-
-/**
- * The group key (and group) a session key writes under, from its Grants. A missing or invalid
- * Grant, or a group no Grant covers, throws before anything is packed or uploaded: never fall
- * back to plaintext.
- */
-async function sessionGroupKey(
-  synapse: Synapse,
-  sessionKey: string,
-  group: string | undefined,
-  logger: Logger
-): Promise<OwnerGroupKey> {
-  const session = { sessionKey: sessionKey as Hex, walletAddress: getClientAddress(synapse) }
-  return grantGroupKey(synapse, await loadGroupKeyGrants(session, synapse.chain.id), group, logger)
 }
 
 /**
