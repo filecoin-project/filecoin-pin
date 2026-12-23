@@ -234,15 +234,16 @@ export async function manifestPlan(options: {
   /** `gs://bucket/object`, or a prefix. */
   source: string
   fetchPiece: (pieceCid: string) => Promise<Uint8Array>
+  log: (line: string) => void
 }): Promise<{ objects: RestoreRow[]; notBackedUp: number; recorded: string[] }> {
-  const { pieceCid, owner, source, fetchPiece } = options
+  const { pieceCid, owner, source, fetchPiece, log } = options
   // Every provider would be asked for it, twice, before a typo came out.
   try {
     pieceCidFrom(pieceCid)
   } catch (error) {
     throw new Error(`not a piece CID: "${pieceCid}"`, { cause: error })
   }
-  const head = await readHead(await fetchPiece(pieceCid))
+  const head = readHead(await fetchPiece(pieceCid))
   if (`${head.network}:${head.owner.toLowerCase()}:` !== owner) {
     throw new Error(`manifest ${pieceCid} is for wallet ${head.owner} on ${head.network}, not this one`)
   }
@@ -287,6 +288,7 @@ export async function manifestPlan(options: {
       private: pack.sealed === true ? 1 : 0,
     })
   }
+  log(`Manifest from ${head.snapshot.at}: anything backed up later is not in it`)
   // As with the state database: a source that names one object means that object, not a prefix.
   const exact = matching.some((row) => row.url === source) || missing.includes(source)
   const objects = exact ? matching.filter((row) => row.url === source) : matching

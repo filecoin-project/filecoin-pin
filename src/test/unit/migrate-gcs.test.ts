@@ -845,9 +845,9 @@ describe('stageGcsObject with --encrypt', () => {
 
   it('restores from the stored manifest on a machine without the state database', async () => {
     const dbPath = join(dir, 'state.db')
-    const objects = { 'x/a.bin': randomBytes(1000), 'x/b.bin': randomBytes(2000), 'y.bin': randomBytes(10) }
+    const objects = { 'x/a.bin': randomBytes(1000), 'x/a.bin2': randomBytes(2000), 'y.bin': randomBytes(10) }
     const first = await backUp(dbPath, { 'x/a.bin': objects['x/a.bin'], 'y.bin': objects['y.bin'] })
-    const second = await backUp(dbPath, { 'x/b.bin': objects['x/b.bin'] })
+    const second = await backUp(dbPath, { 'x/a.bin2': objects['x/a.bin2'] })
     const db = new MigrationDB(dbPath, `${OWNER_SCOPE}gs://bk/`)
     db.addSources([{ url: 'gs://bk/x/never.bin', size: 1, generation: 'g1', crc32c: null }])
     db.close()
@@ -865,13 +865,15 @@ describe('stageGcsObject with --encrypt', () => {
       manifest: stored?.pieceCid,
       source: 'gs://bk/x/',
     }
-    const result = await runRestore(options)
-    expect(result.restored.sort()).toEqual(['a.bin', 'b.bin'])
+    const lines: string[] = []
+    const result = await runRestore({ ...options, log: (line) => lines.push(line) })
+    expect(lines[0]).toContain('Manifest from 1970-01-01T00:00:00.000Z')
+    expect(result.restored.sort()).toEqual(['a.bin', 'a.bin2'])
     expect(result).toMatchObject({ failed: [], notBackedUp: 1 })
-    expect((await readFile(join(options.outDir, 'b.bin'))).equals(objects['x/b.bin'])).toBe(true)
-    expect((await runRestore(options)).skipped.sort()).toEqual(['a.bin', 'b.bin'])
+    expect((await readFile(join(options.outDir, 'a.bin2'))).equals(objects['x/a.bin2'])).toBe(true)
+    expect((await runRestore(options)).skipped.sort()).toEqual(['a.bin', 'a.bin2'])
 
-    // One object by its name, and a manifest that is another wallet's.
+    // One object by its name (not also the one whose name it starts), and a manifest that is another wallet's.
     const one = await runRestore({ ...options, source: 'gs://bk/x/a.bin', outDir: join(dir, 'one') })
     expect(one).toMatchObject({ restored: ['a.bin'], notBackedUp: 0 })
     await expect(runRestore({ ...options, owner: 'calibration:0xother:' })).rejects.toThrow(/is for wallet/)
@@ -1013,6 +1015,11 @@ describe('stageGcsObject with --encrypt', () => {
 
     const options = restoreOptions(dbPath, provider)
     expect((await runRestore(options)).restored.sort()).toEqual(['a.bin', 'b.bin'])
+    const known = MigrationDB.restorePlan(dbPath, OWNER_SCOPE, 'gs://bk/').objects
+    expect(known.map(({ url, size }) => [url, size]).sort()).toEqual([
+      ['gs://bk/a.bin', 1000],
+      ['gs://bk/b.bin', null],
+    ])
     // a.bin is known by its checksum; b.bin's was lost to the newer listing, so the pack decides.
     expect((await runRestore(options)).skipped.sort()).toEqual(['a.bin', 'b.bin'])
   })

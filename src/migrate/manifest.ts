@@ -50,16 +50,6 @@ export type ManifestHeader = {
   segments: { pieceCid: string; records: number }[]
   /** Piece CID of the head this one follows, or null for a source's first. */
   prevHead: string | null
-  /**
-   * Set to `prevHead` when that head was unsigned and this head's signer chose to vouch for it: this
-   * signature then adopts records the owner had not signed before. Absent otherwise.
-   */
-  vouchesFor?: string
-  /**
-   * The owner's signature and the scheme it was made with. A head without one, or with a scheme the
-   * reader does not know, is unsigned.
-   */
-  signature?: { scheme: string; value: string }
 }
 
 export type ObjRecord = {
@@ -108,7 +98,6 @@ export class ManifestError extends Error {
   override name = 'ManifestError'
 }
 
-type Bytes = Uint8Array | ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>
 type Json = Record<string, unknown>
 
 const encoder = new TextEncoder()
@@ -160,7 +149,7 @@ function checkRecord(record: ManifestRecord): void {
 
 function checkHeader(header: unknown): asserts header is ManifestHeader {
   check(isObject(header), 'the header is not a JSON object')
-  const { requires, source, snapshot, encryption, dataSets, segments, prevHead, signature } = header
+  const { requires, source, snapshot, encryption, dataSets, segments, prevHead } = header
   check(Array.isArray(requires) && requires.every(isText), 'header: `requires` must be a list of names')
   check(isText(header.owner) && isCount(header.chainId) && isText(header.network), 'header: owner, chainId, network')
   check(
@@ -192,14 +181,6 @@ function checkHeader(header: unknown): asserts header is ManifestHeader {
     'header: `segments`'
   )
   check(prevHead === null || isText(prevHead), 'header: `prevHead` must be a piece CID or null')
-  check(
-    header.vouchesFor === undefined || (prevHead !== null && header.vouchesFor === prevHead),
-    'header: `vouchesFor` must be the `prevHead`'
-  )
-  check(
-    signature === undefined || (isObject(signature) && isText(signature.scheme) && isText(signature.value)),
-    'header: `signature` must be a scheme and a value'
-  )
 }
 
 /** The head piece: the header as one line. Store every segment first, so `header.segments` names stored pieces. */
@@ -278,32 +259,10 @@ export async function* writeSegments(
   if (lines.length > 0) yield flush()
 }
 
-async function* chunksOf(input: Bytes): AsyncGenerator<Uint8Array> {
-  if (input instanceof Uint8Array) return yield input
-  // getReader, not for-await: Safari's ReadableStream is not async-iterable.
-  if (!('getReader' in input)) return yield* input
-  const reader = input.getReader()
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) return
-      yield value
-    }
-  } finally {
-    reader.releaseLock()
-  }
-}
-
-async function* linesOf(input: Bytes): AsyncGenerator<string> {
-  const decoder = new TextDecoder()
-  let rest = ''
-  for await (const chunk of chunksOf(input)) {
-    const parts = (rest + decoder.decode(chunk, { stream: true })).split('\n')
-    rest = parts.pop() as string
-    yield* parts
-  }
-  rest += decoder.decode()
-  if (rest !== '') yield rest
+function linesOf(bytes: Uint8Array): string[] {
+  const lines = new TextDecoder().decode(bytes).split('\n')
+  if (lines.at(-1) === '') lines.pop()
+  return lines
 }
 
 function parseLine(line: string, what: string): unknown {
@@ -318,13 +277,8 @@ function parseLine(line: string, what: string): unknown {
  * Read a head piece. Refuses anything that is not a backup manifest, a major version other than 1,
  * and a manifest that requires a feature this reader does not know, naming it.
  */
-export async function readHead(input: Bytes): Promise<ManifestHeader> {
-  let first: string | undefined
-  for await (const line of linesOf(input)) {
-    first = line
-    break
-  }
-  const header = parseLine(first ?? '', 'the header')
+export function readHead(bytes: Uint8Array): ManifestHeader {
+  const header = parseLine(linesOf(bytes)[0] ?? '', 'the header')
   const format = isObject(header) ? header.format : undefined
   check(typeof format === 'string' && format.startsWith('backup-manifest/'), 'not a backup manifest')
   check(format === MANIFEST_FORMAT, `this is ${format}; this reader reads ${MANIFEST_FORMAT} only: update the tool`)
@@ -348,7 +302,7 @@ export async function readHead(input: Bytes): Promise<ManifestHeader> {
  */
 export async function* readRecords(
   header: ManifestHeader,
-  fetchSegment: (pieceCid: string) => Bytes | Promise<Bytes>
+  fetchSegment: (pieceCid: string) => Uint8Array | Promise<Uint8Array>
 ): AsyncGenerator<{ segment: number; record: ManifestRecord }> {
   const seen = new Set<string>()
   let objects = 0
@@ -356,7 +310,7 @@ export async function* readRecords(
   for (const [segment, { pieceCid, records }] of header.segments.entries()) {
     const packs = new Set<number>()
     let count = 0
-    for await (const line of linesOf(await fetchSegment(pieceCid))) {
+    for (const line of linesOf(await fetchSegment(pieceCid))) {
       count++
       const record = parseLine(line, `line ${count} of segment ${pieceCid}`) as ManifestRecord
       if (!isObject(record) || !['obj', 'pack', 'fail'].includes(record.t)) continue

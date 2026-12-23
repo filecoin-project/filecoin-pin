@@ -800,6 +800,7 @@ describe('runMigrate pipeline', () => {
       const first = await run()
       expect(first.pieces).toMatchObject({ total: 2, succeeded: 2, failed: 0, pending: 0 })
       expect(migrateIncomplete(first)).toBe(false)
+      expect(migrateIncomplete({ ...first, manifestFailed: true })).toBe(true)
       const manifest = h.db.sources()
       expect(manifest.map((s) => s.url)).toEqual(['gs://bk/a.pdf', 'gs://bk/b.tiff', 'gs://bk/copy-of-a.pdf'])
       // Same content, same CID: one piece row, both names in the manifest.

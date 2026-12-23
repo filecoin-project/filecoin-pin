@@ -261,14 +261,14 @@ function listedOnce(list: RestoreOptions['providers']): RestoreOptions['provider
 
 type PlanOptions = Pick<
   RestoreOptions,
-  'dbPath' | 'manifest' | 'owner' | 'source' | 'providers' | 'resolveKey' | 'authorizations' | 'fetch'
+  'dbPath' | 'manifest' | 'owner' | 'source' | 'providers' | 'resolveKey' | 'authorizations' | 'fetch' | 'log'
 >
 
 /** The backed-up objects under `source`, from the stored manifest when one is given, else from the state database. */
 export async function restorePlan(
   options: PlanOptions
 ): Promise<{ source: string; objects: RestoreRow[]; notBackedUp: number }> {
-  const { dbPath, owner } = options
+  const { dbPath, owner, log = () => undefined } = options
   const gcs = parseGcsUrl(options.source)
   if (gcs == null) throw new Error(`restore reads gs:// backups; got ${options.source}`)
   // As `backup` keys a source, the bucket always with its slash: `gs://bk` must not match `gs://bk-prod/`.
@@ -281,7 +281,13 @@ export async function restorePlan(
   const { objects, notBackedUp, recorded } =
     options.manifest == null
       ? MigrationDB.restorePlan(dbPath, owner, source)
-      : await manifestPlan({ pieceCid: options.manifest, owner, source, fetchPiece: manifestFetcher(options) })
+      : await manifestPlan({
+          pieceCid: options.manifest,
+          owner,
+          source,
+          fetchPiece: manifestFetcher(options),
+          log,
+        })
   if (objects.length === 0) {
     const known = recorded.length === 0 ? 'none for this wallet and network' : recorded.join(', ')
     const place = options.manifest == null ? dbPath : `manifest ${options.manifest}`
@@ -427,7 +433,11 @@ async function planOptions(source: string, options: CliRestoreOptions): Promise<
 /** `restore <source> --list`: one line per object on stdout and nothing else, so it can be piped. */
 export async function runRestoreList(source: string, options: CliRestoreOptions & { json?: boolean }): Promise<void> {
   const plan = await planOptions(source, options)
-  const { objects, notBackedUp } = await restorePlan({ ...plan, providers: listedOnce(plan.providers) })
+  const { objects, notBackedUp } = await restorePlan({
+    ...plan,
+    providers: listedOnce(plan.providers),
+    log: (line) => console.error(line),
+  })
   for (const row of objects) console.log(listLine(row, options.json === true))
   if (notBackedUp > 0) console.error(`${notBackedUp} matching object(s) were never backed up`)
 }
