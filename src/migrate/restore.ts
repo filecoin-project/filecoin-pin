@@ -28,7 +28,7 @@ import { addressOf, privateAccessOf, readOnlySynapse } from '../get/get.js'
 import { type CLIAuthOptions, getCLILogger, parseCLIAuth } from '../utils/cli-auth.js'
 import { cancel, formatFileSize, intro, outro } from '../utils/cli-helpers.js'
 import { log as cliLog } from '../utils/cli-logger.js'
-import { MigrationDB } from './db.js'
+import { MigrationDB, type RestoreRow } from './db.js'
 import { parseGcsUrl } from './gcs.js'
 import { migrateDbPath } from './migrate.js'
 import { manifestPlan, readManifestPiece } from './store-manifest.js'
@@ -220,7 +220,9 @@ export interface RestoreOptions {
  * when sealed. The piece CID does not say whether the backup is private, so the gated path is tried
  * once the open one fails.
  */
-function manifestFetcher(options: RestoreOptions): (pieceCid: string) => Promise<Uint8Array> {
+function manifestFetcher(
+  options: Pick<RestoreOptions, 'providers' | 'resolveKey' | 'authorizations' | 'fetch'>
+): (pieceCid: string) => Promise<Uint8Array> {
   const { authorizations } = options
   const doFetch = options.fetch == null ? {} : { fetch: options.fetch }
   let gated = false
@@ -247,12 +249,26 @@ function manifestFetcher(options: RestoreOptions): (pieceCid: string) => Promise
   }
 }
 
-/**
- * Restore the backed-up objects under `source` into `outDir`, one whole pack at a time. A pack
- * whose objects are all on disk already is not downloaded, so a re-run resumes.
- */
-export async function runRestore(options: RestoreOptions): Promise<RestoreResult & { notBackedUp: number }> {
-  const { dbPath, owner, outDir, log = () => undefined } = options
+/** The owner's providers, listed from the chain once for plain pieces and once for private ones. */
+function listedOnce(list: RestoreOptions['providers']): RestoreOptions['providers'] {
+  const listed = new Map<boolean, Promise<string[]>>()
+  return (restricted) => {
+    const providers = listed.get(restricted) ?? list(restricted)
+    listed.set(restricted, providers)
+    return providers
+  }
+}
+
+type PlanOptions = Pick<
+  RestoreOptions,
+  'dbPath' | 'manifest' | 'owner' | 'source' | 'providers' | 'resolveKey' | 'authorizations' | 'fetch' | 'log'
+>
+
+/** The backed-up objects under `source`, from the stored manifest when one is given, else from the state database. */
+export async function restorePlan(
+  options: PlanOptions
+): Promise<{ source: string; objects: RestoreRow[]; notBackedUp: number }> {
+  const { dbPath, owner, log = () => undefined } = options
   const gcs = parseGcsUrl(options.source)
   if (gcs == null) throw new Error(`restore reads gs:// backups; got ${options.source}`)
   // As `backup` keys a source, the bucket always with its slash: `gs://bk` must not match `gs://bk-prod/`.
@@ -262,13 +278,6 @@ export async function runRestore(options: RestoreOptions): Promise<RestoreResult
       `no backup state at ${dbPath}: restore needs the state database from the machine that ran the backup; copy it here, pass --db, or pass --manifest with the piece CID \`backup\` printed`
     )
   }
-  // The owner's providers, listed from the chain once for plain pieces and once for private ones.
-  const providers = new Map<boolean, Promise<string[]>>()
-  const providersOf = (restricted: boolean): Promise<string[]> => {
-    const listed = providers.get(restricted) ?? options.providers(restricted)
-    providers.set(restricted, listed)
-    return listed
-  }
   const { objects, notBackedUp, recorded } =
     options.manifest == null
       ? MigrationDB.restorePlan(dbPath, owner, source)
@@ -276,7 +285,7 @@ export async function runRestore(options: RestoreOptions): Promise<RestoreResult
           pieceCid: options.manifest,
           owner,
           source,
-          fetchPiece: manifestFetcher({ ...options, providers: providersOf }),
+          fetchPiece: manifestFetcher(options),
           log,
         })
   if (objects.length === 0) {
@@ -284,6 +293,34 @@ export async function runRestore(options: RestoreOptions): Promise<RestoreResult
     const place = options.manifest == null ? dbPath : `manifest ${options.manifest}`
     throw new Error(`no backed-up objects match ${source} in ${place} (backups recorded there: ${known})`)
   }
+  return { source, objects, notBackedUp }
+}
+
+/** What `restore --list` prints for one object: a JSON object, or its CID, size and URL. */
+export function listLine(row: RestoreRow, json: boolean): string {
+  if (!json) return `${row.cid}\t${row.size ?? '?'}\t${row.url}`
+  const { url, cid, size, crc32c, pieceCid, deletedAt } = row
+  return JSON.stringify({
+    url,
+    cid,
+    size,
+    crc32c,
+    pieceCid,
+    encrypted: row.encrypted === 1,
+    private: row.private === 1,
+    stale: row.stale === 1,
+    deletedAt,
+  })
+}
+
+/**
+ * Restore the backed-up objects under `source` into `outDir`, one whole pack at a time. A pack
+ * whose objects are all on disk already is not downloaded, so a re-run resumes.
+ */
+export async function runRestore(options: RestoreOptions): Promise<RestoreResult & { notBackedUp: number }> {
+  const { outDir, log = () => undefined } = options
+  const providersOf = listedOnce(options.providers)
+  const { source, objects, notBackedUp } = await restorePlan({ ...options, providers: providersOf })
   // Paths are relative to the folder the typed source ends in, as `aws s3 cp` and rclone do.
   const base = source.slice(0, source.lastIndexOf('/') + 1)
   const packs = Map.groupBy(objects, (object) => object.pieceCid)
@@ -371,12 +408,42 @@ export async function runRestore(options: RestoreOptions): Promise<RestoreResult
   return result
 }
 
+type CliRestoreOptions = CLIAuthOptions & { db?: string; manifest?: string }
+
+async function planOptions(source: string, options: CliRestoreOptions): Promise<PlanOptions> {
+  if (parseGcsUrl(source) == null) throw new Error(`restore reads gs:// backups; got ${source}`)
+  const auth = parseCLIAuth(options)
+  const logger = getCLILogger()
+  const address = addressOf(auth)
+  if (address == null) {
+    throw new Error('restore needs the wallet that ran the backup: set PRIVATE_KEY, or log in with a session key')
+  }
+  const synapse = await readOnlySynapse(auth, address, logger)
+  return {
+    dbPath: migrateDbPath(getDataDirectory(), options.db, true),
+    owner: `${getNetworkSlug(synapse.chain)}:${address.toLowerCase()}:`,
+    manifest: options.manifest,
+    source,
+    providers: (restricted) => ownProviderUrls(synapse, logger, restricted),
+    resolveKey: credentialKeyResolver(auth),
+    authorizations: privateAccessOf(auth, address, logger),
+  }
+}
+
+/** `restore <source> --list`: one line per object on stdout and nothing else, so it can be piped. */
+export async function runRestoreList(source: string, options: CliRestoreOptions & { json?: boolean }): Promise<void> {
+  const plan = await planOptions(source, options)
+  const { objects, notBackedUp } = await restorePlan({
+    ...plan,
+    providers: listedOnce(plan.providers),
+    log: (line) => console.error(line),
+  })
+  for (const row of objects) console.log(listLine(row, options.json === true))
+  if (notBackedUp > 0) console.error(`${notBackedUp} matching object(s) were never backed up`)
+}
+
 /** `restore <source> <output-dir>`: returns whether everything asked for is on disk. */
-export async function runRestoreFromCli(
-  source: string,
-  outDir: string,
-  options: CLIAuthOptions & { db?: string; manifest?: string }
-): Promise<boolean> {
+export async function runRestoreFromCli(source: string, outDir: string, options: CliRestoreOptions): Promise<boolean> {
   intro(pc.bold('Filecoin Pin Restore'))
   let scratch: string | undefined
   // Ctrl-C, kill and a closed terminal end the process before any `finally` runs, which would
@@ -392,23 +459,9 @@ export async function runRestoreFromCli(
   const cleanupSignals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const
   for (const signal of cleanupSignals) process.once(signal, onSignal)
   try {
-    if (parseGcsUrl(source) == null) throw new Error(`restore reads gs:// backups; got ${source}`)
-    const auth = parseCLIAuth(options)
-    const logger = getCLILogger()
-    const address = addressOf(auth)
-    if (address == null) {
-      throw new Error('restore needs the wallet that ran the backup: set PRIVATE_KEY, or log in with a session key')
-    }
-    const synapse = await readOnlySynapse(auth, address, logger)
     const result = await runRestore({
-      dbPath: migrateDbPath(getDataDirectory(), options.db, true),
-      owner: `${getNetworkSlug(synapse.chain)}:${address.toLowerCase()}:`,
-      manifest: options.manifest,
-      source,
+      ...(await planOptions(source, options)),
       outDir,
-      providers: (restricted) => ownProviderUrls(synapse, logger, restricted),
-      resolveKey: credentialKeyResolver(auth),
-      authorizations: privateAccessOf(auth, address, logger),
       log: (line) => cliLog.line(line),
       onScratch: (dir) => {
         scratch = dir
