@@ -276,7 +276,8 @@ export async function ownProviderUrls(synapse: Synapse, logger?: Logger, restric
         : dataSet.metadata?.[METADATA_KEYS.WITH_IPFS_INDEXING] != null),
     logger,
   })
-  return dataSets.flatMap((dataSet) => dataSet.provider?.pdp?.serviceURL ?? [])
+  // Once each: a wallet has many data sets on one provider, and callers may ask one after the other.
+  return [...new Set(dataSets.flatMap((dataSet) => dataSet.provider?.pdp?.serviceURL ?? []))]
 }
 
 /** A short reason safe to print: URLs are dropped, since an RPC URL can carry an API key. */
