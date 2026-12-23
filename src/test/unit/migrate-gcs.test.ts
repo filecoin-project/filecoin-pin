@@ -875,6 +875,14 @@ describe('stageGcsObject with --encrypt', () => {
     const one = await runRestore({ ...options, source: 'gs://bk/x/a.bin', outDir: join(dir, 'one') })
     expect(one).toMatchObject({ restored: ['a.bin'], notBackedUp: 0 })
     await expect(runRestore({ ...options, owner: 'calibration:0xother:' })).rejects.toThrow(/is for wallet/)
+
+    // A manifest of one folder cannot stand in for the bucket.
+    const folder = join(dir, 'folder.db')
+    await backUp(folder, { 'x/a.bin': objects['x/a.bin'] }, { prefix: 'x/' })
+    const part = manifestStore()
+    const manifest = (await part.store(folder, 'x/'))?.pieceCid
+    const partial = { ...options, manifest, fetch: providerOf(...part.pieces.values()).fetch }
+    await expect(runRestore({ ...partial, source: 'gs://bk/' })).rejects.toThrow(/covers only gs:\/\/bk\/x\//)
   })
 
   it('seals the manifest of a private backup and restores from it with the key alone', async () => {
@@ -887,7 +895,7 @@ describe('stageGcsObject with --encrypt', () => {
       for (const leak of ['deed.pdf', 'gs://bk', 'backup-manifest/1']) expect(bytes.includes(leak)).toBe(false)
     }
     // Sealing uses a new key each time, yet an unchanged backup is still recognized.
-    expect(await manifests.store(dbPath)).toEqual({ pieceCid: stored?.pieceCid, stored: false })
+    expect(await manifests.store(dbPath)).toEqual({ pieceCid: stored?.pieceCid, stored: false, failed: [] })
 
     const provider = providerOf(pack, ...manifests.pieces.values())
     const options = {
@@ -927,18 +935,61 @@ describe('stageGcsObject with --encrypt', () => {
   it('stores a manifest again only when the backup changed or a copy failed', async () => {
     const dbPath = join(dir, 'state.db')
     await backUp(dbPath, { 'a.bin': randomBytes(1000) })
-    await expect(manifestStore(['2']).store(dbPath)).rejects.toThrow('commit failed')
+    await expect(manifestStore(['1', '2']).store(dbPath)).rejects.toThrow('commit failed')
+    // One copy is enough to restore from, so its piece CID comes back; the next run still stores it again.
+    const partly = manifestStore(['2'])
+    const half = await partly.store(dbPath)
+    expect(half).toMatchObject({ stored: true, failed: ['commit failed'] })
+    expect(partly.commits.map((commit) => commit.dataSetId)).toEqual(['1'])
 
     const manifests = manifestStore()
     const first = await manifests.store(dbPath)
     expect(first).toMatchObject({ stored: true })
-    expect(await manifests.store(dbPath)).toEqual({ pieceCid: first?.pieceCid, stored: false })
+    expect(await manifests.store(dbPath)).toEqual({ pieceCid: first?.pieceCid, stored: false, failed: [] })
     expect(manifests.commits).toHaveLength(2)
 
     await backUp(dbPath, { 'b.bin': randomBytes(1000) })
     const next = await manifests.store(dbPath)
     const head = JSON.parse(manifests.pieces.get(next?.pieceCid ?? '')?.bytes.toString() ?? '{}')
     expect(head).toMatchObject({ prevHead: first?.pieceCid, snapshot: { seq: 2, objects: 2, bytes: 2000 } })
+  })
+
+  it('restores the last committed version while a newer one is staged but not committed', async () => {
+    const dbPath = join(dir, 'state.db')
+    const old = randomBytes(1000)
+    const pack = await backUp(dbPath, { 'a.bin': old })
+    const provider = providerOf(pack)
+    const newer = randomBytes(2000)
+    const member = await stageGcsObject('gs://bk/a.bin', dir, {}, fakeBucket({ 'a.bin': newer }), 'g2')
+    const db = new MigrationDB(dbPath, `${OWNER_SCOPE}gs://bk/`)
+    const newest = { url: 'gs://bk/a.bin', size: 2000, generation: 'g2', crc32c: await crcOf(newer) }
+    list(db, [newest])
+    db.recordSourceSuccess('gs://bk/a.bin', member)
+
+    const restored = async (name: string) => {
+      const outDir = join(dir, name)
+      const result = await runRestore({ ...restoreOptions(dbPath, provider), outDir })
+      expect(result).toMatchObject({ restored: ['a.bin'], failed: [], notBackedUp: 0 })
+      return await readFile(join(outDir, 'a.bin'))
+    }
+    expect((await restored('staged')).equals(old)).toBe(true)
+    const manifests = manifestStore()
+    const manifest = (await manifests.store(dbPath))?.pieceCid
+    const lines: string[] = []
+    const elsewhere = await runRestore({
+      ...restoreOptions(join(dir, 'absent.db'), providerOf(pack, ...manifests.pieces.values())),
+      manifest,
+      outDir: join(dir, 'elsewhere'),
+      log: (line) => lines.push(line),
+    })
+    expect(elsewhere).toMatchObject({ restored: ['a.bin'], failed: [], notBackedUp: 0 })
+    expect(lines.filter((line) => line.startsWith('Warning: a.bin changed in the bucket'))).toHaveLength(1)
+
+    // Deleted from the bucket with the newer version's import lost: only the old one can ever be read.
+    db.recordPieceFailure(member.cid, 'staged file lost', 'other')
+    list(db, [])
+    db.close()
+    expect((await restored('deleted')).equals(old)).toBe(true)
   })
 
   it('reads a database from before the backed-up size and checksum were recorded', async () => {

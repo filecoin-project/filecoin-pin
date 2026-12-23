@@ -142,6 +142,8 @@ export interface ManifestRow {
   crc32c: string | null
   deletedAt: string | null
   error: string | null
+  /** The bucket listed a newer version since. */
+  stale: 0 | 1
 }
 
 /** The last manifest stored for a source: what the next one follows. */
@@ -195,13 +197,14 @@ export class MigrationDB {
         .prepare(
           // Generations are decimal strings, so longer then greater is newer.
           `SELECT url, cid, size, crc32c, encrypted, stale, deletedAt, pieceCid, private FROM (
-             SELECT s.url, s.cid, s.cid_size AS size, s.cid_crc32c AS crc32c, s.deleted_at AS deletedAt, s.group_key_id IS NOT NULL AS encrypted,
-                    s.cid_generation IS NOT s.generation AS stale, m.sub_piece_cid AS pieceCid,
+             SELECT s.url, v.cid, v.size, v.crc32c, s.deleted_at AS deletedAt, s.group_key_id IS NOT NULL AS encrypted,
+                    v.generation IS NOT s.generation AS stale, m.sub_piece_cid AS pieceCid,
                     COALESCE((SELECT private FROM source_modes WHERE scope = s.scope), 0) AS private,
                     row_number() OVER (PARTITION BY s.url
-                      ORDER BY length(s.cid_generation) DESC, s.cid_generation DESC, m.sub_piece_cid) AS pick
+                      ORDER BY length(v.generation) DESC, v.generation DESC, m.sub_piece_cid) AS pick
              FROM sources s
-             JOIN sub_piece_members m ON m.scope = s.scope AND m.member_cid = s.cid
+             JOIN source_versions v ON v.scope = s.scope AND v.url = s.url
+             JOIN sub_piece_members m ON m.scope = s.scope AND m.member_cid = v.cid
              WHERE ${mine} AND ${match} AND EXISTS (
                SELECT 1 FROM uploads u
                WHERE u.scope = s.scope AND u.sub_piece_cid = m.sub_piece_cid AND u.status = 'committed'))
@@ -223,18 +226,28 @@ export class MigrationDB {
     }
   }
 
-  /** Every object of this source, in an order that only changes when the backup does. */
+  /**
+   * Every object of this source at its newest committed version, in an order that only changes when
+   * the backup does.
+   */
   manifestRows(): ManifestRow[] {
     return this.#db
       .prepare(
-        `SELECT s.url, m.sub_piece_cid AS pieceCid, p.assembled_car_length AS pieceSize, s.cid, s.cid_size AS size,
-                s.cid_generation AS generation, s.cid_crc32c AS crc32c, s.deleted_at AS deletedAt, s.error
+        `WITH held AS (
+           SELECT v.url, v.cid, v.generation, v.size, v.crc32c, m.sub_piece_cid AS pieceCid,
+                  row_number() OVER (PARTITION BY v.url
+                    ORDER BY length(v.generation) DESC, v.generation DESC, m.sub_piece_cid) AS pick
+           FROM source_versions v
+           JOIN sub_piece_members m ON m.scope = v.scope AND m.member_cid = v.cid
+           WHERE v.scope = ?1 AND EXISTS (
+             SELECT 1 FROM uploads u
+             WHERE u.scope = m.scope AND u.sub_piece_cid = m.sub_piece_cid AND u.status = 'committed'))
+         SELECT s.url, h.pieceCid, p.assembled_car_length AS pieceSize, h.cid, h.size, h.generation, h.crc32c,
+                s.deleted_at AS deletedAt, s.error, h.generation IS NOT s.generation AS stale
          FROM sources s
-         LEFT JOIN sub_piece_members m ON m.scope = s.scope AND m.member_cid = s.cid AND EXISTS (
-           SELECT 1 FROM uploads u
-           WHERE u.scope = m.scope AND u.sub_piece_cid = m.sub_piece_cid AND u.status = 'committed')
-         LEFT JOIN sub_pieces p ON p.scope = m.scope AND p.sub_piece_cid = m.sub_piece_cid
-         WHERE s.scope = ? ORDER BY m.sub_piece_cid, s.url`
+         LEFT JOIN held h ON h.url = s.url AND h.pick = 1
+         LEFT JOIN sub_pieces p ON p.scope = s.scope AND p.sub_piece_cid = h.pieceCid
+         WHERE s.scope = ?1 ORDER BY h.pieceCid, s.url`
       )
       .all(this.scope) as unknown as ManifestRow[]
   }
@@ -407,6 +420,17 @@ export class MigrationDB {
         updated_at        TEXT NOT NULL,
         PRIMARY KEY (scope, provider_id)
       );
+      -- An object's last committed version, once a newer one is imported: what a restore falls back
+      -- to until the newer one is committed too.
+      CREATE TABLE IF NOT EXISTS kept_versions (
+        scope      TEXT NOT NULL,
+        url        TEXT NOT NULL,
+        cid        TEXT NOT NULL,
+        generation TEXT NOT NULL,
+        size       INTEGER,
+        crc32c     TEXT,
+        PRIMARY KEY (scope, url)
+      );
       -- 3.0.0 kept the mode only on the sources rows, all of one mode per scope. Should a scope's
       -- rows disagree anyway, max() settles on a group key over plain, not on an arbitrary row.
       INSERT OR IGNORE INTO source_modes (scope, group_key_id)
@@ -428,6 +452,15 @@ export class MigrationDB {
         `)
       })
     }
+    // Both versions of an object that may be stored; a restore takes the newest in a committed pack.
+    // Recreated on every open, after the columns it reads exist.
+    this.#db.exec(`
+      CREATE TEMP VIEW source_versions AS
+        SELECT scope, url, cid, cid_generation AS generation, cid_size AS size, cid_crc32c AS crc32c
+          FROM sources WHERE cid IS NOT NULL
+        UNION ALL
+        SELECT scope, url, cid, generation, size, crc32c FROM kept_versions;
+    `)
   }
 
   /** Register CIDs for processing. Existing rows are left untouched (resumable). */
@@ -586,13 +619,19 @@ export class MigrationDB {
    */
   finishListing(): number {
     const unlisted = 'scope = ? AND url NOT IN (SELECT url FROM listed WHERE scope = ?)'
+    const unfinished = `(cid IS NULL
+             OR cid IN (SELECT cid FROM pieces WHERE scope = sources.scope AND status != 'done'))`
     return this.#transaction(() => {
+      // The newer version can no longer be read, so go back to the one that is stored.
       this.#db
         .prepare(
-          `DELETE FROM sources WHERE ${unlisted} AND (cid IS NULL
-             OR cid IN (SELECT cid FROM pieces WHERE scope = sources.scope AND status != 'done'))`
+          `UPDATE sources SET (cid, cid_generation, cid_size, cid_crc32c) =
+             (SELECT cid, generation, size, crc32c FROM kept_versions k WHERE k.scope = sources.scope AND k.url = sources.url)
+           WHERE ${unlisted} AND ${unfinished}
+             AND EXISTS (SELECT 1 FROM kept_versions k WHERE k.scope = sources.scope AND k.url = sources.url)`
         )
         .run(this.scope, this.scope)
+      this.#db.prepare(`DELETE FROM sources WHERE ${unlisted} AND ${unfinished}`).run(this.scope, this.scope)
       this.#db
         .prepare(
           `UPDATE sources SET generation = cid_generation, size = COALESCE(cid_size, size),
@@ -674,6 +713,17 @@ export class MigrationDB {
         .get(this.scope, member.cid) as { status: PieceStatus }
       const fresh = status === 'pending' || status === 'failed'
       if (fresh) this.recordPieceSuccess(member.cid, member)
+      // Only a committed version is worth falling back to; an uncommitted one leaves the kept one in place.
+      this.#db
+        .prepare(
+          `INSERT OR REPLACE INTO kept_versions (scope, url, cid, generation, size, crc32c)
+           SELECT s.scope, s.url, s.cid, s.cid_generation, s.cid_size, s.cid_crc32c FROM sources s
+           WHERE s.scope = ?1 AND s.url = ?2 AND s.cid IS NOT ?3 AND EXISTS (
+             SELECT 1 FROM sub_piece_members m
+             JOIN uploads u ON u.scope = m.scope AND u.sub_piece_cid = m.sub_piece_cid AND u.status = 'committed'
+             WHERE m.scope = s.scope AND m.member_cid = s.cid)`
+        )
+        .run(this.scope, url, member.cid)
       this.#db
         .prepare(
           `UPDATE sources SET cid = ?, cid_generation = generation, cid_size = size, cid_crc32c = crc32c, error = NULL, failure_category = NULL, updated_at = ?
