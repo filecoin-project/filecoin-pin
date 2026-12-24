@@ -25,10 +25,16 @@ import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, rename, unlink } from 'node:fs/promises'
 import path from 'node:path'
+import type { WriteTarget } from '@filoz/keysmith'
 import { hasher } from '@filoz/synapse-core/piece'
 import { SIZE_CONSTANTS } from '@filoz/synapse-sdk'
 import { CarBlockIterator, CarWriter } from '@ipld/car'
+import * as fee from 'filecoin-encryption-envelope'
 import { CID } from 'multiformats/cid'
+import { ENCRYPTED_FILE_NAME } from '../common/encryption.js'
+import { newPieceKey } from '../common/group-key.js'
+import { CAR_CONTENT_TYPE } from '../common/unixfs-car-layout.js'
+import { createCarFromStream } from '../core/unixfs/car-builder.js'
 import { log } from '../utils/cli-logger.js'
 import type { MigrationDB, PieceRow } from './db.js'
 import { createFileSink } from './verify-car.js'
@@ -385,13 +391,12 @@ export async function runPackCars(
   return summary
 }
 
-async function buildOneBin(
+/** The bin's members in order, each opened from its staged file. */
+function binMembers(
   bin: PackedBin,
-  carStore: string,
-  memberPaths: Map<string, string>,
-  onBytes?: (delta: number) => void
-): Promise<{ pieceCid: string; assembledBytes: number; sha256: string; filePath: string }> {
-  const members = bin.memberCids.map((cid) => {
+  memberPaths: Map<string, string>
+): Array<{ cid: string; open(): AsyncIterable<Uint8Array> }> {
+  return bin.memberCids.map((cid) => {
     const memberPath = memberPaths.get(cid)
     if (memberPath == null) {
       throw new Error(`member ${cid} has no staged CAR file`)
@@ -401,6 +406,15 @@ async function buildOneBin(
       open: () => createReadStream(memberPath),
     }
   })
+}
+
+export async function buildOneBin(
+  bin: PackedBin,
+  carStore: string,
+  memberPaths: Map<string, string>,
+  onBytes?: (delta: number) => void
+): Promise<{ pieceCid: string; assembledBytes: number; sha256: string; filePath: string }> {
+  const members = binMembers(bin, memberPaths)
 
   const tmpPath = path.join(carStore, `pack-${process.pid}-${Date.now()}.car`)
   const file = createFileSink(tmpPath)
@@ -428,5 +442,83 @@ async function buildOneBin(
     await file.destroy()
     if (await unlinkGone(tmpPath)) onBytes?.(-written)
     throw err
+  }
+}
+
+/**
+ * `--private`: a builder that seals each pack under one fresh key of `target` and wraps the
+ * envelope as a single-root `encrypted.fee` CAR, the only shape a private data set accepts.
+ *
+ * The pack is never written in the clear: it is assembled twice from the member files, once to
+ * learn the length the envelope commits to and once streamed through encryption into the sealed
+ * file. So a bin holds its members and one sealed copy on disk, as a plain bin holds its members
+ * and one pack, and the sealed bytes count against the budget as they are written.
+ */
+export function sealedBinBuilder(target: WriteTarget): BinBuilder {
+  return async (bin, carStore, memberPaths, onBytes) => {
+    const members = binMembers(bin, memberPaths)
+    const discard: WritableStreamWithLength = { write: async () => undefined, end: async () => undefined }
+    const { assembledBytes: contentLength } = await assembleMultiRootCar(members, discard)
+
+    const key = newPieceKey(target)
+    let counted = 0
+    const count = (delta: number): void => {
+      counted += delta
+      onBytes?.(delta)
+    }
+    const counter = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        count(chunk.length)
+        controller.enqueue(chunk)
+      },
+    })
+    const pack = new TransformStream<Uint8Array, Uint8Array>()
+    const packWriter = pack.writable.getWriter()
+    const assembling = assembleMultiRootCar(members, {
+      write: (chunk) => packWriter.write(chunk),
+      end: () => packWriter.close(),
+    })
+    // Observed below; a failed seal must not leave this rejection unhandled meanwhile.
+    assembling.catch(() => undefined)
+    let sealedPath: string | undefined
+    try {
+      const envelope = pack.readable
+        .pipeThrough(
+          fee.encrypt({ cek: key.cek, contentLength, contentType: CAR_CONTENT_TYPE, appMetadata: key.appMetadata })
+        )
+        .pipeThrough(counter)
+      const [car] = await Promise.all([
+        createCarFromStream(envelope, ENCRYPTED_FILE_NAME, { tempDir: carStore }),
+        // Without this a failed assembly would leave the importer waiting on a stream that never ends.
+        assembling.catch(async (err) => {
+          await packWriter.abort(err).catch(() => undefined)
+          throw err
+        }),
+      ])
+      sealedPath = car.carPath
+      const pieceHasher = hasher()
+      const sha = createHash('sha256')
+      let assembledBytes = 0
+      for await (const chunk of createReadStream(sealedPath)) {
+        pieceHasher.write(chunk)
+        sha.update(chunk)
+        assembledBytes += chunk.length
+      }
+      // The CAR framing around the envelope, which only the finished file shows.
+      count(assembledBytes - counted)
+      const pieceCid = pieceHasher.finalize().toString()
+      const filePath = path.join(carStore, `${pieceCid}.car`)
+      await rename(sealedPath, filePath)
+      return { pieceCid, assembledBytes, sha256: sha.digest('hex'), filePath }
+    } catch (err) {
+      // Stop the assembly and let it close its member files before the caller retries.
+      await packWriter.abort(err).catch(() => undefined)
+      await assembling.catch(() => undefined)
+      // A failed createCarFromStream has already removed its own file.
+      if (sealedPath == null || (await unlinkGone(sealedPath))) onBytes?.(-counted)
+      throw err
+    } finally {
+      key.cek.fill(0)
+    }
   }
 }

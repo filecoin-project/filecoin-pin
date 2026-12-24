@@ -101,11 +101,20 @@ class DecryptError extends Error {
  * The envelope bytes of a downloaded upload. A gateway's `/ipfs/<cid>?format=car` hands out the
  * outer CAR (a UnixFS file holding the envelope); a bare envelope is accepted as well. `verifiedRoot` is
  * the CID the CAR was verified against; without it (a local file) the CAR header's root is used.
+ * A reader the caller opened is read at `verifiedRoot` and left open.
  */
 async function openEnvelope(
-  inputPath: string,
+  inputPath: string | CarIndexedReader,
   verifiedRoot?: CID
 ): Promise<{ stream: ReadableStream<Uint8Array>; close: () => Promise<void> }> {
+  if (typeof inputPath !== 'string') {
+    if (verifiedRoot == null) throw new DecryptError(NOT_OURS)
+    const bytes = unixfsFileBytes(anyCidVersion(inputPath), verifiedRoot)
+    return {
+      stream: Readable.toWeb(Readable.from(bytes)) as ReadableStream<Uint8Array>,
+      close: () => Promise.resolve(),
+    }
+  }
   const sniff = createReadStream(inputPath)
   let car: boolean
   try {
@@ -129,6 +138,22 @@ async function openEnvelope(
   return {
     stream: Readable.toWeb(Readable.from(unixfsFileBytes(anyCidVersion(reader), root))) as ReadableStream<Uint8Array>,
     close: () => reader.close(),
+  }
+}
+
+/**
+ * Open a `backup --private` piece: decrypt the outer envelope at `sealedPath` into `packPath`, the
+ * multi-root CAR of the objects' own envelopes. Only ciphertext is written; restore each object
+ * from it with `decryptToDirectory(packPath, outDir, resolveKey, undefined, objectCid)`.
+ */
+export async function unsealPack(sealedPath: string, packPath: string, resolveKey: fee.KeyResolver): Promise<void> {
+  const envelope = await openEnvelope(sealedPath)
+  try {
+    await envelope.stream
+      .pipeThrough(fee.decrypt(resolveKey))
+      .pipeTo(Writable.toWeb(createWriteStream(packPath, { mode: 0o600 })))
+  } finally {
+    await envelope.close()
   }
 }
 
@@ -258,16 +283,18 @@ export function removeDecryptOutput(outDir: string, created: boolean, claimed: s
  * content is written. On failure only the claimed entry is removed (and `outDir` when this
  * run created it and it is left empty). Errors raised past the path checks never carry a
  * name or CID from inside the envelope. `root` is the CID a download was verified against
- * (see `openEnvelope`).
+ * (see `openEnvelope`). `inputPath` may be an open reader over a CAR holding the envelope at `root`:
+ * indexing a CAR reads all of it, so whoever decrypts many roots from one CAR indexes it once.
  */
 export async function decryptToDirectory(
-  inputPath: string,
+  inputPath: string | CarIndexedReader,
   outDir: string,
   resolveKey: fee.KeyResolver,
   onClaim?: (path: string) => void,
   root?: CID
 ): Promise<UnpackResult> {
-  const { outExists } = await checkDecryptPaths(inputPath, outDir)
+  const { outExists } =
+    typeof inputPath === 'string' ? await checkDecryptPaths(inputPath, outDir) : await checkOutputDir(outDir)
   if (!outExists) {
     await mkdir(outDir, { mode: 0o700 })
   }

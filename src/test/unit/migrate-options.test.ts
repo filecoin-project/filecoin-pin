@@ -233,7 +233,7 @@ describe('registerListing', () => {
     const key = `0x${'aa'.repeat(16)}`
     expect(await registerListing(db, 'gs://b/', gcs, fakeListing(['a']).fetchFn, key)).toBe(2)
     expect(db.sources().map((s) => s.groupKeyId)).toEqual([key, key])
-    expect(() => db.assertSourceMode(key, true)).not.toThrow()
+    expect(() => db.assertSourceMode(key, { staging: true })).not.toThrow()
     db.close()
   })
 })

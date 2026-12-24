@@ -2,11 +2,18 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { GRANT_LOGIN_COMMAND } from '../../common/group-key.js'
+import { joinGrants } from '../../common/group-key-grant.js'
 import { MigrationDB } from '../../migrate/db.js'
-import { MIGRATE_OWNER_WALLET_REQUIRED, MIGRATE_PRIVATE_BY_DEFAULT, runMigrateFromCli } from '../../migrate/migrate.js'
-import { OTHER_SESSION_KEY, OWNER } from '../fixtures/group-key-grants.js'
+import { MIGRATE_PRIVATE_BY_DEFAULT, runMigrateFromCli } from '../../migrate/migrate.js'
+import { GROUP_KEY, groupKeyCommitment, makeGrant, OWNER, SESSION_KEY } from '../fixtures/group-key-grants.js'
 
-const fake = vi.hoisted(() => ({ dataDir: '', initializeSynapse: vi.fn(), adcFetch: vi.fn() }))
+const fake = vi.hoisted(() => ({
+  dataDir: '',
+  initializeSynapse: vi.fn(),
+  adcFetch: vi.fn(),
+  assertUploadFunds: vi.fn(),
+}))
 vi.mock('../../config.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../config.js')>()),
   getDataDirectory: () => fake.dataDir,
@@ -14,6 +21,11 @@ vi.mock('../../config.js', async (importOriginal) => ({
 vi.mock('../../core/synapse/index.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../core/synapse/index.js')>()),
   initializeSynapse: fake.initializeSynapse,
+}))
+vi.mock('../../core/data-set/list-data-sets.js', () => ({ listDataSets: async () => [] }))
+vi.mock('../../common/funds-preflight.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../common/funds-preflight.js')>()),
+  assertUploadFunds: fake.assertUploadFunds,
 }))
 // A fake bucket whose listing comes back empty.
 vi.mock('../../migrate/gcs.js', async (importOriginal) => ({
@@ -56,6 +68,22 @@ describe('migrate gs:// with an empty listing', () => {
     }
   })
 
+  it('rejects conflicting visibility flags before listing', async () => {
+    await expect(runMigrateFromCli('gs://empty/', { private: true, public: true, copies: '1' })).rejects.toThrow(
+      /mutually exclusive/
+    )
+    expect(fake.adcFetch).not.toHaveBeenCalled()
+  })
+
+  it('allows sealed packs when uploads are private by default', async () => {
+    vi.stubEnv('FILECOIN_PIN_UPLOADS', 'private')
+    try {
+      await expect(runMigrateFromCli('gs://empty/', { private: true, copies: '1' })).rejects.toThrow(/no objects found/)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('backs up with --public while uploads are private by default', async () => {
     vi.stubEnv('FILECOIN_PIN_UPLOADS', 'private')
     try {
@@ -65,12 +93,67 @@ describe('migrate gs:// with an empty listing', () => {
       vi.unstubAllEnvs()
     }
   })
+})
 
-  it('refuses --encrypt with a session key before the bucket is listed', async () => {
-    const auth = { sessionKey: OTHER_SESSION_KEY, walletAddress: OWNER.address }
-    await expect(runMigrateFromCli('gs://empty/', { encrypt: true, ...auth })).rejects.toThrow(
-      MIGRATE_OWNER_WALLET_REQUIRED
+describe('backup gs:// --encrypt with a session key', () => {
+  const auth = { encrypt: true, sessionKey: SESSION_KEY, walletAddress: OWNER.address }
+
+  beforeEach(async () => {
+    fake.dataDir = await mkdtemp(join(tmpdir(), 'fp-session-encrypt-'))
+    fake.adcFetch.mockReset().mockResolvedValue(async () => Response.json({ items: [{ name: 'a', size: '1' }] }))
+    // A session-key client on calibration; the run stops at the funds check, the first step after the key.
+    fake.initializeSynapse.mockReset().mockResolvedValue({
+      client: { account: OWNER.address },
+      sessionClient: {},
+      chain: { id: 314159, name: 'Calibration' },
+    })
+    fake.assertUploadFunds.mockReset().mockRejectedValue(new Error('funds check reached'))
+    vi.stubEnv('GROUP_KEY_ID', GROUP_KEY)
+  })
+  afterEach(async () => {
+    vi.unstubAllEnvs()
+    await rm(fake.dataDir, { recursive: true, force: true })
+  })
+
+  it("tags the data sets with the Grant's group key", async () => {
+    vi.stubEnv('GROUP_KEY_GRANT', await makeGrant())
+    await expect(runMigrateFromCli('gs://bk/', auth)).rejects.toThrow(/funds check reached/)
+    expect(fake.assertUploadFunds.mock.calls[0]?.[2].metadata).toMatchObject({
+      'foc/gkid': GROUP_KEY,
+      'foc/kc': await groupKeyCommitment(),
+    })
+  })
+
+  it("with --private, tags a restricted data set with the Grant's group key", async () => {
+    vi.stubEnv('GROUP_KEY_GRANT', await makeGrant())
+    const { encrypt: _, ...session } = auth
+    await expect(runMigrateFromCli('gs://bk/', { ...session, private: true, copies: '1' })).rejects.toThrow(
+      /funds check reached/
     )
-    expect(fake.adcFetch).not.toHaveBeenCalled()
+    expect(fake.assertUploadFunds.mock.calls[0]?.[2].metadata).toMatchObject({
+      'foc/gkid': GROUP_KEY,
+      read: 'restricted',
+    })
+  })
+
+  it('without a Grant, names the login to run before the funds check', async () => {
+    vi.stubEnv('GROUP_KEY_GRANT', '')
+    await expect(runMigrateFromCli('gs://bk/', auth)).rejects.toThrow(
+      `This session key has no group key Grant. Run \`${GRANT_LOGIN_COMMAND}\``
+    )
+    expect(fake.assertUploadFunds).not.toHaveBeenCalled()
+  })
+
+  it('with Grants for several groups only, names the login, not a --group it does not have', async () => {
+    vi.stubEnv(
+      'GROUP_KEY_GRANT',
+      joinGrants([await makeGrant({ node: 'group:a' }), await makeGrant({ node: 'group:b' })])
+    )
+    const refused = expect(runMigrateFromCli('gs://bk/', auth)).rejects
+    await refused.toThrow(
+      `several groups (a, b): backup needs one for the whole group key, run \`${GRANT_LOGIN_COMMAND}\``
+    )
+    await refused.not.toThrow(/--group/)
+    expect(fake.assertUploadFunds).not.toHaveBeenCalled()
   })
 })

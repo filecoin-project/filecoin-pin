@@ -11,6 +11,7 @@ import { migrateCommand } from './migrate.js'
 import { paymentsCommand } from './payments.js'
 import { providerCommand } from './provider.js'
 import { removeCommand } from './remove.js'
+import { restoreCommand } from './restore.js'
 import { serverCommand } from './server.js'
 import { sessionCommand } from './session.js'
 
@@ -29,6 +30,7 @@ export {
   paymentsCommand,
   providerCommand,
   removeCommand,
+  restoreCommand,
   serverCommand,
   sessionCommand,
 }
@@ -43,7 +45,15 @@ export const CLI_COMMAND_GROUPS: readonly CliCommandGroup[] = [
   { heading: 'ACCOUNT', commands: [loginCommand, logoutCommand, balanceCommand, dashboardCommand] },
   {
     heading: 'UPLOAD',
-    commands: [addCommand, importCommand, getCommand, getShareLinkCommand, decryptCommand, migrateCommand],
+    commands: [
+      addCommand,
+      importCommand,
+      getCommand,
+      getShareLinkCommand,
+      decryptCommand,
+      migrateCommand,
+      restoreCommand,
+    ],
   },
   { heading: 'PAYMENTS', commands: [paymentsCommand] },
   { heading: 'MANAGEMENT', commands: [dataSetCommand, providerCommand, removeCommand] },
