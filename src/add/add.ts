@@ -45,8 +45,6 @@ import { type CreatedShare, createShare, pieceClaim, type ShareMode, type ShareS
 import {
   displayDryRunEstimate,
   displayUploadResults,
-  type EstimateUploadCostOptions,
-  estimateUploadCost,
   performAutoFunding,
   performUpload,
   resolveUploadTargets,
@@ -59,6 +57,7 @@ import {
   PIECE_METADATA_NAME_KEY,
   withDerivedNameMetadata,
 } from '../core/metadata/index.js'
+import { type EstimateUploadCostOptions, estimateUploadCost } from '../core/payments/index.js'
 import { DEFAULT_COPIES } from '../core/synapse/constants.js'
 import { initializeSynapse, isSessionKeyMode } from '../core/synapse/index.js'
 import { cleanupTempCar, createCarFromPath } from '../core/unixfs/index.js'
@@ -413,9 +412,7 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
       // Skipped for --dry-run: this can submit an allowance-approval transaction,
       // which a dry run must never do.
       spinner.start('Checking payment setup...')
-      await validatePaymentSetup(synapse, 0, spinner, {
-        suppressSuggestions: true,
-      })
+      await validatePaymentSetup(synapse, 0, spinner)
     }
 
     let packPath = options.filePath
@@ -520,7 +517,7 @@ export async function runAdd(options: AddOptions): Promise<AddResult | AddDryRun
       await performAutoFunding(synapse, carSize, spinner, autoFundOptions)
     } else {
       spinner.start('Checking payment capacity...')
-      await validatePaymentSetup(synapse, carSize, spinner)
+      await validatePaymentSetup(synapse, carSize, spinner, estimateOptions)
     }
 
     // Auto-skip IPNI on devnet (no IPNI infrastructure available) and when nothing is announced (--no-ipfs).

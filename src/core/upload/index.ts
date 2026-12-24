@@ -8,6 +8,7 @@ import {
   checkAllowances,
   checkFILBalance,
   checkUSDFCBalance,
+  type EstimateUploadCostOptions,
   getDepositedBalance,
   getUsdfcAcquisitionHelpMessage,
   type PaymentCapacityCheck,
@@ -65,6 +66,8 @@ export interface UploadReadinessOptions {
   synapse: Synapse
   /** Size of the CAR file (bytes). */
   fileSize: number
+  /** Copies, targets and piece count of the upload, used to price it. */
+  costOptions?: EstimateUploadCostOptions
   /**
    * Automatically configure allowances when they are missing.
    * Defaults to `true` to match current CLI/action behaviour.
@@ -102,8 +105,6 @@ export interface UploadReadinessResult {
   suggestions: string[]
 }
 
-type CapacityStatus = 'sufficient' | 'warning' | 'insufficient'
-
 /**
  * Check readiness for uploading a CAR file.
  *
@@ -122,7 +123,7 @@ type CapacityStatus = 'sufficient' | 'warning' | 'insufficient'
  * by the owner wallet before uploads can proceed.
  */
 export async function checkUploadReadiness(options: UploadReadinessOptions): Promise<UploadReadinessResult> {
-  const { synapse, fileSize, autoConfigureAllowances = true, onProgress } = options
+  const { synapse, fileSize, costOptions, autoConfigureAllowances = true, onProgress } = options
 
   // Detect session key mode - payment operations cannot be performed
   const sessionKeyMode = isSessionKeyMode(synapse)
@@ -177,10 +178,9 @@ export async function checkUploadReadiness(options: UploadReadinessOptions): Pro
 
   onProgress?.({ type: 'validatingCapacity' })
 
-  const capacityCheck = await validatePaymentCapacity(synapse, fileSize) // issue #599: validatePaymentCapacity also calls checkAndSetAllowances internally, making autoConfigureAllowances: false ineffective
-  const capacityStatus = determineCapacityStatus(capacityCheck)
+  const capacityCheck = await validatePaymentCapacity(synapse, fileSize, costOptions) // issue #599: validatePaymentCapacity also calls checkAndSetAllowances internally, making autoConfigureAllowances: false ineffective
 
-  if (capacityStatus === 'insufficient') {
+  if (!capacityCheck.canUpload) {
     // Suggesting a deposit is useless when the wallet cannot cover the
     // shortfall, so include how to acquire USDFC alongside the suggestion.
     // Suggestions render one bullet per entry, so split multi-line help.
@@ -218,12 +218,6 @@ export async function checkUploadReadiness(options: UploadReadinessOptions): Pro
     capacity: capacityCheck,
     suggestions: capacityCheck.suggestions,
   }
-}
-
-function determineCapacityStatus(capacity: PaymentCapacityCheck): CapacityStatus {
-  if (!capacity.canUpload) return 'insufficient'
-  if (capacity.suggestions.length > 0) return 'warning'
-  return 'sufficient'
 }
 
 export interface UploadExecutionOptions {

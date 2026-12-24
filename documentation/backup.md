@@ -81,6 +81,8 @@ Backup writes into its own [data sets](glossary.md#data-set), tagged with `migra
 
 Egress defaults to `none` for backup: bulk archives will not pay [FilBeam](glossary.md#filbeam-egress) CDN lockup unless you ask for it with `--egress-provider beam`. Storage costs are the same as any other upload; run `filecoin-pin payments status` before a large migration.
 
+Before uploading from a `gs://` source, backup checks that the account's available funds cover the whole listing: every copy, its data sets and its fees. The fee part assumes each packed piece is added in its own transaction. Backup batches them when it can, so the real cost is often lower; what is left over stays in your account and can be withdrawn.
+
 ## What the exit code means
 
 `0` means every CID in the list is committed on chain at the requested number of copies. Anything short of that (failed downloads, over-cap CIDs, unresolved commits, missing copies) exits `1`, and the summary printed at the end says exactly which CIDs need attention (the full record lives in `migrate.db`). Re-running is always safe.

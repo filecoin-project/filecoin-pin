@@ -4,11 +4,14 @@ import { join } from 'node:path'
 import type { Synapse } from '@filoz/synapse-sdk'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { assertUploadFunds, estimateInputBytes, rerunHint } from '../../common/funds-preflight.js'
-import { estimateUploadCost } from '../../common/upload-flow.js'
+import { estimateUploadCost } from '../../core/payments/index.js'
 import { checkAccountReadiness } from '../../login/readiness.js'
 import { log } from '../../utils/cli-logger.js'
 
-vi.mock('../../common/upload-flow.js', () => ({ estimateUploadCost: vi.fn() }))
+vi.mock('../../core/payments/index.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../core/payments/index.js')>()),
+  estimateUploadCost: vi.fn(),
+}))
 vi.mock('../../login/readiness.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../login/readiness.js')>()
   return { ...actual, checkAccountReadiness: vi.fn() }
