@@ -6,7 +6,7 @@ import { CarWriter } from '@ipld/car'
 import * as dagPb from '@ipld/dag-pb'
 import { CID } from 'multiformats/cid'
 import * as raw from 'multiformats/codecs/raw'
-import * as Digest from 'multiformats/hashes/digest'
+import { identity } from 'multiformats/hashes/identity'
 import { sha256 } from 'multiformats/hashes/sha2'
 import { describe, expect, it, vi } from 'vitest'
 import { MigrationDB } from '../../migrate/db.js'
@@ -356,12 +356,13 @@ describe('planBins', () => {
 
   // Every member is a CAR header root; go-car rejects headers over 32 MiB.
   it('caps members per bin', () => {
+    // Even with short identity CIDs, the real cap requires encoding and sorting 100,001 inputs.
     const pieces = Array.from({ length: MAX_BIN_MEMBERS + 1 }, (_, i) => {
-      const bytes = new Uint8Array(32)
+      const bytes = new Uint8Array(4)
       new DataView(bytes.buffer).setUint32(0, i)
-      return { cid: CID.createV1(raw.code, Digest.create(sha256.code, bytes)).toString(), rawSize: 1 }
+      return { cid: CID.createV1(raw.code, identity.digest(bytes)).toString(), rawSize: 1 }
     })
     const { bins } = planBins(pieces, Number.MAX_SAFE_INTEGER)
     expect(bins.map((b) => b.memberCids.length)).toEqual([MAX_BIN_MEMBERS, 1])
-  })
+  }, 15_000)
 })
